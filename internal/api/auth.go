@@ -1,0 +1,149 @@
+package api
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const sessionCookieName = "crewbell_session"
+
+// AuthGuard enforces localhost Host allowlist, Origin checks, JSON-only POSTs,
+// hub key authentication, and memory-only browser session cookies (minted via one-time login links).
+type AuthGuard struct {
+	hubKey   string
+	mu       sync.Mutex
+	links    map[string]time.Time // one-time login token -> expires
+	sessions map[string]time.Time // session cookie token -> expires
+}
+
+func NewAuthGuard(hubKey string) *AuthGuard {
+	if hubKey == "" {
+		hubKey = randomHex(24)
+	}
+	return &AuthGuard{
+		hubKey:   hubKey,
+		links:    make(map[string]time.Time),
+		sessions: make(map[string]time.Time),
+	}
+}
+
+// LoadOrCreateHubKey loads <home>/hub.key or creates a new 0600 key if absent.
+func LoadOrCreateHubKey(homeDir string) (string, error) {
+	if homeDir == "" {
+		return randomHex(24), nil
+	}
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		return "", err
+	}
+	p := filepath.Join(homeDir, "hub.key")
+	if b, err := os.ReadFile(p); err == nil {
+		if k := strings.TrimSpace(string(b)); k != "" {
+			return k, nil
+		}
+	}
+	k := randomHex(24)
+	if err := os.WriteFile(p, []byte(k+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return k, nil
+}
+
+func (a *AuthGuard) HubKey() string { return a.hubKey }
+
+// CheckTransport enforces Host allowlist, Origin match, and Content-Type: application/json on POST/PUT /v1/*.
+func (a *AuthGuard) CheckTransport(w http.ResponseWriter, r *http.Request) bool {
+	if !isLocalHost(r.Host) {
+		writeErr(w, http.StatusForbidden, "host not allowed")
+		return false
+	}
+	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
+		u, err := url.Parse(orig)
+		if err != nil || !isLocalHost(u.Host) {
+			writeErr(w, http.StatusForbidden, "cross-origin request refused")
+			return false
+		}
+	}
+	if (r.Method == http.MethodPost || r.Method == http.MethodPut) && strings.HasPrefix(r.URL.Path, "/v1/") {
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if !strings.HasPrefix(ct, "application/json") {
+			writeErr(w, http.StatusUnsupportedMediaType, "Content-Type: application/json required")
+			return false
+		}
+	}
+	return true
+}
+
+func (a *AuthGuard) IsHubKey(r *http.Request) bool {
+	got := strings.TrimSpace(r.Header.Get("X-Crewbell-Key"))
+	if got == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(a.hubKey)) == 1
+}
+
+func (a *AuthGuard) HasValidCookie(r *http.Request) bool {
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	exp, ok := a.sessions[c.Value]
+	if !ok || time.Now().After(exp) {
+		delete(a.sessions, c.Value)
+		return false
+	}
+	return true
+}
+
+func (a *AuthGuard) IsOwner(r *http.Request) bool {
+	return a.IsHubKey(r) || a.HasValidCookie(r)
+}
+
+func (a *AuthGuard) MintOneTimeLink() string {
+	tok := randomHex(20)
+	a.mu.Lock()
+	a.links[tok] = time.Now().Add(2 * time.Minute)
+	a.mu.Unlock()
+	return tok
+}
+
+func (a *AuthGuard) RedeemOneTimeLink(tok string) (string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	exp, ok := a.links[tok]
+	delete(a.links, tok)
+	if !ok || time.Now().After(exp) {
+		return "", false
+	}
+	sess := randomHex(24)
+	a.sessions[sess] = time.Now().Add(30 * 24 * time.Hour)
+	return sess, true
+}
+
+func isLocalHost(hostport string) bool {
+	if hostport == "" {
+		return false
+	}
+	h := hostport
+	if parsed, _, err := net.SplitHostPort(hostport); err == nil {
+		h = parsed
+	}
+	h = strings.Trim(strings.ToLower(h), "[]")
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}

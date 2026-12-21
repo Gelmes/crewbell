@@ -23,12 +23,18 @@ type Server struct {
 	identity  *identity.Manager
 	broker    *delivery.Broker
 	mcp       *mcp.Server
+	auth      *AuthGuard
 	log       *events.Logger
 	startedAt time.Time
+	onStop    func()
 	mux       *http.ServeMux
 }
 
 func New(st *store.Store, log *events.Logger) *Server {
+	return NewWithKey(st, log, "")
+}
+
+func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	mgr := identity.NewManager(st)
 	broker := delivery.NewBroker(st, log)
 	mgr.OnFence(broker.Fence)
@@ -37,6 +43,7 @@ func New(st *store.Store, log *events.Logger) *Server {
 		identity:  mgr,
 		broker:    broker,
 		mcp:       mcp.New(st),
+		auth:      NewAuthGuard(hubKey),
 		log:       log,
 		startedAt: time.Now(),
 		mux:       http.NewServeMux(),
@@ -47,13 +54,30 @@ func New(st *store.Store, log *events.Logger) *Server {
 	return s
 }
 
+func (s *Server) HubKey() string         { return s.auth.HubKey() }
+func (s *Server) OnShutdown(fn func())   { s.onStop = fn }
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Crewbell-Protocol", strconv.Itoa(version.ProtocolVersion))
+	if !s.auth.CheckTransport(w, r) {
+		return
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) requireOwner(w http.ResponseWriter, r *http.Request) bool {
+	if !s.auth.IsOwner(r) {
+		writeErr(w, http.StatusUnauthorized, "owner authentication required")
+		return false
+	}
+	return true
 }
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
+	s.mux.HandleFunc("POST /v1/auth/link", s.handleMintLoginLink)
+	s.mux.HandleFunc("GET /auth/login", s.handleRedeemLoginLink)
+	s.mux.HandleFunc("POST /v1/shutdown", s.handleShutdown)
 	s.mux.HandleFunc("GET /v1/status", s.handleStatus)
 	s.mux.HandleFunc("GET /v1/spaces", s.handleListSpaces)
 	s.mux.HandleFunc("POST /v1/spaces", s.handleUpsertSpace)
@@ -68,6 +92,43 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/mcp", s.handleMCP)
 }
 
+func (s *Server) handleMintLoginLink(w http.ResponseWriter, r *http.Request) {
+	if !s.auth.IsHubKey(r) {
+		writeErr(w, http.StatusUnauthorized, "hub key required")
+		return
+	}
+	tok := s.auth.MintOneTimeLink()
+	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "path": "/auth/login?token=" + tok})
+}
+
+func (s *Server) handleRedeemLoginLink(w http.ResponseWriter, r *http.Request) {
+	tok := strings.TrimSpace(r.URL.Query().Get("token"))
+	sess, ok := s.auth.RedeemOneTimeLink(tok)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "invalid or expired sign-in link")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    sess,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if !s.auth.IsHubKey(r) {
+		writeErr(w, http.StatusUnauthorized, "hub key required")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if s.onStop != nil {
+		go s.onStop()
+	}
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
@@ -77,7 +138,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	agents, _ := s.store.ListAgents("")
 	inbox, _ := s.store.ListInbox("open")
 	tasks, _ := s.store.ListTasks("")
@@ -91,7 +155,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleListSpaces(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleListSpaces(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	list, err := s.store.ListSpaces()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -101,6 +168,9 @@ func (s *Server) handleListSpaces(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleUpsertSpace(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	var sp store.Space
 	if err := readJSON(r, &sp); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -115,6 +185,9 @@ func (s *Server) handleUpsertSpace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	list, err := s.store.ListAgents(r.URL.Query().Get("space"))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -124,6 +197,9 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	var a store.Agent
 	if err := readJSON(r, &a); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -134,6 +210,10 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created, err := s.store.CreateAgent(r.Context(), a)
+	if errors.Is(err, store.ErrNameTaken) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -143,6 +223,9 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	list, err := s.store.ListTasks(r.URL.Query().Get("space"))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -152,6 +235,9 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	var t store.Task
 	if err := readJSON(r, &t); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -171,6 +257,9 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	onlyActive := r.URL.Query().Get("active") == "1"
 	list, err := s.store.ListRules(r.URL.Query().Get("space"), onlyActive)
 	if err != nil {
@@ -181,6 +270,9 @@ func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	var rule store.Rule
 	if err := readJSON(r, &rule); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -200,6 +292,9 @@ func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListInbox(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	status := r.URL.Query().Get("status")
 	if status == "" {
 		status = "open"
@@ -213,6 +308,9 @@ func (s *Server) handleListInbox(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	id := r.PathValue("id")
 	var body struct {
 		Resolution string `json:"resolution"`
@@ -235,13 +333,16 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	l, ok := s.authLaunch(w, r)
+	if !ok {
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "read body failed")
 		return
 	}
-	agentID := strings.TrimSpace(r.Header.Get("X-Crewbell-Agent"))
-	out, ok := s.mcp.HandleRequest(r.Context(), agentID, body)
+	out, ok := s.mcp.HandleRequest(r.Context(), l.AgentID, body)
 	if !ok {
 		w.WriteHeader(http.StatusAccepted)
 		return

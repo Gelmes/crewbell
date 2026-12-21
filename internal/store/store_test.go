@@ -33,6 +33,10 @@ func TestStoreAgentsSharedFolderAndCanonicalNames(t *testing.T) {
 	if err != nil || len(list) != 2 {
 		t.Fatalf("expected 2 agents in acme, got %d (err=%v)", len(list), err)
 	}
+	// Colliding canonical_name (case-insensitive) in the same space is refused with ErrNameTaken.
+	if _, err := s.CreateAgent(ctx, Agent{CanonicalName: "DOCS", Space: "acme"}); err != ErrNameTaken {
+		t.Fatalf("expected ErrNameTaken on duplicate name in space, got %v", err)
+	}
 }
 
 func TestStoreTasksAndRules(t *testing.T) {

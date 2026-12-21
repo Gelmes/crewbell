@@ -7,7 +7,7 @@
 > - Replaced personal rule references with generic **Inbox-Safety Policy** wording.
 
 > **Round 2 changes (from the owner's review):**
-> - Created an original brand identity (**Crewbell** — Midnight Ink `#0c0e14`, Electric Indigo `#5b6cff`, Warm Terracotta `#ff7849`, Warm Paper `#f6f5f2` light mode), completely distinct from Peerlink's emerald theme.
+> - Created an original brand identity (**Crewbell** — Warm Alabaster `#f9f9f8`, Warm Charcoal `#111110`, high-contrast monochrome actions, and Signal Copper `#c84b24` / `#ea673b`), completely distinct from Peerlink's emerald theme and dark-IDE palettes.
 > - Added original SVG logo ([logo.svg](../mockups/logo.svg)), full brand/palette sheet ([palette.html](../mockups/palette.html)), and rebuilt both interactive mockups in the new identity.
 > - Added **Start at Login + System Tray / Menu Bar** indicator and **idempotent Open-UI** behavior (`open` reuses the running web session, starting the hub only if stopped).
 > - Included **new name recommendations** (checked against GitHub & npm for clashes).

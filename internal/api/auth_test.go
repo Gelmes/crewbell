@@ -1,0 +1,135 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/crewbell/crewbell/internal/events"
+	"github.com/crewbell/crewbell/internal/identity"
+	"github.com/crewbell/crewbell/internal/store"
+)
+
+func TestSecurityHostOriginContentTypeAndSessionCookie(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := NewWithKey(st, log, "test-hub-secret")
+
+	// 1. Non-localhost Host rejected (DNS rebinding protection).
+	req := httptest.NewRequest(http.MethodGet, "http://evil.example:7900/v1/health", nil)
+	req.Host = "evil.example:7900"
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for bad Host, got %d", rec.Code)
+	}
+
+	// 2. Cross-origin Origin rejected.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7900/v1/inbox", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin, got %d", rec.Code)
+	}
+
+	// 3. POST without Content-Type: application/json rejected (415).
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7900/v1/agents", bytes.NewBufferString(`{"canonical_name":"api"}`))
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set("X-Crewbell-Key", "test-hub-secret")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain POST, got %d", rec.Code)
+	}
+
+	// 4. Unauthenticated owner & agent routes rejected (401).
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/inbox"},
+		{http.MethodPost, "/v1/agents"},
+		{http.MethodPost, "/v1/agents/a1/launches"},
+		{http.MethodPost, "/v1/agents/a1/continue"},
+		{http.MethodPost, "/v1/agents/a1/retire"},
+		{http.MethodPost, "/v1/messages"},
+		{http.MethodPost, "/v1/mcp"},
+	} {
+		r := httptest.NewRequest(tc.method, "http://127.0.0.1:7900"+tc.path, bytes.NewBufferString(`{"text":"hi"}`))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s without auth: expected 401, got %d (%s)", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+
+	// 5. One-time login link -> HttpOnly SameSite=Strict cookie -> unlocks /v1/inbox; replay rejected.
+	linkReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7900/v1/auth/link", bytes.NewBufferString(`{}`))
+	linkReq.Header.Set("Content-Type", "application/json")
+	linkReq.Header.Set("X-Crewbell-Key", "test-hub-secret")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, linkReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mint link failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var linkResp struct {
+		Path string `json:"path"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &linkResp)
+
+	redeem := httptest.NewRecorder()
+	srv.ServeHTTP(redeem, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7900"+linkResp.Path, nil))
+	if redeem.Code != http.StatusFound || len(redeem.Result().Cookies()) == 0 {
+		t.Fatalf("redeem link failed: %d", redeem.Code)
+	}
+	cookie := redeem.Result().Cookies()[0]
+	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("cookie must be HttpOnly + SameSite=Strict: %+v", cookie)
+	}
+
+	// Replay of same one-time link fails.
+	replay := httptest.NewRecorder()
+	srv.ServeHTTP(replay, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7900"+linkResp.Path, nil))
+	if replay.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on login link replay, got %d", replay.Code)
+	}
+
+	// Cookie grants access to /v1/inbox.
+	inboxReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7900/v1/inbox", nil)
+	inboxReq.AddCookie(cookie)
+	inboxRec := httptest.NewRecorder()
+	srv.ServeHTTP(inboxRec, inboxReq)
+	if inboxRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with session cookie, got %d", inboxRec.Code)
+	}
+
+	// 6. Agent token with pid=0 rejected (400), and agent A cannot retire unrelated agent B (403).
+	a1, _ := st.CreateAgent(req.Context(), store.Agent{CanonicalName: "api", Space: "acme"})
+	a2, _ := st.CreateAgent(req.Context(), store.Agent{CanonicalName: "web", Space: "acme"})
+	l1, _ := srv.identity.MintLaunch(req.Context(), a1.ID, "launch")
+
+	noPidReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7900/v1/deliveries/pull", bytes.NewBufferString(`{}`))
+	noPidReq.Header.Set("Content-Type", "application/json")
+	noPidReq.Header.Set("Authorization", "Bearer "+l1.Token)
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, noPidReq)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when X-Crewbell-PID omitted/0, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	retireOther := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7900/v1/agents/"+a2.ID+"/retire", bytes.NewBufferString(`{}`))
+	retireOther.Header.Set("Content-Type", "application/json")
+	retireOther.Header.Set("Authorization", "Bearer "+l1.Token)
+	retireOther.Header.Set("X-Crewbell-PID", "1234")
+	w = httptest.NewRecorder()
+	srv.ServeHTTP(w, retireOther)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 retiring unrelated agent, got %d (%s)", w.Code, w.Body.String())
+	}
+	_ = identity.ErrPIDRequired
+}

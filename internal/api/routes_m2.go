@@ -35,7 +35,9 @@ func (s *Server) authLaunch(w http.ResponseWriter, r *http.Request) (identity.La
 	l, err := s.identity.Authenticate(r.Context(), tok, pid, procStart)
 	if err != nil {
 		code := http.StatusUnauthorized
-		if errors.Is(err, identity.ErrGenerationSuperseded) || errors.Is(err, identity.ErrTokenBoundToOtherProcess) {
+		if errors.Is(err, identity.ErrPIDRequired) {
+			code = http.StatusBadRequest
+		} else if errors.Is(err, identity.ErrGenerationSuperseded) || errors.Is(err, identity.ErrTokenBoundToOtherProcess) {
 			code = http.StatusConflict
 		}
 		writeErr(w, code, err.Error())
@@ -45,6 +47,9 @@ func (s *Server) authLaunch(w http.ResponseWriter, r *http.Request) (identity.La
 }
 
 func (s *Server) handleMintLaunch(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	id := r.PathValue("id")
 	var body struct {
 		Intent string `json:"intent"`
@@ -53,6 +58,10 @@ func (s *Server) handleMintLaunch(w http.ResponseWriter, r *http.Request) {
 	l, err := s.identity.MintLaunch(r.Context(), id, body.Intent)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	if errors.Is(err, store.ErrNameTaken) {
+		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
 	if err != nil {
@@ -65,6 +74,17 @@ func (s *Server) handleMintLaunch(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleContinuation(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// Requires either owner auth OR the caller's own valid launch token for id (an agent id alone is never enough).
+	if !s.auth.IsOwner(r) {
+		l, ok := s.authLaunch(w, r)
+		if !ok {
+			return
+		}
+		if l.AgentID != id {
+			writeErr(w, http.StatusForbidden, "launch token does not belong to target agent")
+			return
+		}
+	}
 	var body struct {
 		Intent    string `json:"intent"` // "continue" or "copy"
 		Name      string `json:"name"`
@@ -85,6 +105,10 @@ func (s *Server) handleContinuation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "agent not found")
 		return
 	}
+	if errors.Is(err, store.ErrNameTaken) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -95,6 +119,23 @@ func (s *Server) handleContinuation(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRetire(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !s.auth.IsOwner(r) {
+		l, ok := s.authLaunch(w, r)
+		if !ok {
+			return
+		}
+		if l.AgentID != id {
+			target, err := s.store.GetAgent(id)
+			if errors.Is(err, store.ErrNotFound) {
+				writeErr(w, http.StatusNotFound, "agent not found")
+				return
+			}
+			if err != nil || target.HiredBy != l.AgentID {
+				writeErr(w, http.StatusForbidden, "an agent may only retire itself or a worker it hired")
+				return
+			}
+		}
+	}
 	if err := s.identity.Retire(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "agent not found")
@@ -117,7 +158,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "text is required")
 		return
 	}
-	// If authenticated with an agent launch token, enforce caller identity (no impersonation).
+	// Require either an agent launch token (enforcing caller identity) or owner auth (UI/owner sends).
 	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 		l, ok := s.authLaunch(w, r)
 		if !ok {
@@ -127,6 +168,14 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		if a, err := s.store.GetAgent(l.AgentID); err == nil {
 			msg.FromName = a.CanonicalName
 		}
+	} else if s.auth.IsOwner(r) {
+		if msg.FromAgentID == "" {
+			msg.FromAgentID = "user"
+			msg.FromName = "user"
+		}
+	} else {
+		writeErr(w, http.StatusUnauthorized, "launch token or owner authentication required")
+		return
 	}
 	sent, err := s.broker.Send(r.Context(), msg)
 	if err != nil {

@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS agents (
 );
 CREATE INDEX IF NOT EXISTS idx_agents_space ON agents(space);
 CREATE INDEX IF NOT EXISTS idx_agents_cwd ON agents(cwd);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_space_name_live ON agents(space, lower(canonical_name)) WHERE retired_at = 0;
 
 CREATE TABLE IF NOT EXISTS launches (
 	token          TEXT PRIMARY KEY,

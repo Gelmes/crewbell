@@ -20,7 +20,10 @@ func (s *Server) routesM3() {
 	s.mux.Handle("GET /", webui.Handler())
 }
 
-func (s *Server) handleDigest(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
 	bySpace := map[string]*spaceDigest{}
 	ensure := func(name string) *spaceDigest {
 		if name == "" {

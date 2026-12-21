@@ -8,7 +8,10 @@ import (
 	"time"
 )
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound  = errors.New("not found")
+	ErrNameTaken = errors.New("agent name already taken in this space")
+)
 
 // Space is a declared team boundary.
 type Space struct {
@@ -115,6 +118,9 @@ func (s *Store) CreateAgent(ctx context.Context, a Agent) (Agent, error) {
 			a.ID, a.CanonicalName, strings.ToLower(a.Space), a.Cwd, a.Role, a.Summary, a.Headline, a.CLIKind,
 			boolInt(a.IsWorker), a.HiredBy, boolInt(a.Muted), a.ActiveGeneration, a.LastConversationID,
 			a.Status, boolInt(a.Busy), a.Model, a.Branch, a.CapabilitiesJSON, a.CreatedAt, a.LastSeenAt, a.RetiredAt)
+		if err != nil && strings.Contains(err.Error(), "UNIQUE") {
+			return ErrNameTaken
+		}
 		return err
 	})
 	return a, err
@@ -190,6 +196,9 @@ func (s *Store) UpdateAgentFields(ctx context.Context, id string, fn func(a *Age
 			a.CanonicalName, strings.ToLower(a.Space), a.Cwd, a.Role, a.Summary, a.Headline, boolInt(a.Muted),
 			a.ActiveGeneration, a.LastConversationID, a.Status, boolInt(a.Busy), a.Model, a.Branch,
 			a.CapabilitiesJSON, a.LastSeenAt, a.RetiredAt, a.ID)
+		if err != nil && strings.Contains(err.Error(), "UNIQUE") {
+			return ErrNameTaken
+		}
 		updated = a
 		return err
 	})

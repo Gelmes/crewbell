@@ -16,6 +16,7 @@ var (
 	ErrInvalidToken             = errors.New("invalid launch token")
 	ErrGenerationSuperseded     = errors.New("generation superseded")
 	ErrTokenBoundToOtherProcess = errors.New("launch token is bound to another process")
+	ErrPIDRequired              = errors.New("X-Crewbell-PID (> 0) is required for agent launch tokens")
 )
 
 // Launch is one minted launch generation for an agent.
@@ -74,6 +75,11 @@ func (m *Manager) MintLaunch(ctx context.Context, agentID, intent string) (Launc
 			tok, agentID, nextGen, intent, now); err != nil {
 			return err
 		}
+		// Requeue any un-acked deliveries immediately so the new generation picks them up without waiting on old backoff.
+		if _, err := tx.Exec(`UPDATE deliveries SET next_retry_at = ? WHERE target_agent_id = ? AND state IN ('pushed','delivered_transport')`,
+			now, agentID); err != nil {
+			return err
+		}
 		out = Launch{Token: tok, AgentID: agentID, Generation: nextGen, Intent: intent, CreatedAt: now}
 		return nil
 	})
@@ -84,7 +90,11 @@ func (m *Manager) MintLaunch(ctx context.Context, agentID, intent string) (Launc
 }
 
 // Authenticate validates a launch token, enforces generation fencing, and binds the token to its first OS process.
+// Note: pid is self-reported (an honesty check against stale copies and child-shell env leaks); the scoped token is the security boundary.
 func (m *Manager) Authenticate(ctx context.Context, token string, pid int, procStart int64) (Launch, error) {
+	if pid <= 0 {
+		return Launch{}, ErrPIDRequired
+	}
 	var out Launch
 	now := time.Now().Unix()
 	err := m.store.WriteTx(ctx, func(tx *sql.Tx) error {
@@ -105,18 +115,16 @@ func (m *Manager) Authenticate(ctx context.Context, token string, pid int, procS
 			return err
 		}
 		if retiredAt != 0 || l.FencedAt != 0 || l.Generation < activeGen {
-			return ErrGenerationSuperseded
+			return fmt.Errorf("%w: superseded by generation %d", ErrGenerationSuperseded, activeGen)
 		}
-		if pid > 0 {
-			if l.BoundPID == 0 {
-				l.BoundPID = pid
-				l.BoundStarted = procStart
-				if _, err := tx.Exec(`UPDATE launches SET bound_pid = ?, bound_started = ? WHERE token = ?`, pid, procStart, token); err != nil {
-					return err
-				}
-			} else if l.BoundPID != pid || (procStart > 0 && l.BoundStarted > 0 && l.BoundStarted != procStart) {
-				return ErrTokenBoundToOtherProcess
+		if l.BoundPID == 0 {
+			l.BoundPID = pid
+			l.BoundStarted = procStart
+			if _, err := tx.Exec(`UPDATE launches SET bound_pid = ?, bound_started = ? WHERE token = ?`, pid, procStart, token); err != nil {
+				return err
 			}
+		} else if l.BoundPID != pid || (procStart > 0 && l.BoundStarted > 0 && l.BoundStarted != procStart) {
+			return ErrTokenBoundToOtherProcess
 		}
 		if _, err := tx.Exec(`UPDATE agents SET last_seen_at = ?, status = 'online' WHERE id = ?`, now, l.AgentID); err != nil {
 			return err

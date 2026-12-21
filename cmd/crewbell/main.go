@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -86,15 +87,23 @@ func runServe(args []string) {
 	}
 	defer log.Close()
 
+	hubKey, err := api.LoadOrCreateHubKey(*home)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell: hub key: %v\n", err)
+		os.Exit(1)
+	}
+
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
+	handler := api.NewWithKey(st, log, hubKey)
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           api.New(st, log),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	handler.OnShutdown(stop)
 	go func() {
 		<-ctx.Done()
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -159,11 +168,48 @@ func runOpen(args []string) {
 		fmt.Fprintf(os.Stderr, "crewbell open: %v\n", err)
 		os.Exit(1)
 	}
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", *port)
 	res, err := openui.Open(context.Background(), openui.Options{
-		BaseURL: fmt.Sprintf("http://127.0.0.1:%d", *port),
+		BaseURL:         baseURL,
+		ExpectedVersion: version.Version,
+		StopOldHub: func() error {
+			k, err := api.LoadOrCreateHubKey(*home)
+			if err != nil {
+				return err
+			}
+			req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/shutdown", bytes.NewBufferString("{}"))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Crewbell-Key", k)
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			return err
+		},
 		StartHub: func() error {
 			cmd := exec.Command(exe, "serve", "--port", fmt.Sprint(*port), "--home", *home)
 			return cmd.Start()
+		},
+		MintLoginURL: func() (string, error) {
+			k, err := api.LoadOrCreateHubKey(*home)
+			if err != nil {
+				return "", err
+			}
+			req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/auth/link", bytes.NewBufferString("{}"))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Crewbell-Key", k)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return "", err
+			}
+			defer resp.Body.Close()
+			var out struct {
+				Path string `json:"path"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.Path == "" {
+				return "", fmt.Errorf("no login path")
+			}
+			return baseURL + out.Path, nil
 		},
 	})
 	if err != nil {
