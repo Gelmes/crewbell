@@ -102,9 +102,20 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 	rep.Tasks = len(tasksList)
 	rep.Rules = len(rulesList)
 	rep.Counters = len(counters)
-	for _, a := range agentsMap {
+	seenName := map[string]string{}
+	for id, a := range agentsMap {
+		if a.ID == "" {
+			a.ID = id
+		}
 		if strings.TrimSpace(a.SID) != "" {
 			rep.ResumableID++
+		}
+		sp := strings.ToLower(nonEmpty(cfg.FolderSpaces[a.Cwd], "default"))
+		key := sp + "\x00" + strings.ToLower(nonEmpty(a.Name, a.ID))
+		if prev, dup := seenName[key]; dup {
+			rep.Collisions = append(rep.Collisions, fmt.Sprintf("agent %s collides with %s on name %q in space %s", a.ID, prev, a.Name, sp))
+		} else {
+			seenName[key] = a.ID
 		}
 	}
 	if dryRun {

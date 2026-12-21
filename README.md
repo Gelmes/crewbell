@@ -23,6 +23,12 @@ Crewbell connects local coding agents (Claude Code, Antigravity CLI, and any MCP
 - [Comparable Tools Review](docs/COMPARISON.md)
 - [Architecture Review](docs/REVIEW.md)
 
+## Pre-Public Release Checklist
+
+Before publishing to a public GitHub repository:
+- Configure a neutral `user.name` / `user.email` for this repo and squash/rewrite local history into a clean initial commit so no personal email appears in git history.
+- Run `go vet ./...`, `go test -count=1 ./...`, and `node --check internal/webui/static/app.js`.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
