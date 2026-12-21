@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Crewbell — Mobile / Phone Mockup (Light &amp; Dark)</title>
+<style>
+  :root {
+    --stage: #ecebe7; --phone: #f9f9f8; --surface: #ffffff; --surface-2: #f2f1ee; --border: #e5e4df;
+    --text: #141413; --muted: #5c5b57; --cta-bg: #141413; --cta-text: #ffffff;
+    --copper: #c84b24; --copper-soft: rgba(200,75,36,.10);
+    --green: #15803d; --amber: #b45309; --amber-soft: rgba(180,83,9,.11);
+    --blue: #0369a1; --blue-soft: rgba(3,105,161,.10);
+    --plum: #6d28d9; --plum-soft: rgba(109,40,217,.09);
+    --red: #b91c1c; --red-soft: rgba(185,28,28,.10);
+    --frame: #d0cfc8;
+  }
+  [data-theme="dark"] {
+    --stage: #090908; --phone: #111110; --surface: #191918; --surface-2: #232321; --border: #2c2c29;
+    --text: #f5f5f3; --muted: #a1a09a; --cta-bg: #f5f5f3; --cta-text: #141413;
+    --copper: #ff8a63; --copper-soft: rgba(234,103,59,.18);
+    --green: #4ade80; --amber: #fbbf24; --amber-soft: rgba(251,191,36,.15);
+    --blue: #38bdf8; --blue-soft: rgba(56,189,248,.14);
+    --plum: #c4b5fd; --plum-soft: rgba(196,181,253,.14);
+    --red: #f87171; --red-soft: rgba(248,113,113,.15);
+    --frame: #31312e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; background: var(--stage); color: var(--text); min-height: 100vh; display: grid; place-items: center; padding: 24px 12px; -webkit-font-smoothing: antialiased; }
+  .phone { width: 390px; max-width: 100%; height: 812px; background: var(--phone); border: 2px solid var(--frame); border-radius: 40px; box-shadow: 0 28px 70px rgba(0,0,0,.18); display: flex; flex-direction: column; overflow: hidden; position: relative; }
+  .status-bar { padding: 14px 24px 8px; display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .push-banner { margin: 4px 14px 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 8px 12px; font-size: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .brand-mini { display: flex; align-items: center; gap: 8px; font-weight: 750; }
+  .brand-mini img { width: 20px; height: 20px; border-radius: 5px; }
+  .top-head { padding: 6px 18px 12px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); }
+  .top-head h1 { font-size: 21px; font-weight: 800; letter-spacing: -.03em; }
+  .theme-mini { font-size: 11px; padding: 4px 9px; border-radius: 8px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); font-weight: 600; cursor: pointer; }
+  .scroll { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 11px; }
+  .m-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px; transition: opacity .2s; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+  .m-card.esc { border-left: 3px solid var(--copper); }
+  .m-card.done { opacity: .42; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; }
+  .tag { font-weight: 700; font-size: 11px; padding: 2px 7px; border-radius: 6px; }
+  .tag.perm { background: var(--amber-soft); color: var(--amber); }
+  .tag.question { background: var(--blue-soft); color: var(--blue); }
+  .tag.proposal { background: var(--plum-soft); color: var(--plum); }
+  .tag.esc { background: var(--copper-soft); color: var(--copper); }
+  .cmd { font-family: ui-monospace, Consolas, monospace; font-size: 12px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin: 8px 0 12px; word-break: break-all; }
+  .body { font-size: 14px; line-height: 1.45; margin-bottom: 12px; }
+  .btn-stack { display: flex; flex-direction: column; gap: 8px; }
+  .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  button.m-btn { min-height: 44px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-size: 14px; font-weight: 600; cursor: pointer; }
+  button.m-btn.primary { background: var(--cta-bg); border-color: var(--cta-bg); color: var(--cta-text); }
+  button.m-btn.danger { background: var(--red-soft); border-color: transparent; color: var(--red); }
+  .hint { font-size: 11px; color: var(--muted); margin-top: 8px; text-align: right; }
+  .tabs { border-top: 1px solid var(--border); background: var(--surface); display: grid; grid-template-columns: repeat(4, 1fr); padding: 10px 6px 18px; }
+  .tab { background: none; border: none; color: var(--muted); font-size: 11px; font-weight: 600; display: flex; flex-direction: column; align-items: center; gap: 3px; cursor: pointer; }
+  .tab.active { color: var(--text); font-weight: 700; }
+  .toast { position: absolute; bottom: 82px; left: 16px; right: 16px; background: var(--cta-bg); color: var(--cta-text); border-radius: 12px; padding: 10px 14px; font-size: 13px; display: none; justify-content: space-between; align-items: center; z-index: 20; }
+  .toast.show { display: flex; }
+  .sheet-bg { position: absolute; inset: 0; background: rgba(0,0,0,.55); display: none; align-items: flex-end; z-index: 30; }
+  .sheet-bg.open { display: flex; }
+  .sheet { width: 100%; background: var(--surface); border-top: 1px solid var(--border); border-radius: 24px 24px 0 0; padding: 20px 18px 28px; display: flex; flex-direction: column; gap: 12px; }
+  .sheet h2 { font-size: 17px; }
+  .bio-icon { width: 46px; height: 46px; border-radius: 13px; background: var(--copper-soft); color: var(--copper); display: grid; place-items: center; font-size: 20px; }
+</style>
+</head>
+<body>
+  <div class="phone">
+    <div class="status-bar"><span>9:41</span><span>Crewbell · HTTPS</span></div>
+    <div class="push-banner">
+      <span class="brand-mini"><img src="logo.svg" alt="Crewbell"> Crewbell</span>
+      <span style="font-size:11px;color:var(--green);font-weight:600">● Owner + Passkey</span>
+    </div>
+    <div class="top-head">
+      <h1>Inbox <span style="color:var(--copper);font-size:15px" id="mCount">(3)</span></h1>
+      <button class="theme-mini" id="mThemeBtn" onclick="toggleMTheme()">Dark</button>
+    </div>
+
+    <div class="scroll">
+      <div class="m-card" id="m1">
+        <div class="row"><span><span class="tag perm">Permission</span> <strong>api</strong> · p14</span><span style="color:var(--muted)">2m</span></div>
+        <div class="body">Allow <code>run_command</code> in <code>/projects/acme/api</code>?</div>
+        <div class="cmd">git push origin feat/orders-pagination</div>
+        <div class="btn-row">
+          <button class="m-btn primary" onclick="act('m1','Allowed once · push cleared')">Allow Once</button>
+          <button class="m-btn danger" onclick="act('m1','Denied · sent to api')">Deny</button>
+        </div>
+      </div>
+
+      <div class="m-card" id="m3">
+        <div class="row"><span><span class="tag proposal">Admin Proposal</span> <strong>acme-lead</strong> · p15</span><span style="color:var(--muted)">41m</span></div>
+        <div class="body">Raise <code>max_attachment_mb</code> from <code>10</code> to <code>25</code>?</div>
+        <div class="btn-row">
+          <button class="m-btn primary" onclick="openStepUp()">Approve (Face ID)</button>
+          <button class="m-btn" onclick="act('m3','Declined proposal p15')">Decline</button>
+        </div>
+        <div class="hint">Owner action · Passkey step-up works away from home</div>
+      </div>
+
+      <div class="m-card esc" id="m2">
+        <div class="row"><span><span class="tag esc">Re-pinged · 2h</span> <span class="tag question">Question</span> <strong>web</strong> · m128</span></div>
+        <div class="body">Ship cursor pagination behind a feature flag or enable directly on staging?</div>
+        <div class="btn-stack">
+          <button class="m-btn primary" onclick="act('m2','Sent: Behind feature flag')">Behind feature flag</button>
+          <button class="m-btn" onclick="act('m2','Sent: Enable on staging')">Enable on staging</button>
+        </div>
+        <div class="hint">Default in 22h 00m (min 24h)</div>
+      </div>
+    </div>
+
+    <div class="sheet-bg" id="stepUp">
+      <div class="sheet">
+        <div style="display:flex;align-items:center;gap:12px">
+          <div class="bio-icon">🔐</div>
+          <div>
+            <h2>Confirm Owner Change</h2>
+            <div style="font-size:12px;color:var(--muted)">WebAuthn Passkey · Away-from-home step-up</div>
+          </div>
+        </div>
+        <div class="body" style="margin:0">Set <code>max_attachment_mb = 25</code> (proposed by <strong>acme-lead</strong>, p15). Agents cannot approve this.</div>
+        <button class="m-btn primary" onclick="confirmStepUp()">Verify with Face ID / Passkey</button>
+        <button class="m-btn" onclick="closeStepUp()">Cancel</button>
+      </div>
+    </div>
+
+    <div class="toast" id="mToast"><span id="mToastText"></span><button style="background:none;border:none;color:inherit;font-weight:700;cursor:pointer;text-decoration:underline" onclick="undo()">Undo</button></div>
+
+    <nav class="tabs">
+      <button class="tab active"><span>●</span><span>Inbox</span></button>
+      <button class="tab" onclick="showToast('Digest: acme (2 open, 2 blockers) · billing (1 escalated)')"><span>○</span><span>Digest</span></button>
+      <button class="tab" onclick="showToast('Agents: 4 healthy, 1 stuck (web)')"><span>○</span><span>Agents</span></button>
+      <button class="tab" onclick="showToast('Setup: Quiet Hours, Approvals & Trust, Paired Phone')"><span>○</span><span>More</span></button>
+    </nav>
+  </div>
+<script>
+  let last = null, tmr;
+  function toggleMTheme() {
+    const h = document.documentElement;
+    const next = h.dataset.theme === 'dark' ? 'light' : 'dark';
+    h.dataset.theme = next;
+    document.getElementById('mThemeBtn').textContent = next === 'dark' ? 'Light' : 'Dark';
+  }
+  function openStepUp() { document.getElementById('stepUp').classList.add('open'); }
+  function closeStepUp() { document.getElementById('stepUp').classList.remove('open'); }
+  function confirmStepUp() { closeStepUp(); act('m3', 'Verified via Passkey · applied p15'); }
+  function act(id, msg) {
+    const el = document.getElementById(id);
+    el.classList.add('done'); last = el;
+    document.getElementById('mCount').textContent = '(' + document.querySelectorAll('.m-card:not(.done)').length + ')';
+    showToast(msg);
+  }
+  function undo() {
+    if (last) { last.classList.remove('done'); last = null; document.getElementById('mCount').textContent = '(' + document.querySelectorAll('.m-card:not(.done)').length + ')'; }
+    document.getElementById('mToast').classList.remove('show');
+  }
+  function showToast(msg) {
+    document.getElementById('mToastText').textContent = msg;
+    const t = document.getElementById('mToast'); t.classList.add('show');
+    clearTimeout(tmr); tmr = setTimeout(() => t.classList.remove('show'), 3500);
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Crewbell — Desktop Mockup (Light &amp; Dark)</title>
+<style>
+  :root {
+    /* Light Mode: Crisp Architectural Alabaster + Pure White + Warm Copper */
+    --bg: #f9f9f8; --surface: #ffffff; --surface-2: #f2f1ee; --border: #e5e4df; --border-strong: #d4d3cc;
+    --text: #141413; --muted: #5c5b57;
+    --cta-bg: #141413; --cta-text: #ffffff;
+    --copper: #c84b24; --copper-soft: rgba(200,75,36,.10);
+    --green: #15803d; --green-soft: rgba(21,128,61,.10);
+    --amber: #b45309; --amber-soft: rgba(180,83,9,.11);
+    --blue: #0369a1; --blue-soft: rgba(3,105,161,.10);
+    --plum: #6d28d9; --plum-soft: rgba(109,40,217,.09);
+    --red: #b91c1c; --red-soft: rgba(185,28,28,.10);
+    --shadow: 0 1px 2px rgba(20,20,19,.04), 0 4px 12px rgba(20,20,19,.025);
+    --radius: 12px;
+  }
+  [data-theme="dark"] {
+    /* Dark Mode: Refined Warm Charcoal + Elevated Carbon + Signal Copper */
+    --bg: #111110; --surface: #191918; --surface-2: #232321; --border: #2c2c29; --border-strong: #3d3d38;
+    --text: #f5f5f3; --muted: #a1a09a;
+    --cta-bg: #f5f5f3; --cta-text: #141413;
+    --copper: #ff8a63; --copper-soft: rgba(234,103,59,.18);
+    --green: #4ade80; --green-soft: rgba(74,222,128,.14);
+    --amber: #fbbf24; --amber-soft: rgba(251,191,36,.15);
+    --blue: #38bdf8; --blue-soft: rgba(56,189,248,.14);
+    --plum: #c4b5fd; --plum-soft: rgba(196,181,253,.14);
+    --red: #f87171; --red-soft: rgba(248,113,113,.15);
+    --shadow: 0 1px 2px rgba(0,0,0,.35);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; background: var(--bg); color: var(--text); display: flex; min-height: 100vh; font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+  aside { width: 244px; background: var(--surface); border-right: 1px solid var(--border); padding: 20px 14px; display: flex; flex-direction: column; gap: 4px; flex-shrink: 0; }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 4px 10px 20px; font-weight: 800; font-size: 17px; letter-spacing: -.03em; }
+  .brand img { width: 28px; height: 28px; border-radius: 7px; }
+  .nav-btn { display: flex; align-items: center; justify-content: space-between; width: 100%; background: none; border: none; color: var(--muted); padding: 8px 11px; border-radius: 8px; cursor: pointer; font-size: 13.5px; font-weight: 500; text-align: left; transition: background .12s, color .12s; }
+  .nav-btn:hover { background: var(--surface-2); color: var(--text); }
+  .nav-btn.active { background: var(--surface-2); color: var(--text); font-weight: 650; }
+  .badge { background: var(--copper); color: #ffffff; font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; }
+  [data-theme="dark"] .badge { color: #141413; }
+  .badge.warn { background: var(--amber-soft); color: var(--amber); }
+  .sidebar-footer { margin-top: auto; padding-top: 14px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: var(--muted); }
+  .status-pill { display: inline-flex; align-items: center; gap: 7px; padding: 7px 10px; background: var(--surface-2); border-radius: 8px; color: var(--text); font-weight: 500; }
+  .dot-live { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+  main { flex: 1; padding: 30px 40px; max-width: 1060px; margin: 0 auto; width: 100%; }
+  header { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 24px; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 24px; font-weight: 800; letter-spacing: -.03em; }
+  .subtitle { color: var(--muted); font-size: 13.5px; margin-top: 3px; }
+  .header-actions { display: flex; gap: 8px; align-items: center; }
+  .btn { border: 1px solid var(--border); background: var(--surface); color: var(--text); padding: 7px 13px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500; transition: .12s; }
+  .btn:hover { border-color: var(--border-strong); background: var(--surface-2); }
+  .btn.primary { background: var(--cta-bg); border-color: var(--cta-bg); color: var(--cta-text); font-weight: 600; }
+  .btn.primary:hover { opacity: .88; }
+  .btn.danger { background: var(--red-soft); border-color: transparent; color: var(--red); font-weight: 600; }
+  .btn.subtle { background: var(--surface-2); border-color: transparent; }
+  .section-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 24px 0 10px; display: flex; align-items: center; justify-content: space-between; }
+  .stack { display: flex; flex-direction: column; gap: 10px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; box-shadow: var(--shadow); transition: opacity .2s, border-color .15s; position: relative; }
+  .card:hover { border-color: var(--border-strong); }
+  .card.escalated { border-left: 3px solid var(--copper); }
+  .card.fyi { padding: 11px 16px; box-shadow: none; background: var(--surface-2); border-color: transparent; }
+  .card.resolved { opacity: .42; }
+  .card-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
+  .meta { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 12px; }
+  .chip { padding: 2px 8px; border-radius: 6px; font-weight: 600; font-size: 11px; }
+  .chip.perm { background: var(--amber-soft); color: var(--amber); }
+  .chip.question { background: var(--blue-soft); color: var(--blue); }
+  .chip.approval { background: var(--green-soft); color: var(--green); }
+  .chip.proposal { background: var(--plum-soft); color: var(--plum); }
+  .chip.task { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+  .chip.esc { background: var(--copper-soft); color: var(--copper); }
+  .chip.neutral { background: var(--surface-2); color: var(--muted); }
+  .agent-name { font-weight: 650; color: var(--text); }
+  .id-tag { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; color: var(--muted); }
+  .age { color: var(--muted); font-size: 12px; }
+  .card-body { font-size: 14px; margin-bottom: 13px; color: var(--text); }
+  .code-box { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12.5px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; margin-top: 8px; overflow-x: auto; color: var(--text); }
+  .card-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .default-note { margin-left: auto; font-size: 11.5px; color: var(--muted); }
+  .reply-input { flex: 1; min-width: 180px; background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 7px 11px; font-size: 13px; }
+  .digest-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); gap: 14px; }
+  .digest-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px; }
+  .kpi-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .kpi { background: var(--surface-2); border-radius: 9px; padding: 9px 11px; }
+  .kpi strong { font-size: 19px; display: block; font-weight: 700; }
+  .kpi span { font-size: 11.5px; color: var(--muted); }
+  .digest-list { list-style: none; display: flex; flex-direction: column; gap: 7px; font-size: 13px; }
+  .digest-list li { display: flex; gap: 8px; align-items: baseline; }
+  .claim-banner { background: var(--surface); border: 1px solid var(--border-strong); border-left: 3px solid var(--copper); border-radius: var(--radius); padding: 13px 16px; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; box-shadow: var(--shadow); }
+  .agent-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+  .agent-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 15px 16px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 8px; }
+  .agent-card.stuck { border-color: var(--red); }
+  .state-dot { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; }
+  .state-dot i { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .working i { background: var(--green); } .idle i { background: var(--muted); } .stuck-s i { background: var(--red); } .waiting i { background: var(--amber); }
+  .bar { height: 4px; background: var(--surface-2); border-radius: 999px; overflow: hidden; }
+  .bar span { display: block; height: 100%; background: var(--text); opacity: .7; }
+  .board { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .col { background: var(--surface-2); border-radius: var(--radius); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .col h3 { font-size: 11.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); display: flex; justify-content: space-between; padding: 0 2px; }
+  .t-card { background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 12px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 6px; }
+  .view { display: none; } .view.active { display: block; }
+  .toast { position: fixed; bottom: 20px; right: 24px; background: var(--cta-bg); color: var(--cta-text); padding: 10px 14px; border-radius: 10px; font-size: 13px; display: none; gap: 12px; align-items: center; box-shadow: 0 12px 32px rgba(0,0,0,.22); }
+  .toast.show { display: flex; }
+  .toast button { background: none; border: 1px solid currentColor; color: inherit; padding: 2px 8px; border-radius: 6px; font-size: 11px; cursor: pointer; opacity: .85; }
+  @media (max-width: 820px) { aside { display: none; } .board, .digest-grid { grid-template-columns: 1fr; } main { padding: 18px; } }
+</style>
+</head>
+<body>
+  <aside>
+    <div class="brand"><img src="logo.svg" alt="Crewbell"> Crewbell</div>
+    <button class="nav-btn active" onclick="showView('inbox', this)"><span>Inbox</span><span class="badge" id="inboxCount">5</span></button>
+    <button class="nav-btn" onclick="showView('digest', this)"><span>Where Things Stand</span><span class="chip neutral">2</span></button>
+    <button class="nav-btn" onclick="showView('agents', this)"><span>Agents &amp; Spaces</span><span class="badge warn">1 stuck</span></button>
+    <button class="nav-btn" onclick="showView('tasks', this)"><span>Tasks</span><span class="chip neutral">4</span></button>
+    <button class="nav-btn" onclick="toast('Messages: threaded peer conversations with clickable m/t/r IDs.')"><span>Messages</span></button>
+    <button class="nav-btn" onclick="toast('Setup: Start at Login, Spaces, Rules, Approvals & Trust, Quiet Hours, Paired Phone.')"><span>Setup</span></button>
+    <div class="sidebar-footer">
+      <div class="status-pill"><span class="dot-live"></span> Always-On Service</div>
+      <div>Login service: On · 5 agents live</div>
+    </div>
+  </aside>
+
+  <main>
+    <!-- 1. INBOX VIEW (DEFAULT / MAIN SCREEN) -->
+    <section id="view-inbox" class="view active">
+      <header>
+        <div>
+          <h1>Inbox</h1>
+          <div class="subtitle">Decisions, permissions, and approvals waiting on you. Unanswered blockers escalate instead of vanishing.</div>
+        </div>
+        <div class="header-actions">
+          <button class="btn" id="themeBtn" onclick="toggleTheme()">Dark Mode</button>
+          <button class="btn primary" onclick="toast('New Agent sheet: pick folder, space, runtime (Claude / agy), and role.')">+ New Agent</button>
+        </div>
+      </header>
+
+      <div class="section-label"><span>Needs You Now (5)</span><span>j/k navigate · a approve · r reply</span></div>
+      <div class="stack">
+        <article class="card" id="card-1">
+          <div class="card-top">
+            <div class="meta">
+              <span class="chip perm">Permission</span>
+              <span class="agent-name">api</span>
+              <span class="chip neutral">acme</span>
+              <span class="id-tag">p14 · Claude · Tier 1</span>
+            </div>
+            <span class="age">waiting 2m</span>
+          </div>
+          <div class="card-body">
+            <strong>run_command</strong> requested in <code>/projects/acme/api</code>:
+            <div class="code-box">git push origin feat/orders-pagination</div>
+          </div>
+          <div class="card-actions">
+            <button class="btn primary" onclick="resolveCard('card-1','Allowed once for api')">Allow Once</button>
+            <button class="btn subtle" onclick="resolveCard('card-1','Allowed for session')">Allow for Session</button>
+            <button class="btn danger" onclick="resolveCard('card-1','Denied command')">Deny</button>
+            <span class="default-note">Structured hook · syncs to phone &amp; terminal</span>
+          </div>
+        </article>
+
+        <article class="card escalated" id="card-5">
+          <div class="card-top">
+            <div class="meta">
+              <span class="chip esc">Escalated · 6h</span>
+              <span class="chip task">Task for You</span>
+              <span class="agent-name">ops</span>
+              <span class="chip neutral">billing</span>
+              <span class="id-tag">t63</span>
+            </div>
+            <span class="age">re-pinged 1×</span>
+          </div>
+          <div class="card-body">
+            Rotate the staging webhook signing secret in the billing dashboard and confirm once updated so <code>ops</code> can re-run integration tests.
+          </div>
+          <div class="card-actions">
+            <button class="btn primary" onclick="resolveCard('card-5','Marked t63 Done')">Done</button>
+            <button class="btn subtle" onclick="resolveCard('card-5','Marked t63 Couldn\'t Do It')">Couldn't Do It</button>
+            <span class="default-note">Escalation policy: 2h reminder · 6h highlight</span>
+          </div>
+        </article>
+
+        <article class="card" id="card-2">
+          <div class="card-top">
+            <div class="meta">
+              <span class="chip question">Question</span>
+              <span class="agent-name">web</span>
+              <span class="chip neutral">acme</span>
+              <span class="chip neutral">task t60</span>
+              <span class="id-tag">m128</span>
+            </div>
+            <span class="age">waiting 18m</span>
+          </div>
+          <div class="card-body">
+            Checkout pagination is ready. Should we ship cursor-based pagination behind a feature flag or enable it directly on staging?
+          </div>
+          <div class="card-actions">
+            <button class="btn primary" onclick="resolveCard('card-2','Answered: Behind feature flag')">Behind feature flag</button>
+            <button class="btn subtle" onclick="resolveCard('card-2','Answered: Enable on staging')">Enable on staging</button>
+            <input class="reply-input" placeholder="Or type a custom answer..." onkeydown="if(event.key==='Enter') resolveCard('card-2','Replied: '+this.value)">
+            <span class="default-note">Default in 23h 42m (min 24h)</span>
+          </div>
+        </article>
+
+        <article class="card" id="card-3">
+          <div class="card-top">
+            <div class="meta">
+              <span class="chip proposal">Admin Proposal</span>
+              <span class="agent-name">acme-lead</span>
+              <span class="chip neutral">acme</span>
+              <span class="id-tag">p15</span>
+            </div>
+            <span class="age">waiting 41m</span>
+          </div>
+          <div class="card-body">
+            Proposes raising <code>max_attachment_mb</code> from <code>10</code> to <code>25</code> so agents can attach larger build artifacts.
+          </div>
+          <div class="card-actions">
+            <button class="btn primary" onclick="resolveCard('card-3','Applied proposal p15 (owner step-up verified)')">Approve (Step-Up)</button>
+            <button class="btn subtle" onclick="resolveCard('card-3','Declined proposal p15')">Decline</button>
+            <span class="default-note">Owner action · host screen or phone passkey</span>
+          </div>
+        </article>
+
+        <article class="card" id="card-4">
+          <div class="card-top">
+            <div class="meta">
+              <span class="chip approval">Spawn Approval</span>
+              <span class="agent-name">acme-lead</span>
+              <span class="chip neutral">acme</span>
+              <span class="id-tag">s94</span>
+            </div>
+            <span class="age">waiting 1h</span>
+          </div>
+          <div class="card-body">
+            Start a short-lived <strong>worker</strong> using <strong>Antigravity CLI (agy)</strong> in <code>/projects/acme/docs</code> to update the OpenAPI reference, then retire.
+          </div>
+          <div class="card-actions">
+            <button class="btn primary" onclick="resolveCard('card-4','Approved spawn s94')">Approve &amp; Launch</button>
+            <button class="btn subtle" onclick="toast('Edit spawn parameters: runtime, model, space, role.')">Edit</button>
+            <button class="btn danger" onclick="resolveCard('card-4','Denied spawn s94')">Deny</button>
+          </div>
+        </article>
+      </div>
+
+      <div class="section-label"><span>FYIs &amp; Updates (2)</span><button class="btn" style="padding:3px 9px;font-size:11px" onclick="toast('Dismissed all FYIs')">Dismiss All</button></div>
+      <div class="stack">
+        <article class="card fyi" id="fyi-1">
+          <div class="card-top" style="margin-bottom:0">
+            <div class="meta"><span class="chip neutral">FYI</span><span class="agent-name">billing-lead</span><span>Completed task <strong>t59</strong> (invoice PDF export) — 42/42 tests passing.</span></div>
+            <button class="btn" style="padding:3px 9px;font-size:12px" onclick="resolveCard('fyi-1','Dismissed FYI')">Dismiss</button>
+          </div>
+        </article>
+        <article class="card fyi" id="fyi-2">
+          <div class="card-top" style="margin-bottom:0">
+            <div class="meta"><span class="chip neutral">Audited Close</span><span class="agent-name">web</span><span>Dropped question <strong>m118</strong>: <em>"Superseded by staging deploy decision in m128."</em></span></div>
+            <button class="btn" style="padding:3px 9px;font-size:12px" onclick="resolveCard('fyi-2','Dismissed notice')">Dismiss</button>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 2. DIGEST ("WHERE THINGS STAND") VIEW -->
+    <section id="view-digest" class="view">
+      <header>
+        <div>
+          <h1>Where Things Stand</h1>
+          <div class="subtitle">Per-space digest of open tasks, blockers, and recent completed wins — no need to ping a lead.</div>
+        </div>
+        <button class="btn" onclick="toast('Digest schedule: daily at 08:30 & 17:30')">Schedule Digest</button>
+      </header>
+      <div class="digest-grid">
+        <div class="digest-card">
+          <div class="card-top" style="margin:0"><span class="agent-name" style="font-size:16px">Space: acme</span><span class="chip approval">Lead: acme-lead</span></div>
+          <div class="kpi-row">
+            <div class="kpi"><strong>2</strong><span>Open Tasks</span></div>
+            <div class="kpi"><strong style="color:var(--amber)">2</strong><span>Blockers</span></div>
+            <div class="kpi"><strong style="color:var(--green)">3</strong><span>Done (24h)</span></div>
+          </div>
+          <div class="section-label" style="margin:4px 0 0">Blockers</div>
+          <ul class="digest-list">
+            <li><span class="chip perm">p14</span><span><strong>api</strong> waiting on push permission for <code>feat/orders-pagination</code>.</span></li>
+            <li><span class="chip esc">stuck</span><span><strong>web</strong> refused turn submit (1 message queued) — Nudge available.</span></li>
+          </ul>
+          <div class="section-label" style="margin:4px 0 0">Recent Results</div>
+          <ul class="digest-list">
+            <li><span class="chip approval">t58</span><span><strong>api</strong> merged cursor pagination endpoint (28/28 tests).</span></li>
+            <li><span class="chip approval">t57</span><span><strong>docs</strong> refreshed auth quickstart examples.</span></li>
+          </ul>
+        </div>
+
+        <div class="digest-card">
+          <div class="card-top" style="margin:0"><span class="agent-name" style="font-size:16px">Space: billing</span><span class="chip approval">Lead: billing-lead</span></div>
+          <div class="kpi-row">
+            <div class="kpi"><strong>1</strong><span>Open Tasks</span></div>
+            <div class="kpi"><strong style="color:var(--copper)">1</strong><span>Escalated</span></div>
+            <div class="kpi"><strong style="color:var(--green)">2</strong><span>Done (24h)</span></div>
+          </div>
+          <div class="section-label" style="margin:4px 0 0">Blockers</div>
+          <ul class="digest-list">
+            <li><span class="chip esc">t63</span><span><strong>ops</strong> waiting 6h for staging webhook secret rotation (Human task).</span></li>
+          </ul>
+          <div class="section-label" style="margin:4px 0 0">Recent Results</div>
+          <ul class="digest-list">
+            <li><span class="chip approval">t59</span><span><strong>billing-lead</strong> shipped invoice PDF export (42/42 tests).</span></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. AGENTS & SPACES VIEW -->
+    <section id="view-agents" class="view">
+      <header>
+        <div>
+          <h1>Agents &amp; Spaces</h1>
+          <div class="subtitle">Process-bound generation fencing · Shared folders supported · One canonical MCP tool schema.</div>
+        </div>
+        <div class="header-actions">
+          <button class="btn" onclick="toast('Toggled List / Org Chart view')">Org Chart</button>
+          <button class="btn primary" onclick="toast('Launch new agent')">+ New Agent</button>
+        </div>
+      </header>
+
+      <div class="claim-banner" id="claimBanner">
+        <div><strong>Unclaimed terminal opened in <code>/projects/acme/api</code></strong> (Claude Code · pid 4821) — pick how it joins:</div>
+        <div class="card-actions">
+          <button class="btn primary" style="padding:5px 10px;font-size:12px" onclick="document.getElementById('claimBanner').style.display='none';toast('Claimed as api (minted gen 3; gen 2 fenced)')">Claim as api</button>
+          <button class="btn subtle" style="padding:5px 10px;font-size:12px" onclick="document.getElementById('claimBanner').style.display='none';toast('Registered as new agent in /projects/acme/api')">New Agent</button>
+          <button class="btn" style="padding:5px 10px;font-size:12px" onclick="document.getElementById('claimBanner').style.display='none';toast('Ignored this terminal')">Ignore</button>
+        </div>
+      </div>
+
+      <div class="section-label"><span>Space: acme (Lead: acme-lead)</span><span>4 agents · 2 sharing /projects/acme</span></div>
+      <div class="agent-grid">
+        <div class="agent-card">
+          <div class="card-top" style="margin:0"><span class="agent-name">acme-lead <span class="chip approval">Lead</span></span><span class="state-dot working"><i></i>Working</span></div>
+          <div class="meta"><span class="id-tag">a1 · gen 4</span><span class="chip neutral">Claude · Tier 1</span><span class="id-tag">/projects/acme</span></div>
+          <div class="subtitle">Coordinating checkout pagination rollout across api and web.</div>
+          <div class="bar"><span style="width:42%"></span></div>
+        </div>
+        <div class="agent-card">
+          <div class="card-top" style="margin:0"><span class="agent-name">api</span><span class="state-dot waiting"><i></i>Waiting on You</span></div>
+          <div class="meta"><span class="id-tag">a2 · gen 2</span><span class="chip neutral">Claude · Tier 1</span><span class="id-tag">feat/orders-pagination</span></div>
+          <div class="subtitle">Waiting for permission p14 to push orders pagination branch.</div>
+          <div class="bar"><span style="width:58%"></span></div>
+        </div>
+        <div class="agent-card">
+          <div class="card-top" style="margin:0"><span class="agent-name">docs</span><span class="state-dot idle"><i></i>Idle 14m</span></div>
+          <div class="meta"><span class="id-tag">a3 · gen 1</span><span class="chip neutral">agy · Tier 2 (turn-start ack)</span></div>
+          <div class="subtitle">OpenAPI specs &amp; quickstart guides in /projects/acme (shared folder).</div>
+          <div class="bar"><span style="width:21%"></span></div>
+        </div>
+        <div class="agent-card stuck">
+          <div class="card-top" style="margin:0"><span class="agent-name">web</span><span class="state-dot stuck-s"><i></i>Stuck (turn refused)</span></div>
+          <div class="meta"><span class="id-tag">a4 · gen 3</span><span class="chip neutral">Claude · Tier 1</span><span class="id-tag">main</span></div>
+          <div class="subtitle">Submit failed 3×; 1 message waiting. Safe launcher nudge available.</div>
+          <div class="card-actions"><button class="btn primary" style="padding:4px 10px;font-size:12px" onclick="toast('Sent gentle nudge via launcher to web (a4)')">Nudge / Reload</button><button class="btn" style="padding:4px 10px;font-size:12px" onclick="toast('Focused terminal for web')">Focus</button></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. TASKS VIEW -->
+    <section id="view-tasks" class="view">
+      <header>
+        <div><h1>Tasks</h1><div class="subtitle">Tracked across /clear and restarts by agent_id · Notes broadcast down subtask trees.</div></div>
+        <button class="btn primary" onclick="toast('New Task dialog')">+ New Task</button>
+      </header>
+      <div class="board">
+        <div class="col"><h3><span>Open</span><span>1</span></h3><div class="t-card"><div class="meta"><span class="id-tag">t63</span><span class="chip esc">Escalated</span></div><strong>Rotate staging webhook secret</strong><span class="subtitle">Requested by ops · billing</span></div></div>
+        <div class="col"><h3><span>In Progress</span><span>2</span></h3><div class="t-card"><div class="meta"><span class="id-tag">t60</span><span class="chip approval">2/3 subtasks</span></div><strong>Orders cursor pagination</strong><span class="subtitle">Owner: acme-lead · acme</span></div><div class="t-card"><div class="meta"><span class="id-tag">t61</span><span class="chip neutral">subtask of t60</span></div><strong>Update OpenAPI docs</strong><span class="subtitle">Owner: docs · acme</span></div></div>
+        <div class="col"><h3><span>Done</span><span>1</span></h3><div class="t-card"><div class="meta"><span class="id-tag">t59</span><span class="chip approval">Done</span></div><strong>Invoice PDF export</strong><span class="subtitle">Owner: billing-lead · 42/42 tests</span></div></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"><span id="toastMsg"></span><button onclick="undoLast()">Undo</button></div>
+
+<script>
+  let lastCard = null, tmr;
+  function showView(id, btn) {
+    document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+    document.getElementById('view-' + id).classList.add('active');
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+    if (btn) btn.classList.add('active');
+  }
+  function toggleTheme() {
+    const h = document.documentElement;
+    const next = h.dataset.theme === 'dark' ? 'light' : 'dark';
+    h.dataset.theme = next;
+    document.getElementById('themeBtn').textContent = next === 'dark' ? 'Light Mode' : 'Dark Mode';
+  }
+  function resolveCard(id, msg) {
+    const el = document.getElementById(id); if (!el) return;
+    el.classList.add('resolved'); lastCard = el; updateCount(); toast(msg);
+  }
+  function undoLast() {
+    if (lastCard) { lastCard.classList.remove('resolved'); lastCard = null; updateCount(); }
+    document.getElementById('toast').classList.remove('show');
+  }
+  function updateCount() {
+    document.getElementById('inboxCount').textContent = document.querySelectorAll('#view-inbox .card:not(.fyi):not(.resolved)').length;
+  }
+  function toast(msg) {
+    document.getElementById('toastMsg').textContent = msg;
+    const t = document.getElementById('toast'); t.classList.add('show');
+    clearTimeout(tmr); tmr = setTimeout(() => t.classList.remove('show'), 4000);
+  }
+</script>
+</body>
+</html>
