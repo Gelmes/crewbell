@@ -1,12 +1,12 @@
 # Peerlink-Next UI & Experience Design
 
-> **Round 1 changes (from Peers Morgan's review):**
+> **Round 1 changes (from design review):**
 > - Added **paired-phone owner step-up** via WebAuthn passkey / Face ID / Touch ID so owners can approve sensitive setting changes while away from home (not only on the host screen).
 > - Added a **Notification & Escalation Policy** (quiet hours, re-ping / escalate unanswered items after N hours, and scheduled digest) so important items aren't missed.
 > - Added a **"Where Things Stand" per-space Digest** view beside the Inbox (open tasks, blockers, waiting items, recent wins) so users get instant status without pinging a lead.
 > - Replaced personal rule references with generic **Inbox-Safety Policy** wording.
 
-> **Round 2 changes (from the owner's review):**
+> **Round 2 changes (from product review):**
 > - Created an original brand identity (**Crewbell** — Warm Alabaster `#f9f9f8`, Warm Charcoal `#111110`, high-contrast monochrome actions, and Signal Copper `#c84b24` / `#ea673b`), completely distinct from Peerlink's emerald theme and dark-IDE palettes.
 > - Added original SVG logo ([logo.svg](../mockups/logo.svg)), full brand/palette sheet ([palette.html](../mockups/palette.html)), and rebuilt both interactive mockups in the new identity.
 > - Added **Start at Login + System Tray / Menu Bar** indicator and **idempotent Open-UI** behavior (`open` reuses the running web session, starting the hub only if stopped).

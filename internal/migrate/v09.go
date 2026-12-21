@@ -15,14 +15,15 @@ import (
 
 // Report summarizes what a read-only v0.9 import found (and wrote, unless DryRun is true).
 type Report struct {
-	SourceDir   string `json:"source_dir"`
-	DryRun      bool   `json:"dry_run"`
-	Spaces      int    `json:"spaces"`
-	Agents      int    `json:"agents"`
-	Tasks       int    `json:"tasks"`
-	Rules       int    `json:"rules"`
-	Counters    int    `json:"counters"`
-	ResumableID int    `json:"resumable_conversation_ids"`
+	SourceDir   string   `json:"source_dir"`
+	DryRun      bool     `json:"dry_run"`
+	Spaces      int      `json:"spaces"`
+	Agents      int      `json:"agents"`
+	Tasks       int      `json:"tasks"`
+	Rules       int      `json:"rules"`
+	Counters    int      `json:"counters"`
+	ResumableID int      `json:"resumable_conversation_ids"`
+	Collisions  []string `json:"collisions,omitempty"`
 }
 
 // ImportV09 reads legacy peerlink v0.9 JSON state files strictly read-only from srcDir
@@ -149,7 +150,11 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 			Status:             "offline",
 			CreatedAt:          tsOr(a.Created, now),
 			LastSeenAt:         tsOr(a.Seen, now),
-		}); err != nil && !strings.Contains(err.Error(), "UNIQUE") {
+		}); err != nil {
+			if err == store.ErrNameTaken {
+				rep.Collisions = append(rep.Collisions, fmt.Sprintf("agent %s (%s in space %s): name collision", a.ID, a.Name, sp))
+				continue
+			}
 			return rep, err
 		}
 	}
@@ -171,7 +176,11 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 			Title:        t.Title,
 			Notes:        notes,
 			CreatedAt:    tsOr(t.Created, now),
-		}); err != nil && !strings.Contains(err.Error(), "UNIQUE") {
+		}); err != nil {
+			if strings.Contains(err.Error(), "UNIQUE constraint failed: tasks.id") {
+				rep.Collisions = append(rep.Collisions, fmt.Sprintf("task %s: already exists", t.ID))
+				continue
+			}
 			return rep, err
 		}
 	}
@@ -187,7 +196,11 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 			Status:     nonEmpty(r.Status, "active"),
 			ProposedBy: r.ProposedBy,
 			CreatedAt:  tsOr(r.Created, now),
-		}); err != nil && !strings.Contains(err.Error(), "UNIQUE") {
+		}); err != nil {
+			if strings.Contains(err.Error(), "UNIQUE constraint failed: rules.id") {
+				rep.Collisions = append(rep.Collisions, fmt.Sprintf("rule %s: already exists", r.ID))
+				continue
+			}
 			return rep, err
 		}
 	}

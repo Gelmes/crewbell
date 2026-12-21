@@ -1,13 +1,13 @@
 # Peerlink-Next System Design
 
-> **Round 1 changes (from Peers Morgan's review):**
+> **Round 1 changes (from design review):**
 > - Added **within-generation fencing & process binding**: tokens bind to their first OS process (`pid` + start time); one live stream per generation (same-process reload replaces cleanly; child/other-process reuse is refused `409`).
 > - Replaced invisible draft sessions with an explicit **one-tap Claim / New Agent / Ignore** choice for manually opened sessions (aligning with the 2-minute quickstart).
 > - Stated the **same-OS-user threat model** explicitly: file permissions (`0600`) don't stop local agents, so owner auth relies on memory-only tokens + out-of-band confirmation (host screen **or** paired-phone passkey/biometric step-up).
 > - Standardized on **one canonical MCP tool schema** served by the hub to all runtimes (Claude Code included), reducing adapters to thin lifecycle hooks only.
 > - Added **conversation-ID preservation** in the v0.9 importer so resumed agents keep their existing conversations; stated **v1 is single-machine** (multi-machine federation post-v1); replaced personal rule IDs with generic **"Inbox-Safety Policy"**.
 
-> **Round 2 changes (from the owner's review):**
+> **Round 2 changes (from product review):**
 > - Added **Always-Running & System Tray** design (start at login via Windows Startup/Task, macOS LaunchAgent, Linux systemd user unit / XDG autostart + native tray/menu bar icon).
 > - Added **Idempotent Open-UI command** (`<app> open` / `/<app> web`): opens the already-running web session in the browser directly, starting the hub *only* if it isn't running.
 > - Proposed **new public name** (`Crewbell` top pick; `Waydesk` and `Signalpost` alternates — verified zero clashes on GitHub/npm).

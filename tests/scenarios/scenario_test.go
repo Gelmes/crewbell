@@ -27,6 +27,18 @@ func TestScenarioLaunchFencingSSEAndContinuation(t *testing.T) {
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
+	// 0. Cross-origin POST and unauthenticated POST are refused.
+	xoReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/agents", bytes.NewBufferString(`{"canonical_name":"x"}`))
+	xoReq.Header.Set("Content-Type", "application/json")
+	xoReq.Header.Set("Origin", "https://evil.example")
+	xoReq.Header.Set("X-Crewbell-Key", hubKey)
+	if resp, err := http.DefaultClient.Do(xoReq); err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin POST, got err=%v resp=%v", err, resp)
+	}
+	if code := postStatus(t, ts.URL+"/v1/messages", `{"to_kind":"user","to_ref":"user","text":"unauth"}`, "", "", 0); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated send_message, got %d", code)
+	}
+
 	// 1. Create two agents: api and web (owner auth).
 	var apiAgent, webAgent store.Agent
 	postJSON(t, ts.URL+"/v1/agents", `{"canonical_name":"api","space":"acme","cwd":"/projects/acme/api"}`, hubKey, "", 0, &apiAgent)

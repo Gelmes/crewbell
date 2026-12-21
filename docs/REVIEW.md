@@ -1,6 +1,6 @@
 # Peerlink System-Level Review
 
-> **Round 1 changes (from Peers Morgan's review):**
+> **Round 1 changes (from design review):**
 > - Replaced "newest lease wins" with **launch-generation fencing** (per-launch credential + monotonic generation, including on reboot-resume and manual `--resume`) so stale processes can never steal an agent back.
 > - Added **per-agent credentials** as an explicit trust boundary (eliminating shared-key impersonation).
 > - Added **per-runtime capability declarations** (`wake`, `confirm_in_turn`, `busy`, `prompts`) with explicit degraded modes and **push over polling**.

@@ -1,6 +1,6 @@
 # Comparable Tools & Ecosystem Review
 
-> **Round 1 changes (from Peers Morgan's review):**
+> **Round 1 changes (from design review):**
 > - Clearly marked **advisory file locks** (from MCP Agent Mail) and **kanban/diff workspace views** (from Vibe Kanban / Conductor) as **post-v1 / optional extensions**, keeping v1 core small and focused.
 
 Before designing a new Peerlink from scratch, we surveyed nine leading tools across four adjacent categories: **inter-agent messaging**, **multi-session coding managers**, **agent orchestrators**, and **human-in-the-loop (HITL) approval inboxes**.
