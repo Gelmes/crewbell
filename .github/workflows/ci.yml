@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Go vet
+        run: go vet ./...
+      - name: Go test
+        run: go test -v ./...
+      - name: Build single binary
+        run: go build ./cmd/crewbell
+      - name: Web UI JS syntax check
+        run: node --check internal/webui/static/app.js
+      - name: File-size guideline check (warn > 1000 LOC)
+        shell: bash
+        run: |
+          while IFS= read -r f; do
+            lines=$(wc -l < "$f")
+            if [ "$lines" -gt 1000 ]; then
+              echo "::warning file=$f::File has $lines lines (guideline: ~300-500 target, ~1000 soft limit — note reason in file or PR)"
+            fi
+          done < <(find cmd internal tests -type f \( -name '*.go' -o -name '*.js' -o -name '*.ts' -o -name '*.css' \))

@@ -17,6 +17,7 @@ import (
 	"github.com/crewbell/crewbell/internal/autostart"
 	"github.com/crewbell/crewbell/internal/events"
 	"github.com/crewbell/crewbell/internal/mcp"
+	"github.com/crewbell/crewbell/internal/migrate"
 	"github.com/crewbell/crewbell/internal/openui"
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
@@ -42,6 +43,8 @@ func main() {
 		runOpen(args)
 	case "autostart":
 		runAutostart(args)
+	case "import":
+		runImport(args)
 	default:
 		usage()
 		os.Exit(2)
@@ -49,7 +52,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|open|web|autostart|mcp|status|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|open|web|autostart|import|mcp|status|version> [flags]")
 }
 
 func defaultHome() string {
@@ -209,4 +212,34 @@ func runAutostart(args []string) {
 		}
 		fmt.Printf("autostart installed=%v (%s)\n", ok, p)
 	}
+}
+
+func runImport(args []string) {
+	fs := flag.NewFlagSet("import", flag.ExitOnError)
+	from := fs.String("from", "", "path to legacy peerlink v0.9 state directory (read-only)")
+	home := fs.String("home", defaultHome(), "target Crewbell data directory")
+	dryRun := fs.Bool("dry-run", false, "inspect legacy state without writing")
+	_ = fs.Parse(args)
+
+	if *from == "" {
+		fmt.Fprintln(os.Stderr, "crewbell import: --from <dir> is required")
+		os.Exit(2)
+	}
+	var st *store.Store
+	if !*dryRun {
+		var err error
+		st, err = store.Open(filepath.Join(*home, "crewbell.db"))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "crewbell import: open store: %v\n", err)
+			os.Exit(1)
+		}
+		defer st.Close()
+	}
+	rep, err := migrate.ImportV09(context.Background(), *from, st, *dryRun)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell import: %v\n", err)
+		os.Exit(1)
+	}
+	b, _ := json.MarshalIndent(rep, "", "  ")
+	fmt.Println(string(b))
 }
