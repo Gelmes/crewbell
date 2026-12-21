@@ -9,15 +9,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/crewbell/crewbell/internal/delivery"
 	"github.com/crewbell/crewbell/internal/events"
+	"github.com/crewbell/crewbell/internal/identity"
 	"github.com/crewbell/crewbell/internal/mcp"
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
 )
 
-// Server exposes Crewbell's versioned /v1 REST + MCP HTTP endpoints.
+// Server exposes Crewbell's versioned /v1 REST + SSE + MCP HTTP endpoints.
 type Server struct {
 	store     *store.Store
+	identity  *identity.Manager
+	broker    *delivery.Broker
 	mcp       *mcp.Server
 	log       *events.Logger
 	startedAt time.Time
@@ -25,14 +29,20 @@ type Server struct {
 }
 
 func New(st *store.Store, log *events.Logger) *Server {
+	mgr := identity.NewManager(st)
+	broker := delivery.NewBroker(st, log)
+	mgr.OnFence(broker.Fence)
 	s := &Server{
 		store:     st,
+		identity:  mgr,
+		broker:    broker,
 		mcp:       mcp.New(st),
 		log:       log,
 		startedAt: time.Now(),
 		mux:       http.NewServeMux(),
 	}
 	s.routes()
+	s.routesM2()
 	return s
 }
 

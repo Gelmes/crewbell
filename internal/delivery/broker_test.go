@@ -1,0 +1,100 @@
+package delivery
+
+import (
+	"context"
+	"testing"
+
+	"github.com/crewbell/crewbell/internal/events"
+	"github.com/crewbell/crewbell/internal/store"
+)
+
+func TestDeliveryPushAckAcrossGenerationsAndHotReload(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	a1, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "api", Space: "acme"})
+	a2, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "web", Space: "acme"})
+	log, _ := events.Open("")
+	b := NewBroker(st, log)
+
+	// Attach stream on gen 1; hot-reload replaces stream cleanly.
+	ch1, _ := b.AttachStream(a2.ID, 1, 100)
+	ch2, detach2 := b.AttachStream(a2.ID, 1, 100)
+	defer detach2()
+
+	ev := <-ch1
+	if ev.Type != "stream_replaced" {
+		t.Fatalf("expected stream_replaced on old stream, got %+v", ev)
+	}
+
+	// Send message -> pushed immediately to ch2.
+	sent, err := b.Send(ctx, Message{FromAgentID: a1.ID, FromName: "api", ToKind: "agent", ToRef: a2.ID, Text: "Ready?", ExpectsReply: true, Wake: true})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	pushed := <-ch2
+	if pushed.Type != "message" || pushed.Message == nil || pushed.Message.ID != sent.ID {
+		t.Fatalf("expected pushed message %s, got %+v", sent.ID, pushed)
+	}
+
+	// PullDue hands it out, Ack(transport) + Ack(seen_in_turn) stops redelivery permanently (even if called twice).
+	due, err := b.PullDue(ctx, a2.ID)
+	if err != nil || len(due) != 1 {
+		t.Fatalf("expected 1 due msg, got %d err=%v", len(due), err)
+	}
+	if err := b.Ack(ctx, a2.ID, []string{sent.ID}, "seen_in_turn", nil); err != nil {
+		t.Fatalf("ack seen_in_turn: %v", err)
+	}
+	// Duplicate transport ack must not downgrade seen_in_turn!
+	if err := b.Ack(ctx, a2.ID, []string{sent.ID}, "transport", nil); err != nil {
+		t.Fatalf("idempotent ack: %v", err)
+	}
+	dueAgain, _ := b.PullDue(ctx, a2.ID)
+	if len(dueAgain) != 0 {
+		t.Fatalf("expected 0 due msgs after seen_in_turn, got %d", len(dueAgain))
+	}
+
+	// Fencing closes old generation stream immediately.
+	b.Fence(a2.ID, 2)
+	fenced := <-ch2
+	if fenced.Type != "fenced" {
+		t.Fatalf("expected fenced event, got %+v", fenced)
+	}
+}
+
+func TestAuditedCloseThreadOnUserInboxItem(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	a1, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "web", Space: "acme"})
+	log, _ := events.Open("")
+	b := NewBroker(st, log)
+
+	m, err := b.Send(ctx, Message{FromAgentID: a1.ID, FromName: "web", ToKind: "user", ToRef: "user", Text: "Ship behind flag?", ExpectsReply: true, Options: []string{"Yes", "No"}})
+	if err != nil {
+		t.Fatalf("send user question: %v", err)
+	}
+
+	// Closing without a reason must fail (Inbox-safety policy).
+	if _, err := b.CloseThreads(ctx, a1.ID, []string{m.ID}, ""); err == nil {
+		t.Fatalf("expected close_thread without reason to fail")
+	}
+
+	// Closing with a reason succeeds and posts an audited FYI notice.
+	closed, err := b.CloseThreads(ctx, a1.ID, []string{m.ID}, "Superseded by staging deploy")
+	if err != nil || len(closed) != 1 {
+		t.Fatalf("audited close failed: %v %v", closed, err)
+	}
+	fyis, _ := st.ListInbox("open")
+	if len(fyis) != 1 || fyis[0].Kind != "fyi" {
+		t.Fatalf("expected 1 open audited FYI in inbox, got %+v", fyis)
+	}
+}
