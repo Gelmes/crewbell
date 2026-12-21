@@ -1,0 +1,216 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"time"
+)
+
+var ErrNotFound = errors.New("not found")
+
+// Space is a declared team boundary.
+type Space struct {
+	Name        string `json:"name"`
+	Parent      string `json:"parent,omitempty"`
+	LeadAgent   string `json:"lead_agent,omitempty"`
+	Description string `json:"description,omitempty"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+// Agent is a durable, explicitly identified peer. Names are display labels only.
+type Agent struct {
+	ID                 string `json:"id"`
+	CanonicalName      string `json:"canonical_name"`
+	Space              string `json:"space"`
+	Cwd                string `json:"cwd"`
+	Role               string `json:"role,omitempty"`
+	Summary            string `json:"summary,omitempty"`
+	Headline           string `json:"headline,omitempty"`
+	CLIKind            string `json:"cli_kind"`
+	IsWorker           bool   `json:"is_worker"`
+	HiredBy            string `json:"hired_by,omitempty"`
+	Muted              bool   `json:"muted"`
+	ActiveGeneration   int64  `json:"active_generation"`
+	LastConversationID string `json:"last_conversation_id,omitempty"`
+	Status             string `json:"status"`
+	Busy               bool   `json:"busy"`
+	Model              string `json:"model,omitempty"`
+	Branch             string `json:"branch,omitempty"`
+	CapabilitiesJSON   string `json:"capabilities_json,omitempty"`
+	CreatedAt          int64  `json:"created_at"`
+	LastSeenAt         int64  `json:"last_seen_at"`
+	RetiredAt          int64  `json:"retired_at,omitempty"`
+}
+
+func (s *Store) UpsertSpace(ctx context.Context, sp Space) error {
+	sp.Name = strings.ToLower(strings.TrimSpace(sp.Name))
+	if sp.Name == "" {
+		sp.Name = "default"
+	}
+	if sp.CreatedAt == 0 {
+		sp.CreatedAt = time.Now().Unix()
+	}
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`
+			INSERT INTO spaces(name, parent, lead_agent, description, created_at)
+			VALUES(?, ?, ?, ?, ?)
+			ON CONFLICT(name) DO UPDATE SET
+				parent=excluded.parent,
+				lead_agent=excluded.lead_agent,
+				description=excluded.description`,
+			sp.Name, strings.ToLower(strings.TrimSpace(sp.Parent)), sp.LeadAgent, sp.Description, sp.CreatedAt)
+		return err
+	})
+}
+
+func (s *Store) ListSpaces() ([]Space, error) {
+	rows, err := s.db.Query(`SELECT name, parent, lead_agent, description, created_at FROM spaces ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Space
+	for rows.Next() {
+		var sp Space
+		if err := rows.Scan(&sp.Name, &sp.Parent, &sp.LeadAgent, &sp.Description, &sp.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, sp)
+	}
+	return out, rows.Err()
+}
+
+// CreateAgent allocates an immutable agent_id (a1, a2...) without mutating canonical_name on collisions.
+func (s *Store) CreateAgent(ctx context.Context, a Agent) (Agent, error) {
+	if strings.TrimSpace(a.Space) == "" {
+		a.Space = "default"
+	}
+	if strings.TrimSpace(a.CLIKind) == "" {
+		a.CLIKind = "mcp"
+	}
+	if strings.TrimSpace(a.Status) == "" {
+		a.Status = "offline"
+	}
+	if a.CapabilitiesJSON == "" {
+		a.CapabilitiesJSON = "{}"
+	}
+	now := time.Now().Unix()
+	if a.CreatedAt == 0 {
+		a.CreatedAt = now
+	}
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		if a.ID == "" {
+			id, err := NextIDTx(tx, "agent", "a")
+			if err != nil {
+				return err
+			}
+			a.ID = id
+		}
+		_, err := tx.Exec(`
+			INSERT INTO agents(id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
+				muted, active_generation, last_conversation_id, status, busy, model, branch, capabilities_json, created_at, last_seen_at, retired_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			a.ID, a.CanonicalName, strings.ToLower(a.Space), a.Cwd, a.Role, a.Summary, a.Headline, a.CLIKind,
+			boolInt(a.IsWorker), a.HiredBy, boolInt(a.Muted), a.ActiveGeneration, a.LastConversationID,
+			a.Status, boolInt(a.Busy), a.Model, a.Branch, a.CapabilitiesJSON, a.CreatedAt, a.LastSeenAt, a.RetiredAt)
+		return err
+	})
+	return a, err
+}
+
+func (s *Store) GetAgent(id string) (Agent, error) {
+	row := s.db.QueryRow(`
+		SELECT id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
+			muted, active_generation, last_conversation_id, status, busy, model, branch, capabilities_json,
+			created_at, last_seen_at, retired_at
+		FROM agents WHERE id = ?`, id)
+	a, err := scanAgent(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Agent{}, ErrNotFound
+	}
+	return a, err
+}
+
+func (s *Store) ListAgents(space string) ([]Agent, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if space != "" {
+		rows, err = s.db.Query(`
+			SELECT id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
+				muted, active_generation, last_conversation_id, status, busy, model, branch, capabilities_json,
+				created_at, last_seen_at, retired_at
+			FROM agents WHERE retired_at = 0 AND space = ? ORDER BY canonical_name, id`, strings.ToLower(space))
+	} else {
+		rows, err = s.db.Query(`
+			SELECT id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
+				muted, active_generation, last_conversation_id, status, busy, model, branch, capabilities_json,
+				created_at, last_seen_at, retired_at
+			FROM agents WHERE retired_at = 0 ORDER BY space, canonical_name, id`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Agent
+	for rows.Next() {
+		a, err := scanAgent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateAgentFields(ctx context.Context, id string, fn func(a *Agent)) (Agent, error) {
+	var updated Agent
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		row := tx.QueryRow(`
+			SELECT id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
+				muted, active_generation, last_conversation_id, status, busy, model, branch, capabilities_json,
+				created_at, last_seen_at, retired_at
+			FROM agents WHERE id = ?`, id)
+		a, err := scanAgent(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		fn(&a)
+		_, err = tx.Exec(`
+			UPDATE agents SET canonical_name=?, space=?, cwd=?, role=?, summary=?, headline=?, muted=?,
+				active_generation=?, last_conversation_id=?, status=?, busy=?, model=?, branch=?,
+				capabilities_json=?, last_seen_at=?, retired_at=?
+			WHERE id = ?`,
+			a.CanonicalName, strings.ToLower(a.Space), a.Cwd, a.Role, a.Summary, a.Headline, boolInt(a.Muted),
+			a.ActiveGeneration, a.LastConversationID, a.Status, boolInt(a.Busy), a.Model, a.Branch,
+			a.CapabilitiesJSON, a.LastSeenAt, a.RetiredAt, a.ID)
+		updated = a
+		return err
+	})
+	return updated, err
+}
+
+type rowScanner interface{ Scan(dest ...any) error }
+
+func scanAgent(r rowScanner) (Agent, error) {
+	var a Agent
+	var isW, muted, busy int
+	err := r.Scan(&a.ID, &a.CanonicalName, &a.Space, &a.Cwd, &a.Role, &a.Summary, &a.Headline, &a.CLIKind,
+		&isW, &a.HiredBy, &muted, &a.ActiveGeneration, &a.LastConversationID, &a.Status, &busy,
+		&a.Model, &a.Branch, &a.CapabilitiesJSON, &a.CreatedAt, &a.LastSeenAt, &a.RetiredAt)
+	a.IsWorker, a.Muted, a.Busy = isW != 0, muted != 0, busy != 0
+	return a, err
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

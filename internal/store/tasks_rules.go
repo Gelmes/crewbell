@@ -1,0 +1,336 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const MinDefaultDelaySeconds = 24 * 3600 // Inbox-safety policy: >= 24h (1 day) minimum default delay
+
+type TaskNote struct {
+	By      string `json:"by"`
+	Text    string `json:"text"`
+	Blocked bool   `json:"blocked,omitempty"`
+	Ts      int64  `json:"ts"`
+}
+
+type Task struct {
+	ID               string     `json:"id"`
+	ParentID         string     `json:"parent_id,omitempty"`
+	OwnerAgentID     string     `json:"owner_agent_id"`
+	RequesterAgentID string     `json:"requester_agent_id,omitempty"`
+	Space            string     `json:"space"`
+	Status           string     `json:"status"`
+	Title            string     `json:"title"`
+	Notes            []TaskNote `json:"notes"`
+	Blocked          bool       `json:"blocked"`
+	CreatedAt        int64      `json:"created_at"`
+	UpdatedAt        int64      `json:"updated_at"`
+}
+
+type Rule struct {
+	ID         string `json:"id"`
+	Space      string `json:"space,omitempty"`
+	Text       string `json:"text"`
+	Status     string `json:"status"`
+	ProposedBy string `json:"proposed_by,omitempty"`
+	CreatedAt  int64  `json:"created_at"`
+}
+
+type InboxItem struct {
+	ID           string   `json:"id"`
+	Kind         string   `json:"kind"` // permission, question, spawn, proposal, task, fyi
+	AgentID      string   `json:"agent_id,omitempty"`
+	Space        string   `json:"space"`
+	RefID        string   `json:"ref_id,omitempty"`
+	Title        string   `json:"title"`
+	Body         string   `json:"body,omitempty"`
+	PayloadJSON  string   `json:"payload_json,omitempty"`
+	Options      []string `json:"options,omitempty"`
+	DefaultValue string   `json:"default_value,omitempty"`
+	DefaultAt    int64    `json:"default_at,omitempty"`
+	Status       string   `json:"status"` // open, resolved, dismissed
+	Resolution   string   `json:"resolution,omitempty"`
+	CreatedAt    int64    `json:"created_at"`
+	ResolvedAt   int64    `json:"resolved_at,omitempty"`
+}
+
+func (s *Store) CreateTask(ctx context.Context, t Task) (Task, error) {
+	if strings.TrimSpace(t.Space) == "" {
+		t.Space = "default"
+	}
+	if t.Status == "" {
+		t.Status = "open"
+	}
+	now := time.Now().Unix()
+	if t.CreatedAt == 0 {
+		t.CreatedAt = now
+	}
+	t.UpdatedAt = now
+	if t.Notes == nil {
+		t.Notes = []TaskNote{}
+	}
+	notesRaw, _ := json.Marshal(t.Notes)
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		if t.ID == "" {
+			id, err := NextIDTx(tx, "task", "t")
+			if err != nil {
+				return err
+			}
+			t.ID = id
+		}
+		_, err := tx.Exec(`
+			INSERT INTO tasks(id, parent_id, owner_agent_id, requester_agent_id, space, status, title, notes_json, blocked, created_at, updated_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			t.ID, t.ParentID, t.OwnerAgentID, t.RequesterAgentID, strings.ToLower(t.Space), t.Status, t.Title,
+			string(notesRaw), boolInt(t.Blocked), t.CreatedAt, t.UpdatedAt)
+		return err
+	})
+	return t, err
+}
+
+func (s *Store) GetTask(id string) (Task, error) {
+	var t Task
+	var notesRaw string
+	var blocked int
+	err := s.db.QueryRow(`
+		SELECT id, parent_id, owner_agent_id, requester_agent_id, space, status, title, notes_json, blocked, created_at, updated_at
+		FROM tasks WHERE id = ?`, id).Scan(
+		&t.ID, &t.ParentID, &t.OwnerAgentID, &t.RequesterAgentID, &t.Space, &t.Status, &t.Title,
+		&notesRaw, &blocked, &t.CreatedAt, &t.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Task{}, ErrNotFound
+	}
+	if err != nil {
+		return Task{}, err
+	}
+	t.Blocked = blocked != 0
+	_ = json.Unmarshal([]byte(notesRaw), &t.Notes)
+	if t.Notes == nil {
+		t.Notes = []TaskNote{}
+	}
+	return t, nil
+}
+
+func (s *Store) ListTasks(space string) ([]Task, error) {
+	q := `SELECT id, parent_id, owner_agent_id, requester_agent_id, space, status, title, notes_json, blocked, created_at, updated_at FROM tasks`
+	var args []any
+	if space != "" {
+		q += ` WHERE space = ?`
+		args = append(args, strings.ToLower(space))
+	}
+	q += ` ORDER BY created_at DESC`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Task
+	for rows.Next() {
+		var t Task
+		var notesRaw string
+		var blocked int
+		if err := rows.Scan(&t.ID, &t.ParentID, &t.OwnerAgentID, &t.RequesterAgentID, &t.Space, &t.Status,
+			&t.Title, &notesRaw, &blocked, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, err
+		}
+		t.Blocked = blocked != 0
+		_ = json.Unmarshal([]byte(notesRaw), &t.Notes)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateTaskStatus(ctx context.Context, id, status string, note *TaskNote) (Task, error) {
+	var updated Task
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var t Task
+		var notesRaw string
+		var blocked int
+		err := tx.QueryRow(`
+			SELECT id, parent_id, owner_agent_id, requester_agent_id, space, status, title, notes_json, blocked, created_at, updated_at
+			FROM tasks WHERE id = ?`, id).Scan(
+			&t.ID, &t.ParentID, &t.OwnerAgentID, &t.RequesterAgentID, &t.Space, &t.Status, &t.Title,
+			&notesRaw, &blocked, &t.CreatedAt, &t.UpdatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		t.Blocked = blocked != 0
+		_ = json.Unmarshal([]byte(notesRaw), &t.Notes)
+		if status != "" {
+			t.Status = status
+		}
+		if note != nil && strings.TrimSpace(note.Text) != "" {
+			if note.Ts == 0 {
+				note.Ts = time.Now().Unix()
+			}
+			t.Notes = append(t.Notes, *note)
+			if note.Blocked {
+				t.Blocked = true
+			}
+		}
+		t.UpdatedAt = time.Now().Unix()
+		raw, _ := json.Marshal(t.Notes)
+		_, err = tx.Exec(`UPDATE tasks SET status=?, notes_json=?, blocked=?, updated_at=? WHERE id=?`,
+			t.Status, string(raw), boolInt(t.Blocked), t.UpdatedAt, t.ID)
+		updated = t
+		return err
+	})
+	return updated, err
+}
+
+func (s *Store) CreateRule(ctx context.Context, r Rule) (Rule, error) {
+	if r.Status == "" {
+		r.Status = "pending"
+	}
+	if r.CreatedAt == 0 {
+		r.CreatedAt = time.Now().Unix()
+	}
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		if r.ID == "" {
+			id, err := NextIDTx(tx, "rule", "r")
+			if err != nil {
+				return err
+			}
+			r.ID = id
+		}
+		_, err := tx.Exec(`INSERT INTO rules(id, space, text, status, proposed_by, created_at) VALUES(?, ?, ?, ?, ?, ?)`,
+			r.ID, strings.ToLower(r.Space), r.Text, r.Status, r.ProposedBy, r.CreatedAt)
+		return err
+	})
+	return r, err
+}
+
+func (s *Store) ListRules(space string, onlyActive bool) ([]Rule, error) {
+	q := `SELECT id, space, text, status, proposed_by, created_at FROM rules WHERE 1=1`
+	var args []any
+	if space != "" {
+		q += ` AND (space = '' OR space = ?)`
+		args = append(args, strings.ToLower(space))
+	}
+	if onlyActive {
+		q += ` AND status = 'active'`
+	}
+	q += ` ORDER BY created_at ASC`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Rule
+	for rows.Next() {
+		var r Rule
+		if err := rows.Scan(&r.ID, &r.Space, &r.Text, &r.Status, &r.ProposedBy, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// CreateInboxItem enforces the Inbox-safety policy: any fallback default must wait >= 24h.
+func (s *Store) CreateInboxItem(ctx context.Context, item InboxItem) (InboxItem, error) {
+	now := time.Now().Unix()
+	if item.CreatedAt == 0 {
+		item.CreatedAt = now
+	}
+	if item.Status == "" {
+		item.Status = "open"
+	}
+	if item.Space == "" {
+		item.Space = "default"
+	}
+	if item.PayloadJSON == "" {
+		item.PayloadJSON = "{}"
+	}
+	if item.DefaultValue != "" {
+		if item.DefaultAt == 0 {
+			item.DefaultAt = item.CreatedAt + MinDefaultDelaySeconds
+		} else if item.DefaultAt-item.CreatedAt < MinDefaultDelaySeconds {
+			return InboxItem{}, fmt.Errorf("inbox-safety policy: default delay must be at least 24h")
+		}
+	}
+	optsRaw, _ := json.Marshal(item.Options)
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		if item.ID == "" {
+			prefix := "i"
+			if item.Kind == "proposal" || item.Kind == "permission" {
+				prefix = "p"
+			}
+			id, err := NextIDTx(tx, "inbox_"+prefix, prefix)
+			if err != nil {
+				return err
+			}
+			item.ID = id
+		}
+		_, err := tx.Exec(`
+			INSERT INTO inbox_items(id, kind, agent_id, space, ref_id, title, body, payload_json, options_json,
+				default_value, default_at, status, resolution, created_at, resolved_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			item.ID, item.Kind, item.AgentID, strings.ToLower(item.Space), item.RefID, item.Title, item.Body,
+			item.PayloadJSON, string(optsRaw), item.DefaultValue, item.DefaultAt, item.Status, item.Resolution,
+			item.CreatedAt, item.ResolvedAt)
+		return err
+	})
+	return item, err
+}
+
+func (s *Store) ListInbox(status string) ([]InboxItem, error) {
+	q := `SELECT id, kind, agent_id, space, ref_id, title, body, payload_json, options_json,
+		default_value, default_at, status, resolution, created_at, resolved_at FROM inbox_items`
+	var args []any
+	if status != "" {
+		q += ` WHERE status = ?`
+		args = append(args, status)
+	}
+	q += ` ORDER BY created_at ASC`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []InboxItem
+	for rows.Next() {
+		var it InboxItem
+		var optsRaw string
+		if err := rows.Scan(&it.ID, &it.Kind, &it.AgentID, &it.Space, &it.RefID, &it.Title, &it.Body,
+			&it.PayloadJSON, &optsRaw, &it.DefaultValue, &it.DefaultAt, &it.Status, &it.Resolution,
+			&it.CreatedAt, &it.ResolvedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(optsRaw), &it.Options)
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ResolveInboxItem(ctx context.Context, id, resolution string) (InboxItem, error) {
+	var out InboxItem
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		now := time.Now().Unix()
+		res, err := tx.Exec(`UPDATE inbox_items SET status='resolved', resolution=?, resolved_at=? WHERE id=?`, resolution, now, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		var optsRaw string
+		err = tx.QueryRow(`SELECT id, kind, agent_id, space, ref_id, title, body, payload_json, options_json,
+			default_value, default_at, status, resolution, created_at, resolved_at FROM inbox_items WHERE id=?`, id).Scan(
+			&out.ID, &out.Kind, &out.AgentID, &out.Space, &out.RefID, &out.Title, &out.Body,
+			&out.PayloadJSON, &optsRaw, &out.DefaultValue, &out.DefaultAt, &out.Status, &out.Resolution,
+			&out.CreatedAt, &out.ResolvedAt)
+		_ = json.Unmarshal([]byte(optsRaw), &out.Options)
+		return err
+	})
+	return out, err
+}

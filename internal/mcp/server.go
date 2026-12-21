@@ -1,0 +1,301 @@
+package mcp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/crewbell/crewbell/internal/store"
+	"github.com/crewbell/crewbell/internal/version"
+)
+
+// ToolDef is one tool in Crewbell's single canonical MCP schema served to all runtimes.
+type ToolDef struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+// Server serves Crewbell's canonical MCP tools over stdio or Streamable HTTP.
+type Server struct {
+	store *store.Store
+}
+
+func New(st *store.Store) *Server {
+	return &Server{store: st}
+}
+
+// Tools returns the single canonical tool schema shared by Claude Code, agy, and generic MCP clients.
+func (s *Server) Tools() []ToolDef {
+	str := map[string]any{"type": "string"}
+	b := map[string]any{"type": "boolean"}
+	obj := func(props map[string]any, req ...string) map[string]any {
+		m := map[string]any{"type": "object", "properties": props}
+		if len(req) > 0 {
+			m["required"] = req
+		}
+		return m
+	}
+	return []ToolDef{
+		{Name: "list_peers", Description: "List live peers in your space with folder, branch, status, and summary.", InputSchema: obj(map[string]any{})},
+		{Name: "send_message", Description: "Message a peer by name/id, your space lead, or 'user' (reaches the Inbox by default).",
+			InputSchema: obj(map[string]any{
+				"to": str, "text": str, "expects_reply": b, "reply_to": str,
+				"kind":          map[string]any{"type": "string", "enum": []string{"message", "task", "announcement"}},
+				"options":       map[string]any{"type": "array", "items": str},
+				"task":          str,
+				"parent_task":   str,
+				"default":       str,
+				"default_after": map[string]any{"type": "string", "description": "Wait before default applies (minimum 24h / 1d)"},
+			}, "text")},
+		{Name: "update_task", Description: "Update a task you own (in_progress, done, failed, cancelled) with a brief note.",
+			InputSchema: obj(map[string]any{
+				"id": str, "status": map[string]any{"type": "string", "enum": []string{"in_progress", "done", "failed", "cancelled"}}, "note": str,
+			}, "id")},
+		{Name: "task", Description: "Show a task record or append a note (action: show | note).",
+			InputSchema: obj(map[string]any{
+				"id": str, "action": map[string]any{"type": "string", "enum": []string{"show", "note"}}, "text": str, "blocked": b,
+			}, "id")},
+		{Name: "close_thread", Description: "Close handled threads. Closing an unanswered user Inbox item requires a reason and notifies the user.",
+			InputSchema: obj(map[string]any{
+				"ids": map[string]any{"type": "array", "items": str}, "reason": str,
+			}, "ids")},
+		{Name: "set_summary", Description: "Set the short summary peers see for you.", InputSchema: obj(map[string]any{"summary": str}, "summary")},
+		{Name: "set_role", Description: "Set your role description.", InputSchema: obj(map[string]any{"role": str}, "role")},
+		{Name: "rename", Description: "Change your display name (never mutates your immutable agent_id).", InputSchema: obj(map[string]any{"name": str}, "name")},
+		{Name: "retire", Description: "Retire yourself cleanly once this turn ends.", InputSchema: obj(map[string]any{"agent": str})},
+		{Name: "rule", Description: "List active standing rules or propose a new one for owner approval.",
+			InputSchema: obj(map[string]any{
+				"action": map[string]any{"type": "string", "enum": []string{"list", "add"}}, "text": str,
+			})},
+		{Name: "propose_admin", Description: "Propose an owner-only administrative change (e.g. remove offline agent, change setting) for 1-tap Inbox approval.",
+			InputSchema: obj(map[string]any{"action": str, "summary": str, "params": map[string]any{"type": "object"}}, "action", "summary")},
+		{Name: "request_spawn", Description: "Ask the owner to start a new agent or worker in a folder.",
+			InputSchema: obj(map[string]any{
+				"dir": str, "purpose": str, "space": str, "name": str, "role": str, "worker": b,
+				"cli": map[string]any{"type": "string", "enum": []string{"claude", "agy", "mcp"}},
+			}, "dir", "purpose")},
+	}
+}
+
+type rpcReq struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      any             `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type rpcResp struct {
+	JSONRPC string    `json:"jsonrpc"`
+	ID      any       `json:"id"`
+	Result  any       `json:"result,omitempty"`
+	Error   *rpcError `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+// HandleRequest handles one JSON-RPC 2.0 MCP request on behalf of agentID (empty for anonymous/read-only).
+func (s *Server) HandleRequest(ctx context.Context, agentID string, raw []byte) ([]byte, bool) {
+	var req rpcReq
+	if err := json.Unmarshal(raw, &req); err != nil {
+		b, _ := json.Marshal(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "invalid json"}})
+		return b, true
+	}
+	if req.ID == nil {
+		return nil, false // JSON-RPC notification: no response
+	}
+	resp := rpcResp{JSONRPC: "2.0", ID: req.ID}
+	switch req.Method {
+	case "initialize":
+		resp.Result = map[string]any{
+			"protocolVersion": "2025-06-18",
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"serverInfo":      map[string]any{"name": "crewbell", "version": version.Version},
+		}
+	case "ping":
+		resp.Result = map[string]any{}
+	case "tools/list":
+		resp.Result = map[string]any{"tools": s.Tools()}
+	case "tools/call":
+		var p struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			resp.Error = &rpcError{Code: -32602, Message: "invalid params"}
+		} else {
+			txt, isErr := s.callTool(ctx, agentID, p.Name, p.Arguments)
+			resp.Result = map[string]any{
+				"content": []map[string]any{{"type": "text", "text": txt}},
+				"isError": isErr,
+			}
+		}
+	default:
+		resp.Error = &rpcError{Code: -32601, Message: fmt.Sprintf("unknown method %q", req.Method)}
+	}
+	b, _ := json.Marshal(resp)
+	return b, true
+}
+
+// ServeStdio runs the MCP server line-by-line over stdin/stdout.
+func (s *Server) ServeStdio(ctx context.Context, agentID string, r io.Reader, w io.Writer) error {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		if out, ok := s.HandleRequest(ctx, agentID, []byte(line)); ok {
+			if _, err := fmt.Fprintf(w, "%s\n", out); err != nil {
+				return err
+			}
+		}
+	}
+	return sc.Err()
+}
+
+func (s *Server) callTool(ctx context.Context, agentID, name string, args map[string]any) (string, bool) {
+	strArg := func(k string) string {
+		if v, ok := args[k]; ok && v != nil {
+			return strings.TrimSpace(fmt.Sprint(v))
+		}
+		return ""
+	}
+	switch name {
+	case "list_peers":
+		space := ""
+		if agentID != "" {
+			if me, err := s.store.GetAgent(agentID); err == nil {
+				space = me.Space
+			}
+		}
+		peers, err := s.store.ListAgents(space)
+		if err != nil {
+			return "error listing peers: " + err.Error(), true
+		}
+		var lines []string
+		for _, p := range peers {
+			if p.ID == agentID {
+				continue
+			}
+			lines = append(lines, fmt.Sprintf("- %s (%s): %s [%s] - %s", p.CanonicalName, p.ID, p.Cwd, p.Status, p.Summary))
+		}
+		if len(lines) == 0 {
+			return "No peers registered in this space.", false
+		}
+		return strings.Join(lines, "\n"), false
+
+	case "set_summary":
+		if agentID == "" {
+			return "agent authentication required", true
+		}
+		if _, err := s.store.UpdateAgentFields(ctx, agentID, func(a *store.Agent) { a.Summary = strArg("summary") }); err != nil {
+			return err.Error(), true
+		}
+		return "Summary updated.", false
+
+	case "set_role":
+		if agentID == "" {
+			return "agent authentication required", true
+		}
+		if _, err := s.store.UpdateAgentFields(ctx, agentID, func(a *store.Agent) { a.Role = strArg("role") }); err != nil {
+			return err.Error(), true
+		}
+		return "Role updated.", false
+
+	case "rename":
+		if agentID == "" {
+			return "agent authentication required", true
+		}
+		n := strArg("name")
+		if n == "" {
+			return "name is required", true
+		}
+		if _, err := s.store.UpdateAgentFields(ctx, agentID, func(a *store.Agent) { a.CanonicalName = n }); err != nil {
+			return err.Error(), true
+		}
+		return fmt.Sprintf("Renamed to %s (id %s unchanged).", n, agentID), false
+
+	case "update_task":
+		tid := strArg("id")
+		if tid == "" {
+			return "task id is required", true
+		}
+		var note *store.TaskNote
+		if txt := strArg("note"); txt != "" {
+			note = &store.TaskNote{By: agentID, Text: txt}
+		}
+		t, err := s.store.UpdateTaskStatus(ctx, tid, strArg("status"), note)
+		if err != nil {
+			return err.Error(), true
+		}
+		return fmt.Sprintf("Task %s is now %s.", t.ID, t.Status), false
+
+	case "task":
+		tid := strArg("id")
+		if strArg("action") == "note" || (strArg("action") == "" && strArg("text") != "") {
+			blocked, _ := args["blocked"].(bool)
+			t, err := s.store.UpdateTaskStatus(ctx, tid, "", &store.TaskNote{By: agentID, Text: strArg("text"), Blocked: blocked})
+			if err != nil {
+				return err.Error(), true
+			}
+			return fmt.Sprintf("Note added to %s.", t.ID), false
+		}
+		t, err := s.store.GetTask(tid)
+		if err != nil {
+			return err.Error(), true
+		}
+		b, _ := json.MarshalIndent(t, "", "  ")
+		return string(b), false
+
+	case "rule":
+		if strArg("action") == "add" && strArg("text") != "" {
+			r, err := s.store.CreateRule(ctx, store.Rule{Text: strArg("text"), ProposedBy: agentID, Status: "pending"})
+			if err != nil {
+				return err.Error(), true
+			}
+			return fmt.Sprintf("Rule %s proposed and waiting for owner approval in Inbox.", r.ID), false
+		}
+		rules, err := s.store.ListRules("", true)
+		if err != nil {
+			return err.Error(), true
+		}
+		if len(rules) == 0 {
+			return "No active standing rules.", false
+		}
+		var out []string
+		for _, r := range rules {
+			out = append(out, fmt.Sprintf("- %s: %s", r.ID, r.Text))
+		}
+		return strings.Join(out, "\n"), false
+
+	case "propose_admin":
+		summary := strArg("summary")
+		action := strArg("action")
+		if action == "" || summary == "" {
+			return "action and summary are required", true
+		}
+		payload, _ := json.Marshal(args)
+		it, err := s.store.CreateInboxItem(ctx, store.InboxItem{
+			Kind:        "proposal",
+			AgentID:     agentID,
+			Title:       summary,
+			Body:        fmt.Sprintf("Proposed admin action: %s", action),
+			PayloadJSON: string(payload),
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		return fmt.Sprintf("Admin proposal %s queued for owner approval in Inbox.", it.ID), false
+
+	default:
+		return fmt.Sprintf("tool %q will be wired in M2 delivery/lifecycle milestone", name), false
+	}
+}

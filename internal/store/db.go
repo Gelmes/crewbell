@@ -1,0 +1,125 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+
+	_ "modernc.org/sqlite"
+)
+
+// Store wraps Crewbell's single WAL-mode SQLite database.
+type Store struct {
+	db      *sql.DB
+	writeMu sync.Mutex // serializes write transactions cleanly on SQLite
+}
+
+// Open opens (or creates) peerlink-next's SQLite database in WAL mode.
+// Pass ":memory:" for isolated unit tests.
+func Open(path string) (*Store, error) {
+	if path != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return nil, fmt.Errorf("create db dir: %w", err)
+		}
+	}
+	dsn := path
+	if path != ":memory:" {
+		dsn = path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	if path == ":memory:" {
+		db.SetMaxOpenConns(1) // in-memory DB lives per connection
+	} else {
+		db.SetMaxOpenConns(4)
+	}
+	if _, err := db.Exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init pragmas: %w", err)
+	}
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) DB() *sql.DB { return s.db }
+
+func (s *Store) migrate() error {
+	var v int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		return err
+	}
+	if v < 1 {
+		if _, err := s.db.Exec(schemaV1); err != nil {
+			return fmt.Errorf("apply schema v1: %w", err)
+		}
+		if _, err := s.db.Exec(`PRAGMA user_version = 1`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// WriteTx executes fn inside a serialized, atomic SQLite transaction.
+func (s *Store) WriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// NextIDTx atomically increments a named monotonic counter and returns "<prefix><N>".
+func NextIDTx(tx *sql.Tx, counterName, prefix string) (string, error) {
+	var cur int64
+	err := tx.QueryRow(`SELECT val FROM counters WHERE name = ?`, counterName).Scan(&cur)
+	if err == sql.ErrNoRows {
+		cur = 1
+		if _, err := tx.Exec(`INSERT INTO counters(name, val) VALUES(?, ?)`, counterName, cur); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s%d", prefix, cur), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	cur++
+	if _, err := tx.Exec(`UPDATE counters SET val = ? WHERE name = ?`, cur, counterName); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s%d", prefix, cur), nil
+}
+
+// GetConfig returns a kv_config value or defaultVal if absent.
+func (s *Store) GetConfig(key, defaultVal string) string {
+	var v string
+	if err := s.db.QueryRow(`SELECT value FROM kv_config WHERE key = ?`, key).Scan(&v); err != nil {
+		return defaultVal
+	}
+	return v
+}
+
+// SetConfig persists a kv_config value.
+func (s *Store) SetConfig(ctx context.Context, key, val string) error {
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO kv_config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, val)
+		return err
+	})
+}
