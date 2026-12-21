@@ -7,14 +7,17 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"syscall"
 	"time"
 
 	"github.com/crewbell/crewbell/internal/api"
+	"github.com/crewbell/crewbell/internal/autostart"
 	"github.com/crewbell/crewbell/internal/events"
 	"github.com/crewbell/crewbell/internal/mcp"
+	"github.com/crewbell/crewbell/internal/openui"
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
 )
@@ -35,6 +38,10 @@ func main() {
 		runMCP(args)
 	case "status":
 		runStatus(args)
+	case "open", "web":
+		runOpen(args)
+	case "autostart":
+		runAutostart(args)
 	default:
 		usage()
 		os.Exit(2)
@@ -42,7 +49,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|mcp|status|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|open|web|autostart|mcp|status|version> [flags]")
 }
 
 func defaultHome() string {
@@ -136,4 +143,70 @@ func runStatus(args []string) {
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	b, _ := json.MarshalIndent(out, "", "  ")
 	fmt.Println(string(b))
+}
+
+func runOpen(args []string) {
+	fs := flag.NewFlagSet("open", flag.ExitOnError)
+	port := fs.Int("port", version.DefaultPort, "hub port")
+	home := fs.String("home", defaultHome(), "data directory")
+	_ = fs.Parse(args)
+
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell open: %v\n", err)
+		os.Exit(1)
+	}
+	res, err := openui.Open(context.Background(), openui.Options{
+		BaseURL: fmt.Sprintf("http://127.0.0.1:%d", *port),
+		StartHub: func() error {
+			cmd := exec.Command(exe, "serve", "--port", fmt.Sprint(*port), "--home", *home)
+			return cmd.Start()
+		},
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell open: %v\n", err)
+		os.Exit(1)
+	}
+	if res.StartedHub {
+		fmt.Printf("Started Crewbell hub and opened %s\n", res.URL)
+	} else {
+		fmt.Printf("Opened running Crewbell web UI at %s\n", res.URL)
+	}
+}
+
+func runAutostart(args []string) {
+	fs := flag.NewFlagSet("autostart", flag.ExitOnError)
+	port := fs.Int("port", version.DefaultPort, "hub port")
+	home := fs.String("home", defaultHome(), "data directory")
+	_ = fs.Parse(args)
+
+	action := "status"
+	if fs.NArg() > 0 {
+		action = fs.Arg(0)
+	}
+	exe, _ := os.Executable()
+	opts := autostart.Options{ExePath: exe, DataDir: *home, Port: *port}
+	switch action {
+	case "install":
+		p, err := autostart.Install(opts)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "crewbell autostart install: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Installed login service: %s\n", p)
+	case "uninstall":
+		p, err := autostart.Uninstall(opts)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "crewbell autostart uninstall: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Removed login service: %s\n", p)
+	default:
+		ok, p, err := autostart.Installed(opts)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "crewbell autostart status: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("autostart installed=%v (%s)\n", ok, p)
+	}
 }
