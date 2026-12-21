@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Crewbell — Agent Hub &amp; Inbox</title>
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <aside>
+    <div class="brand"><img src="/logo.svg" alt="Crewbell"> Crewbell</div>
+    <button class="nav-btn active" data-view="inbox"><span>Inbox</span><span class="badge" id="navInboxCount">0</span></button>
+    <button class="nav-btn" data-view="digest"><span>Where Things Stand</span><span class="chip neutral" id="navSpaceCount">0</span></button>
+    <button class="nav-btn" data-view="agents"><span>Agents &amp; Spaces</span><span class="chip neutral" id="navAgentCount">0</span></button>
+    <button class="nav-btn" data-view="tasks"><span>Tasks</span><span class="chip neutral" id="navTaskCount">0</span></button>
+    <button class="nav-btn" data-view="setup"><span>Setup</span></button>
+    <div class="sidebar-footer">
+      <div class="status-pill"><span class="dot-live"></span><span id="hubStatus">Connecting…</span></div>
+      <div id="hubMeta">Local hub</div>
+    </div>
+  </aside>
+
+  <main>
+    <section id="view-inbox" class="view active">
+      <header>
+        <div><h1>Inbox</h1><div class="subtitle">Decisions, permissions, and approvals waiting on you.</div></div>
+        <div class="header-actions">
+          <button class="btn" id="themeBtn">Dark Mode</button>
+          <button class="btn primary" id="refreshBtn">Refresh</button>
+        </div>
+      </header>
+      <div id="inboxList" class="stack"></div>
+    </section>
+
+    <section id="view-digest" class="view">
+      <header><div><h1>Where Things Stand</h1><div class="subtitle">Per-space open tasks, blockers, and recent completed results.</div></div></header>
+      <div id="digestGrid" class="digest-grid"></div>
+    </section>
+
+    <section id="view-agents" class="view">
+      <header>
+        <div><h1>Agents &amp; Spaces</h1><div class="subtitle">Explicit agent IDs, process-bound generation fencing, shared folders supported.</div></div>
+        <button class="btn primary" id="newAgentBtn">+ New Agent</button>
+      </header>
+      <div id="agentGrid" class="agent-grid"></div>
+    </section>
+
+    <section id="view-tasks" class="view">
+      <header>
+        <div><h1>Tasks</h1><div class="subtitle">Tracked by agent_id across restarts and /clear.</div></div>
+        <button class="btn primary" id="newTaskBtn">+ New Task</button>
+      </header>
+      <div id="taskList" class="stack"></div>
+    </section>
+
+    <section id="view-setup" class="view">
+      <header><div><h1>Setup</h1><div class="subtitle">Minimal, meaningful settings. Internal timings are auto-tuned by the hub.</div></div></header>
+      <div id="setupBody" class="stack"></div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

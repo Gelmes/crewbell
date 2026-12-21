@@ -43,6 +43,7 @@ func New(st *store.Store, log *events.Logger) *Server {
 	}
 	s.routes()
 	s.routesM2()
+	s.routesM3()
 	return s
 }
 
