@@ -434,7 +434,8 @@ func runHook(args []string) {
 				ids = append(ids, m.ID)
 				parts = append(parts, fmt.Sprintf("[Crewbell] %s · cb:%s\n%s", m.FromName, m.ID, m.Text))
 			}
-			ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "seen_in_turn"})
+			// Ack only as transport handoff at Stop; seen_in_turn is confirmed inside the turn (e.g. PreInvocation / MCP).
+			ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "transport"})
 			call("/v1/deliveries/ack", string(ackBody))
 			out, _ := json.Marshal(map[string]any{"decision": "continue", "reason": strings.Join(parts, "\n\n")})
 			fmt.Println(string(out))

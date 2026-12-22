@@ -19,6 +19,7 @@ try {
   // ignore malformed hook stdin
 }
 
+// Honesty-hint PID (parent shell pid; the scoped launch token is the real security boundary).
 const pid = String(process.ppid || process.pid);
 
 async function post(path, body) {
@@ -56,7 +57,8 @@ async function main() {
     const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
     if (msgs.length > 0) {
       const ids = msgs.map((m) => m.id);
-      await post('/v1/deliveries/ack', { ids, stage: 'seen_in_turn' }).catch(() => {});
+      // Ack only as transport-level handoff at Stop; seen_in_turn is confirmed inside the next turn (UserPromptSubmit).
+      await post('/v1/deliveries/ack', { ids, stage: 'transport' }).catch(() => {});
       const reason = msgs.map((m) => `[Crewbell] ${m.from_name || m.from_agent_id} · cb:${m.id}\n${m.text}`).join('\n\n');
       process.stdout.write(JSON.stringify({ decision: 'block', reason }) + '\n');
       return;
