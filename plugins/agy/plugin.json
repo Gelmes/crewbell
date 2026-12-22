@@ -1,0 +1,5 @@
+{
+  "name": "crewbell",
+  "version": "0.1.0-dev",
+  "description": "Crewbell thin lifecycle hooks for Antigravity CLI (agy). Inert unless CREWBELL_TOKEN is set."
+}

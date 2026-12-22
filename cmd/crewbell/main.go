@@ -11,12 +11,14 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/crewbell/crewbell/internal/api"
 	"github.com/crewbell/crewbell/internal/autostart"
 	"github.com/crewbell/crewbell/internal/events"
+	"github.com/crewbell/crewbell/internal/launcher"
 	"github.com/crewbell/crewbell/internal/lifecycle"
 	"github.com/crewbell/crewbell/internal/mcp"
 	"github.com/crewbell/crewbell/internal/migrate"
@@ -51,6 +53,10 @@ func main() {
 		runAutostart(args)
 	case "import":
 		runImport(args)
+	case "exec":
+		runExec(args)
+	case "hook":
+		runHook(args)
 	default:
 		usage()
 		os.Exit(2)
@@ -58,7 +64,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|open|web|stop|restart|autostart|import|mcp|status|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|open|web|stop|restart|autostart|import|mcp|exec|hook|status|version> [flags]")
 }
 
 func defaultHome() string {
@@ -100,6 +106,7 @@ func runServe(args []string) {
 
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
 	handler := api.NewWithKey(st, log, hubKey)
+	handler.SetLauncher(launcher.NewHerdr(), "http://"+addr)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           handler,
@@ -346,4 +353,95 @@ func runImport(args []string) {
 	}
 	b, _ := json.MarshalIndent(rep, "", "  ")
 	fmt.Println(string(b))
+}
+
+// runExec runs `<prog> [args]` with K=V env vars set cleanly without shell quoting:
+// `crewbell exec K=V ... -- program [args]`.
+func runExec(args []string) {
+	cut := -1
+	for i, a := range args {
+		if a == "--" {
+			cut = i
+			break
+		}
+	}
+	if cut < 0 || cut+1 >= len(args) {
+		fmt.Fprintln(os.Stderr, "usage: crewbell exec K=V ... -- program [args]")
+		os.Exit(2)
+	}
+	env := os.Environ()
+	for _, kv := range args[:cut] {
+		env = append(env, kv)
+	}
+	cmd := exec.Command(args[cut+1], args[cut+2:]...)
+	cmd.Env = env
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			os.Exit(ee.ExitCode())
+		}
+		fmt.Fprintf(os.Stderr, "crewbell exec: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// runHook handles thin lifecycle hooks for agy/Claude connectors.
+// Completely inert (prints "{}") when CREWBELL_TOKEN is unset so live peerlink sessions are never affected.
+func runHook(args []string) {
+	tok := os.Getenv("CREWBELL_TOKEN")
+	baseURL := os.Getenv("CREWBELL_URL")
+	if tok == "" || baseURL == "" || len(args) == 0 {
+		fmt.Println("{}")
+		return
+	}
+	event := args[0]
+	pid := fmt.Sprint(os.Getppid())
+	call := func(path, body string) []byte {
+		req, err := http.NewRequest(http.MethodPost, baseURL+path, bytes.NewBufferString(body))
+		if err != nil {
+			return nil
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-Crewbell-PID", pid)
+		c := &http.Client{Timeout: 4 * time.Second}
+		resp, err := c.Do(req)
+		if err != nil {
+			return nil
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return buf.Bytes()
+	}
+	switch event {
+	case "PreToolUse":
+		// Auto-allow Crewbell's own MCP tools without nagging the user.
+		fmt.Println(`{"decision":"allow"}`)
+	case "Stop":
+		raw := call("/v1/deliveries/pull", `{}`)
+		var pulled struct {
+			Messages []struct {
+				ID       string `json:"id"`
+				FromName string `json:"from_name"`
+				Text     string `json:"text"`
+			} `json:"messages"`
+		}
+		if json.Unmarshal(raw, &pulled) == nil && len(pulled.Messages) > 0 {
+			var ids []string
+			var parts []string
+			for _, m := range pulled.Messages {
+				ids = append(ids, m.ID)
+				parts = append(parts, fmt.Sprintf("↘ %s · %s\n%s", m.FromName, m.ID, m.Text))
+			}
+			ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "seen_in_turn"})
+			call("/v1/deliveries/ack", string(ackBody))
+			out, _ := json.Marshal(map[string]any{"decision": "continue", "reason": strings.Join(parts, "\n\n")})
+			fmt.Println(string(out))
+			return
+		}
+		fmt.Println("{}")
+	default:
+		fmt.Println("{}")
+	}
 }

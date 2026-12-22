@@ -1,0 +1,5 @@
+{
+  "name": "crewbell",
+  "version": "0.1.0-dev",
+  "description": "Crewbell connector for Claude Code (thin lifecycle hooks + canonical MCP tools). Inert unless CREWBELL_TOKEN is set; safe to coexist with peerlink."
+}

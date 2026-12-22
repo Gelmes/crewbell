@@ -12,6 +12,7 @@ import (
 	"github.com/crewbell/crewbell/internal/delivery"
 	"github.com/crewbell/crewbell/internal/events"
 	"github.com/crewbell/crewbell/internal/identity"
+	"github.com/crewbell/crewbell/internal/launcher"
 	"github.com/crewbell/crewbell/internal/mcp"
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
@@ -24,6 +25,8 @@ type Server struct {
 	broker    *delivery.Broker
 	mcp       *mcp.Server
 	auth      *AuthGuard
+	launcher  launcher.Backend
+	baseURL   string
 	log       *events.Logger
 	startedAt time.Time
 	onStop    func()
@@ -42,7 +45,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		store:     st,
 		identity:  mgr,
 		broker:    broker,
-		mcp:       mcp.New(st),
+		mcp:       mcp.NewWithServices(st, broker, mgr),
 		auth:      NewAuthGuard(hubKey),
 		log:       log,
 		startedAt: time.Now(),
@@ -51,6 +54,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routes()
 	s.routesM2()
 	s.routesM3()
+	s.routesSpawns()
 	return s
 }
 
@@ -329,6 +333,15 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("inbox.resolve", "item", resolved.ID, "resolution", resolved.Resolution)
+	extra, launchErr := s.maybeLaunchApprovedSpawn(r.Context(), resolved)
+	if launchErr != nil {
+		writeErr(w, http.StatusConflict, launchErr.Error())
+		return
+	}
+	if extra != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"item": resolved, "spawn": extra})
+		return
+	}
 	writeJSON(w, http.StatusOK, resolved)
 }
 

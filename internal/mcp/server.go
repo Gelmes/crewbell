@@ -8,6 +8,8 @@ import (
 	"io"
 	"strings"
 
+	"github.com/crewbell/crewbell/internal/delivery"
+	"github.com/crewbell/crewbell/internal/identity"
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
 )
@@ -21,11 +23,17 @@ type ToolDef struct {
 
 // Server serves Crewbell's canonical MCP tools over stdio or Streamable HTTP.
 type Server struct {
-	store *store.Store
+	store    *store.Store
+	broker   *delivery.Broker
+	identity *identity.Manager
 }
 
 func New(st *store.Store) *Server {
 	return &Server{store: st}
+}
+
+func NewWithServices(st *store.Store, broker *delivery.Broker, idMgr *identity.Manager) *Server {
+	return &Server{store: st, broker: broker, identity: idMgr}
 }
 
 // Tools returns the single canonical tool schema shared by Claude Code, agy, and generic MCP clients.
@@ -295,7 +303,117 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 		}
 		return fmt.Sprintf("Admin proposal %s queued for owner approval in Inbox.", it.ID), false
 
+	case "send_message":
+		if s.broker == nil {
+			return "delivery broker not attached", true
+		}
+		text := strArg("text")
+		if text == "" {
+			return "text is required", true
+		}
+		to := strArg("to")
+		toKind, toRef := "agent", to
+		if strings.EqualFold(to, "user") || to == "" {
+			toKind, toRef = "user", "user"
+		} else if strings.HasPrefix(strings.ToLower(to), "space:") {
+			toKind, toRef = "space", strings.TrimPrefix(to, "space:")
+		} else {
+			// Resolve peer by canonical name in caller's space if not an agent id.
+			if agents, err := s.store.ListAgents(""); err == nil {
+				for _, a := range agents {
+					if strings.EqualFold(a.CanonicalName, to) || a.ID == to {
+						toRef = a.ID
+						break
+					}
+				}
+			}
+		}
+		fromName := agentID
+		if a, err := s.store.GetAgent(agentID); err == nil {
+			fromName = a.CanonicalName
+		}
+		expects, _ := args["expects_reply"].(bool)
+		var opts []string
+		if rawOpts, ok := args["options"].([]any); ok {
+			for _, o := range rawOpts {
+				opts = append(opts, fmt.Sprint(o))
+			}
+		}
+		sent, err := s.broker.Send(ctx, delivery.Message{
+			FromAgentID:  agentID,
+			FromName:     fromName,
+			ToKind:       toKind,
+			ToRef:        toRef,
+			Kind:         strArg("kind"),
+			Text:         text,
+			ExpectsReply: expects,
+			ReplyTo:      strArg("reply_to"),
+			TaskID:       strArg("task"),
+			Options:      opts,
+			Wake:         true,
+			DefaultValue: strArg("default"),
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		return fmt.Sprintf("Sent (%s) to %s.", sent.ID, to), false
+
+	case "close_thread":
+		if s.broker == nil {
+			return "delivery broker not attached", true
+		}
+		var ids []string
+		if rawIDs, ok := args["ids"].([]any); ok {
+			for _, x := range rawIDs {
+				ids = append(ids, fmt.Sprint(x))
+			}
+		}
+		closed, err := s.broker.CloseThreads(ctx, agentID, ids, strArg("reason"))
+		if err != nil {
+			return err.Error(), true
+		}
+		return fmt.Sprintf("Closed: %s.", strings.Join(closed, ", ")), false
+
+	case "retire":
+		if s.identity == nil || agentID == "" {
+			return "agent authentication required", true
+		}
+		target := strArg("agent")
+		if target == "" || target == agentID {
+			if err := s.identity.Retire(ctx, agentID); err != nil {
+				return err.Error(), true
+			}
+			return "Retired cleanly.", false
+		}
+		a, err := s.store.GetAgent(target)
+		if err != nil || a.HiredBy != agentID {
+			return "an agent may only retire itself or a worker it hired", true
+		}
+		if err := s.identity.Retire(ctx, target); err != nil {
+			return err.Error(), true
+		}
+		return fmt.Sprintf("Retired worker %s.", target), false
+
+	case "request_spawn":
+		dir, purpose := strArg("dir"), strArg("purpose")
+		if dir == "" || purpose == "" {
+			return "dir and purpose are required", true
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"dir": dir, "purpose": purpose, "space": strArg("space"), "name": strArg("name"),
+			"role": strArg("role"), "cli_kind": strArg("cli"), "by": agentID,
+		})
+		it, err := s.store.CreateInboxItem(ctx, store.InboxItem{
+			Kind: "spawn", AgentID: agentID, Space: strArg("space"),
+			Title: fmt.Sprintf("Start %s in %s", strArg("name"), dir), Body: purpose,
+			PayloadJSON: string(payload), Options: []string{"Approve & Launch", "Deny"},
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		return fmt.Sprintf("Spawn request %s queued in Inbox for owner approval.", it.ID), false
+
 	default:
-		return fmt.Sprintf("tool %q will be wired in M2 delivery/lifecycle milestone", name), false
+		return fmt.Sprintf("unknown tool %q", name), true
 	}
 }

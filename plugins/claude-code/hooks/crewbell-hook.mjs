@@ -1,0 +1,70 @@
+// Thin Claude Code lifecycle hook adapter for Crewbell (Node 22+, zero dependencies).
+// Completely inert when CREWBELL_TOKEN is unset, so it coexists safely alongside peerlink.
+import fs from 'node:fs';
+
+const token = (process.env.CREWBELL_TOKEN || '').trim();
+const baseURL = (process.env.CREWBELL_URL || 'http://127.0.0.1:7900').replace(/\/$/, '');
+const event = process.argv[2] || '';
+
+if (!token || !event) {
+  process.stdout.write('{}\n');
+  process.exit(0);
+}
+
+let input = {};
+try {
+  const raw = fs.readFileSync(0, 'utf8').trim();
+  if (raw) input = JSON.parse(raw);
+} catch {
+  // ignore malformed hook stdin
+}
+
+const pid = String(process.ppid || process.pid);
+
+async function post(path, body) {
+  const res = await fetch(baseURL + path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${token}`,
+      'X-Crewbell-PID': pid,
+    },
+    body: JSON.stringify(body),
+  });
+  return { ok: res.ok, status: res.status, data: await res.json().catch(() => ({})) };
+}
+
+function extractFramedIDs(text) {
+  if (typeof text !== 'string') return [];
+  const matches = [...text.matchAll(/\b(m\d+)\b/g)].map((m) => m[1]);
+  return [...new Set(matches)];
+}
+
+async function main() {
+  if (event === 'UserPromptSubmit') {
+    const ids = extractFramedIDs(input.prompt || input.text || '');
+    if (ids.length) {
+      await post('/v1/deliveries/ack', { ids, stage: 'seen_in_turn' }).catch(() => {});
+    }
+    process.stdout.write('{}\n');
+    return;
+  }
+
+  if (event === 'Stop') {
+    const pulled = await post('/v1/deliveries/pull', {}).catch(() => ({ ok: false, data: {} }));
+    const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
+    if (msgs.length > 0) {
+      const ids = msgs.map((m) => m.id);
+      await post('/v1/deliveries/ack', { ids, stage: 'seen_in_turn' }).catch(() => {});
+      const reason = msgs.map((m) => `↘ ${m.from_name || m.from_agent_id} · ${m.id}\n${m.text}`).join('\n\n');
+      process.stdout.write(JSON.stringify({ decision: 'block', reason }) + '\n');
+      return;
+    }
+    process.stdout.write('{}\n');
+    return;
+  }
+
+  process.stdout.write('{}\n');
+}
+
+main().catch(() => process.stdout.write('{}\n'));

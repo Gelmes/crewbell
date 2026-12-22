@@ -1,0 +1,148 @@
+package launcher
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"strings"
+)
+
+// Spec describes an approved agent launch.
+type Spec struct {
+	SpawnID    string
+	AgentID    string
+	Name       string
+	Space      string
+	Dir        string
+	CLIKind    string // "claude", "agy", or "mcp"
+	Token      string
+	BaseURL    string
+	CrewbellEx string // path to crewbell binary (for `crewbell exec`)
+	ResumeID   string
+}
+
+// Handle identifies a launched terminal/process.
+type Handle struct {
+	Backend     string `json:"backend"`
+	TerminalRef string `json:"terminal_ref,omitempty"`
+	Command     []string `json:"command,omitempty"`
+}
+
+// Backend is a pluggable terminal/process launcher (herdr, tmux, test recorder, etc.).
+type Backend interface {
+	Name() string
+	Available() bool
+	Launch(ctx context.Context, sp Spec) (Handle, error)
+}
+
+// HerdrBackend launches approved agents inside a detached herdr terminal (`hc run`),
+// passing CREWBELL_* env vars cleanly through `crewbell exec K=V -- <cli>` with no shell quoting.
+type HerdrBackend struct {
+	HCPath     string
+	ClaudePath string
+	AgyPath    string
+	RunCmd     func(ctx context.Context, name string, args ...string) ([]byte, error)
+}
+
+func NewHerdr() *HerdrBackend {
+	hc, _ := exec.LookPath("hc")
+	cl, _ := exec.LookPath("claude")
+	ag, _ := exec.LookPath("agy")
+	return &HerdrBackend{
+		HCPath:     hc,
+		ClaudePath: cl,
+		AgyPath:    ag,
+		RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return exec.CommandContext(ctx, name, args...).CombinedOutput()
+		},
+	}
+}
+
+func (h *HerdrBackend) Name() string    { return "herdr" }
+func (h *HerdrBackend) Available() bool { return h.HCPath != "" }
+
+// BuildArgv constructs the exact `hc run` argument vector without invoking it (pure, testable).
+func (h *HerdrBackend) BuildArgv(sp Spec) ([]string, error) {
+	if !h.Available() {
+		return nil, fmt.Errorf("herdr (hc) is not installed on PATH")
+	}
+	cliBin, cliArgs, err := h.cliCommand(sp)
+	if err != nil {
+		return nil, err
+	}
+	cb := sp.CrewbellEx
+	if cb == "" {
+		cb = "crewbell"
+	}
+	argv := []string{
+		"run", "-d", "--rm",
+		"--cwd", sp.Dir,
+		"--title", sp.Name,
+		"--label", "crewbell.agent=" + sp.AgentID,
+		"--label", "crewbell.space=" + sp.Space,
+		"--",
+		cb, "exec",
+		"CREWBELL_AGENT=" + sp.AgentID,
+		"CREWBELL_TOKEN=" + sp.Token,
+		"CREWBELL_URL=" + sp.BaseURL,
+		"--",
+		cliBin,
+	}
+	argv = append(argv, cliArgs...)
+	return argv, nil
+}
+
+func (h *HerdrBackend) cliCommand(sp Spec) (string, []string, error) {
+	switch strings.ToLower(sp.CLIKind) {
+	case "agy":
+		if h.AgyPath == "" {
+			return "", nil, fmt.Errorf("agy is not installed on PATH")
+		}
+		args := []string{"--no-server"}
+		if sp.ResumeID != "" {
+			args = append(args, "--conversation", strings.TrimPrefix(sp.ResumeID, "agy-"))
+		}
+		return h.AgyPath, args, nil
+	default: // "claude"
+		if h.ClaudePath == "" {
+			return "", nil, fmt.Errorf("claude is not installed on PATH")
+		}
+		var args []string
+		if sp.ResumeID != "" {
+			args = append(args, "--resume", sp.ResumeID)
+		}
+		return h.ClaudePath, args, nil
+	}
+}
+
+func (h *HerdrBackend) Launch(ctx context.Context, sp Spec) (Handle, error) {
+	argv, err := h.BuildArgv(sp)
+	if err != nil {
+		return Handle{}, err
+	}
+	out, err := h.RunCmd(ctx, h.HCPath, argv...)
+	if err != nil {
+		return Handle{}, fmt.Errorf("hc run failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	ref := strings.TrimSpace(string(out))
+	var parsed struct {
+		Address string `json:"address"`
+	}
+	if json.Unmarshal(out, &parsed) == nil && parsed.Address != "" {
+		ref = parsed.Address
+	}
+	return Handle{Backend: h.Name(), TerminalRef: ref, Command: append([]string{h.HCPath}, argv...)}, nil
+}
+
+// RecordBackend records approved launches in memory (used in tests and dry-run mode).
+type RecordBackend struct {
+	Launched []Spec
+}
+
+func (r *RecordBackend) Name() string    { return "record" }
+func (r *RecordBackend) Available() bool { return true }
+func (r *RecordBackend) Launch(_ context.Context, sp Spec) (Handle, error) {
+	r.Launched = append(r.Launched, sp)
+	return Handle{Backend: "record", TerminalRef: "rec-" + sp.AgentID}, nil
+}
