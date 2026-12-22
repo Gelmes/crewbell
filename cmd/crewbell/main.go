@@ -17,6 +17,7 @@ import (
 	"github.com/crewbell/crewbell/internal/api"
 	"github.com/crewbell/crewbell/internal/autostart"
 	"github.com/crewbell/crewbell/internal/events"
+	"github.com/crewbell/crewbell/internal/lifecycle"
 	"github.com/crewbell/crewbell/internal/mcp"
 	"github.com/crewbell/crewbell/internal/migrate"
 	"github.com/crewbell/crewbell/internal/openui"
@@ -42,6 +43,10 @@ func main() {
 		runStatus(args)
 	case "open", "web":
 		runOpen(args)
+	case "stop":
+		runStop(args)
+	case "restart":
+		runRestart(args)
 	case "autostart":
 		runAutostart(args)
 	case "import":
@@ -53,7 +58,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|open|web|autostart|import|mcp|status|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|open|web|stop|restart|autostart|import|mcp|status|version> [flags]")
 }
 
 func defaultHome() string {
@@ -220,6 +225,59 @@ func runOpen(args []string) {
 		fmt.Printf("Started Crewbell hub and opened %s\n", res.URL)
 	} else {
 		fmt.Printf("Opened running Crewbell web UI at %s\n", res.URL)
+	}
+}
+
+func runStop(args []string) {
+	fs := flag.NewFlagSet("stop", flag.ExitOnError)
+	port := fs.Int("port", version.DefaultPort, "hub port")
+	home := fs.String("home", defaultHome(), "data directory")
+	_ = fs.Parse(args)
+
+	hubKey, _ := api.LoadOrCreateHubKey(*home)
+	res, err := lifecycle.Stop(context.Background(), lifecycle.Options{
+		BaseURL: fmt.Sprintf("http://127.0.0.1:%d", *port),
+		HubKey:  hubKey,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell stop: %v\n", err)
+		os.Exit(1)
+	}
+	if !res.WasRunning {
+		fmt.Printf("Crewbell hub is not running on 127.0.0.1:%d\n", *port)
+		return
+	}
+	fmt.Printf("Stopped Crewbell hub on 127.0.0.1:%d\n", *port)
+}
+
+func runRestart(args []string) {
+	fs := flag.NewFlagSet("restart", flag.ExitOnError)
+	port := fs.Int("port", version.DefaultPort, "hub port")
+	home := fs.String("home", defaultHome(), "data directory")
+	_ = fs.Parse(args)
+
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell restart: %v\n", err)
+		os.Exit(1)
+	}
+	hubKey, _ := api.LoadOrCreateHubKey(*home)
+	res, err := lifecycle.Restart(context.Background(), lifecycle.Options{
+		BaseURL: fmt.Sprintf("http://127.0.0.1:%d", *port),
+		HubKey:  hubKey,
+		StartHub: func() error {
+			cmd := exec.Command(exe, "serve", "--port", fmt.Sprint(*port), "--home", *home)
+			return cmd.Start()
+		},
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell restart: %v\n", err)
+		os.Exit(1)
+	}
+	if res.WasRunning {
+		fmt.Printf("Restarted Crewbell hub on 127.0.0.1:%d\n", *port)
+	} else {
+		fmt.Printf("Started Crewbell hub on 127.0.0.1:%d\n", *port)
 	}
 }
 
