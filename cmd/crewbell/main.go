@@ -432,7 +432,7 @@ func runHook(args []string) {
 			var parts []string
 			for _, m := range pulled.Messages {
 				ids = append(ids, m.ID)
-				parts = append(parts, fmt.Sprintf("↘ %s · %s\n%s", m.FromName, m.ID, m.Text))
+				parts = append(parts, fmt.Sprintf("[Crewbell] %s · cb:%s\n%s", m.FromName, m.ID, m.Text))
 			}
 			ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "seen_in_turn"})
 			call("/v1/deliveries/ack", string(ackBody))

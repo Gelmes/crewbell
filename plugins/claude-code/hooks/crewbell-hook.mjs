@@ -35,8 +35,9 @@ async function post(path, body) {
 }
 
 function extractFramedIDs(text) {
+  // Match only Crewbell-prefixed IDs ("cb:m123") so peerlink-injected prompts ("↘ ... · m123") are never touched.
   if (typeof text !== 'string') return [];
-  const matches = [...text.matchAll(/\b(m\d+)\b/g)].map((m) => m[1]);
+  const matches = [...text.matchAll(/\bcb:(m\d+)\b/g)].map((m) => m[1]);
   return [...new Set(matches)];
 }
 
@@ -56,7 +57,7 @@ async function main() {
     if (msgs.length > 0) {
       const ids = msgs.map((m) => m.id);
       await post('/v1/deliveries/ack', { ids, stage: 'seen_in_turn' }).catch(() => {});
-      const reason = msgs.map((m) => `↘ ${m.from_name || m.from_agent_id} · ${m.id}\n${m.text}`).join('\n\n');
+      const reason = msgs.map((m) => `[Crewbell] ${m.from_name || m.from_agent_id} · cb:${m.id}\n${m.text}`).join('\n\n');
       process.stdout.write(JSON.stringify({ decision: 'block', reason }) + '\n');
       return;
     }
