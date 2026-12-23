@@ -375,10 +375,15 @@ function renderAgents(agents) {
         .concat((cat.efforts || []).map((ef) => `<option value="${esc(ef)}" ${a.effort === ef ? 'selected' : ''}>${esc(ef)}</option>`))
         .join('');
       const rtOpts = ['claude', 'agy', 'mcp'].map((rt) => `<option value="${rt}" ${a.cli_kind === rt ? 'selected' : ''}>${rt}</option>`).join('');
+      const permMode = a.permission_mode === 'full_auto' ? 'full_auto' : 'ask';
+      const permOpts = `<option value="ask" ${permMode === 'ask' ? 'selected' : ''}>Permissions: Ask (default)</option><option value="full_auto" ${permMode === 'full_auto' ? 'selected' : ''}>Permissions: Full auto</option>`;
+      const fullAutoBadge = permMode === 'full_auto'
+        ? '<span class="chip full-auto" title="Runs with --dangerously-skip-permissions">⚠ Full auto</span>'
+        : '';
       const note = agentRestartNotes[a.id] ? `<div class="note-banner">${esc(agentRestartNotes[a.id])}</div>` : '';
-      return `<div class="card">
+      return `<div class="card ${permMode === 'full_auto' ? 'full-auto-card' : ''}">
         <div class="card-top">
-          <strong>${esc(a.canonical_name)}</strong>
+          <strong>${esc(a.canonical_name)} ${fullAutoBadge}</strong>
           <span class="chip ${online ? 'online' : 'sleeping'}">${esc(a.status)} · gen ${a.active_generation}</span>
         </div>
         <div class="meta">
@@ -390,6 +395,7 @@ function renderAgents(agents) {
         <div class="meta" style="margin-top:6px">
           <select class="inline-select" data-model="${esc(a.id)}" title="Default model">${modelOpts}</select>
           <select class="inline-select" data-effort="${esc(a.id)}" title="Reasoning effort">${effortOpts}</select>
+          <select class="inline-select" data-perm="${esc(a.id)}" title="Permissions (owner-only)">${permOpts}</select>
         </div>
         ${note}
         ${ctxBarHTML(a.context_tokens, a.context_limit_tokens, a.context_source)}
@@ -407,6 +413,7 @@ function renderAgents(agents) {
     root.querySelectorAll('[data-cli]').forEach((el) => el.addEventListener('change', () => updateAgentConfig(el.dataset.cli, { cli_kind: el.value, model: '', effort: '' })));
     root.querySelectorAll('[data-model]').forEach((el) => el.addEventListener('change', () => updateAgentConfig(el.dataset.model, { model: el.value })));
     root.querySelectorAll('[data-effort]').forEach((el) => el.addEventListener('change', () => updateAgentConfig(el.dataset.effort, { effort: el.value })));
+    root.querySelectorAll('[data-perm]').forEach((el) => el.addEventListener('change', () => updateAgentConfig(el.dataset.perm, { permission_mode: el.value })));
     root.querySelectorAll('[data-runstyle]').forEach((el) => el.addEventListener('change', () => updateRunStyle(el.dataset.runstyle, el.value)));
     root.querySelectorAll('[data-start]').forEach((b) => b.addEventListener('click', () => startAgent(b.dataset.start, false)));
     root.querySelectorAll('[data-fresh]').forEach((b) => b.addEventListener('click', () => startAgent(b.dataset.fresh, true)));

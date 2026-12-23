@@ -261,6 +261,15 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "canonical_name is required")
 		return
 	}
+	pm := strings.ToLower(strings.TrimSpace(a.PermissionMode))
+	if pm == "" {
+		pm = "ask"
+	}
+	if pm != "ask" && pm != "full_auto" {
+		writeErr(w, http.StatusBadRequest, "invalid permission_mode (ask|full_auto)")
+		return
+	}
+	a.PermissionMode = pm
 	created, err := s.store.CreateAgent(r.Context(), a)
 	if errors.Is(err, store.ErrNameTaken) {
 		writeErr(w, http.StatusConflict, err.Error())
@@ -271,6 +280,9 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("agent.create", "agent", created.ID, "name", created.CanonicalName, "space", created.Space)
+	if created.PermissionMode == "full_auto" {
+		s.log.Info("agent.permission_mode", "agent", created.ID, "name", created.CanonicalName, "from", "ask", "to", "full_auto", "actor", "owner")
+	}
 	writeJSON(w, http.StatusCreated, created)
 }
 

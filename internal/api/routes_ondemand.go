@@ -124,6 +124,7 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 		CLIKind            *string `json:"cli_kind"`
 		Model              *string `json:"model"`
 		Effort             *string `json:"effort"`
+		PermissionMode     *string `json:"permission_mode"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -137,7 +138,20 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "idle_timeout_hours must be 0 (disabled) or >= 2 hours")
 		return
 	}
+	if body.PermissionMode != nil {
+		pm := strings.ToLower(strings.TrimSpace(*body.PermissionMode))
+		if pm == "" {
+			pm = "ask"
+		}
+		if pm != "ask" && pm != "full_auto" {
+			writeErr(w, http.StatusBadRequest, "invalid permission_mode (ask|full_auto)")
+			return
+		}
+		*body.PermissionMode = pm
+	}
 	runtimeChanged := false
+	permChanged := false
+	oldPerm := ""
 	updated, err := s.store.UpdateAgentFields(r.Context(), id, func(a *store.Agent) {
 		if body.RunStyle != nil {
 			a.RunStyle = strings.ToLower(strings.TrimSpace(*body.RunStyle))
@@ -178,6 +192,18 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 				runtimeChanged = true
 			}
 		}
+		if body.PermissionMode != nil {
+			cur := a.PermissionMode
+			if cur == "" {
+				cur = "ask"
+			}
+			if *body.PermissionMode != cur {
+				oldPerm = cur
+				a.PermissionMode = *body.PermissionMode
+				permChanged = true
+				runtimeChanged = true
+			}
+		}
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "agent not found")
@@ -187,10 +213,13 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if permChanged {
+		s.log.Info("agent.permission_mode", "agent", updated.ID, "name", updated.CanonicalName, "from", oldPerm, "to", updated.PermissionMode, "actor", "owner")
+	}
 	resp := map[string]any{"agent": updated}
 	if runtimeChanged && updated.Status == "online" {
 		resp["restart_needed"] = true
-		resp["note"] = "Model/effort change applies on next start or resume; restart required for this live session."
+		resp["note"] = "Permission/model/effort change applies on next start or resume; restart required for this live session."
 	}
 	// Preserve top-level agent fields for backward compatibility with callers decoding store.Agent directly.
 	raw, _ := json.Marshal(updated)
@@ -268,7 +297,7 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 	sp := launcher.Spec{
 		AgentID: a.ID, Name: a.CanonicalName, Space: a.Space, Dir: a.Cwd,
 		CLIKind: a.CLIKind, Token: launch.Token, BaseURL: s.baseURL, CrewbellEx: exe,
-		ResumeID: resumeID, Model: a.Model, Effort: a.Effort,
+		ResumeID: resumeID, Model: a.Model, Effort: a.Effort, PermissionMode: a.PermissionMode,
 	}
 	handle, err := s.launcher.Launch(ctx, sp)
 	if err != nil && mode == "resume" {

@@ -43,6 +43,29 @@ func TestHerdrBuildArgvClaudeAndAgy(t *testing.T) {
 	if !strings.Contains(cmdStr, "/bin/agy --no-server --conversation 1111-2222") {
 		t.Fatalf("unexpected agy command: %s", cmdStr)
 	}
+	if strings.Contains(cmdStr, "--dangerously-skip-permissions") {
+		t.Fatalf("default ask mode should not pass --dangerously-skip-permissions: %s", cmdStr)
+	}
+
+	// Full auto permission mode for agy and claude
+	sp.PermissionMode = "full_auto"
+	agyFull, err := h.BuildArgv(sp)
+	if err != nil {
+		t.Fatalf("agy full_auto BuildArgv: %v", err)
+	}
+	if !strings.Contains(strings.Join(agyFull, " "), "/bin/agy --no-server --dangerously-skip-permissions --conversation 1111-2222") {
+		t.Fatalf("expected agy full_auto flag, got: %s", strings.Join(agyFull, " "))
+	}
+
+	sp.CLIKind = "claude"
+	sp.ResumeID = ""
+	claudeFull, err := h.BuildArgv(sp)
+	if err != nil {
+		t.Fatalf("claude full_auto BuildArgv: %v", err)
+	}
+	if !strings.Contains(strings.Join(claudeFull, " "), "/bin/claude --dangerously-skip-permissions") {
+		t.Fatalf("expected claude full_auto flag, got: %s", strings.Join(claudeFull, " "))
+	}
 }
 
 func TestHerdrSendWaitsUntilIdle(t *testing.T) {

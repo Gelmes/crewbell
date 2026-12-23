@@ -23,9 +23,10 @@ type Spec struct {
 	Token      string
 	BaseURL    string
 	CrewbellEx string // path to crewbell binary (for `crewbell exec`)
-	ResumeID   string
-	Model      string
-	Effort     string
+	ResumeID       string
+	Model          string
+	Effort         string
+	PermissionMode string // "ask" (default) or "full_auto"
 }
 
 // Handle identifies a launched terminal/process.
@@ -157,12 +158,16 @@ func (h *HerdrBackend) BuildArgv(sp Spec) ([]string, error) {
 }
 
 func (h *HerdrBackend) cliCommand(sp Spec) (string, []string, error) {
+	fullAuto := strings.EqualFold(strings.TrimSpace(sp.PermissionMode), "full_auto")
 	switch strings.ToLower(sp.CLIKind) {
 	case "agy":
 		if h.AgyPath == "" {
 			return "", nil, fmt.Errorf("agy is not installed on PATH")
 		}
 		args := []string{"--no-server"}
+		if fullAuto {
+			args = append(args, "--dangerously-skip-permissions")
+		}
 		if sp.ResumeID != "" {
 			args = append(args, "--conversation", strings.TrimPrefix(sp.ResumeID, "agy-"))
 		}
@@ -174,6 +179,9 @@ func (h *HerdrBackend) cliCommand(sp Spec) (string, []string, error) {
 		var args []string
 		if h.ClaudePluginDir != "" {
 			args = append(args, "--plugin-dir", h.ClaudePluginDir)
+		}
+		if fullAuto {
+			args = append(args, "--dangerously-skip-permissions")
 		}
 		if strings.TrimSpace(sp.Model) != "" {
 			args = append(args, "--model", strings.TrimSpace(sp.Model))

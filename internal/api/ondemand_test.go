@@ -91,4 +91,25 @@ func TestOnDemandLifecycleCapAndTerminalSecurity(t *testing.T) {
 	if rrCost.Code != 200 || !bytes.Contains(rrCost.Body.Bytes(), []byte(`"sleeping_agents":1`)) {
 		t.Fatalf("unexpected cost response: %d %s", rrCost.Code, rrCost.Body.String())
 	}
+
+	// 8. Permission mode: default is "ask", owner-only PATCH validates & propagates to launcher.
+	if a1.PermissionMode != "ask" {
+		t.Fatalf("expected default permission_mode=ask, got %q", a1.PermissionMode)
+	}
+	if rr := do("PATCH", "/v1/agents/"+a1.ID, `{"permission_mode":"full_auto"}`, tok); rr.Code != 401 {
+		t.Fatalf("expected 401 when agent token tries to change permission_mode, got %d", rr.Code)
+	}
+	if rr := do("PATCH", "/v1/agents/"+a1.ID, `{"permission_mode":"yolo"}`, "owner"); rr.Code != 400 {
+		t.Fatalf("expected 400 for invalid permission_mode, got %d", rr.Code)
+	}
+	if rr := do("PATCH", "/v1/agents/"+a1.ID, `{"permission_mode":"full_auto"}`, "owner"); rr.Code != 200 {
+		t.Fatalf("expected 200 setting full_auto, got %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := do("POST", "/v1/agents/"+a1.ID+"/start", `{}`, "owner"); rr.Code != 200 {
+		t.Fatalf("re-start a1 in full_auto failed: %d %s", rr.Code, rr.Body.String())
+	}
+	lastSpec := rec.Launched[len(rec.Launched)-1]
+	if lastSpec.PermissionMode != "full_auto" {
+		t.Fatalf("expected launcher Spec.PermissionMode=full_auto, got %q", lastSpec.PermissionMode)
+	}
 }

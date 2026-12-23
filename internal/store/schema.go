@@ -221,3 +221,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_wf_runs_wf ON workflow_runs(workflow_id, created_at DESC);
 `
+
+const schemaV5 = `
+ALTER TABLE agents ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'ask';
+`

@@ -245,9 +245,10 @@ func (s *Server) maybeLaunchApprovedSpawn(ctx context.Context, item store.InboxI
 		Token:      launch.Token,
 		BaseURL:    s.baseURL,
 		CrewbellEx: exe,
-		ResumeID:   p.ResumeID,
-		Model:      agent.Model,
-		Effort:     agent.Effort,
+		ResumeID:       p.ResumeID,
+		Model:          agent.Model,
+		Effort:         agent.Effort,
+		PermissionMode: agent.PermissionMode,
 	})
 	if err != nil {
 		return nil, err
@@ -300,9 +301,10 @@ func (s *Server) handleRelaunchAgent(w http.ResponseWriter, r *http.Request) {
 		CLIKind:    agent.CLIKind,
 		Token:      launch.Token,
 		BaseURL:    s.baseURL,
-		CrewbellEx: exe,
-		Model:      agent.Model,
-		Effort:     agent.Effort,
+		CrewbellEx:     exe,
+		Model:          agent.Model,
+		Effort:         agent.Effort,
+		PermissionMode: agent.PermissionMode,
 	})
 	if err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
