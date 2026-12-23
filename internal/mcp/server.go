@@ -429,6 +429,13 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 				text = fmt.Sprintf("[Task %s] %s", taskID, text)
 			}
 		}
+		heldTarget := ""
+		if toKind == "agent" {
+			if targetAg, err := s.store.GetAgent(toRef); err == nil && targetAg.Status == "held" {
+				heldTarget = targetAg.CanonicalName
+				wake = false
+			}
+		}
 		sent, err := s.broker.Send(ctx, delivery.Message{
 			FromAgentID:  agentID,
 			FromName:     fromName,
@@ -446,6 +453,9 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 		})
 		if err != nil {
 			return err.Error(), true
+		}
+		if heldTarget != "" {
+			return fmt.Sprintf("Queued (%s) for %s — %s is still on peerlink (held) and will not auto-start until released.", sent.ID, heldTarget, heldTarget), false
 		}
 		if taskID != "" {
 			return fmt.Sprintf("Sent (%s) to %s (task %s).", sent.ID, to, taskID), false

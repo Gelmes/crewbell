@@ -28,9 +28,10 @@ type Report struct {
 	SchedulesDone   int              `json:"schedules_done"`
 	OpenInboxItems  int              `json:"open_inbox_items"`
 	Counters        map[string]int64 `json:"counters,omitempty"`
-	ResumableID     int              `json:"resumable_conversation_ids"`
-	SkippedOnline   int              `json:"skipped_online_agents,omitempty"`
-	Collisions      []string         `json:"collisions,omitempty"`
+	ResumableID       int              `json:"resumable_conversation_ids"`
+	SkippedOnline     int              `json:"skipped_online_agents,omitempty"`
+	RetiredDuplicates []string         `json:"retired_duplicates,omitempty"`
+	Collisions        []string         `json:"collisions,omitempty"`
 }
 
 type legacyAgent struct {
@@ -266,12 +267,20 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 	rep.OpenInboxItems = len(openInboxMsgs)
 	rep.Counters = counters
 
-	seenName := map[string]string{}
-	nameToID := map[string]string{}
-	for _, a := range agentsList {
-		if strings.TrimSpace(a.SID) != "" {
-			rep.ResumableID++
+	// Pick the most-recently-seen record per (space, lower(name)) as the live (held) resumable agent;
+	// older duplicate records are marked to be imported as retired (history only, not resumable).
+	agentRecency := func(a legacyAgent) float64 {
+		best := a.Seen
+		if f, ok := a.Active.(float64); ok && f > best {
+			best = f
 		}
+		if a.Created > best {
+			best = a.Created
+		}
+		return best
+	}
+	winnerByKey := map[string]legacyAgent{}
+	for _, a := range agentsList {
 		sp := strings.ToLower(resolveAgentSpace(a))
 		nm := nonEmpty(a.Name, a.ID)
 		if a.SID != "" {
@@ -279,13 +288,32 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 				nm = sess.Nickname
 			}
 		}
-		nameToID[strings.ToLower(nm)] = a.ID
 		key := sp + "\x00" + strings.ToLower(nm)
-		if prev, dup := seenName[key]; dup {
-			rep.Collisions = append(rep.Collisions, fmt.Sprintf("agent %s collides with %s on name %q in space %s", a.ID, prev, nm, sp))
-		} else {
-			seenName[key] = a.ID
+		if prev, exists := winnerByKey[key]; !exists || agentRecency(a) > agentRecency(prev) {
+			winnerByKey[key] = a
 		}
+	}
+	retiredDup := map[string]bool{}
+	nameToID := map[string]string{}
+	for _, a := range agentsList {
+		sp := strings.ToLower(resolveAgentSpace(a))
+		nm := nonEmpty(a.Name, a.ID)
+		if a.SID != "" {
+			if sess, ok := cfg.Sessions[a.SID]; ok && sess.Nickname != "" && a.Name == "" {
+				nm = sess.Nickname
+			}
+		}
+		key := sp + "\x00" + strings.ToLower(nm)
+		win := winnerByKey[key]
+		if win.ID != a.ID {
+			retiredDup[a.ID] = true
+			rep.RetiredDuplicates = append(rep.RetiredDuplicates, fmt.Sprintf("agent %s (%q in %s) retired in favor of newer %s", a.ID, nm, sp, win.ID))
+			continue
+		}
+		if strings.TrimSpace(a.SID) != "" {
+			rep.ResumableID++
+		}
+		nameToID[strings.ToLower(nm)] = a.ID
 	}
 	if dryRun {
 		return rep, nil
@@ -350,6 +378,15 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 			})
 			continue
 		}
+		isRetired := retiredDup[a.ID]
+		status := "held" // Imported agents ALWAYS start held so they never auto-start while still on peerlink!
+		sid := a.SID
+		var retiredAt int64
+		if isRetired {
+			status = "retired"
+			sid = "" // Stale duplicate: kept for history, never resumable.
+			retiredAt = now
+		}
 		if _, err := st.CreateAgent(ctx, store.Agent{
 			ID:                 a.ID,
 			CanonicalName:      nm,
@@ -362,10 +399,11 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 			IsWorker:           a.IsWorker,
 			HiredBy:            a.HiredBy,
 			PermissionMode:     "ask",
-			LastConversationID: a.SID,
-			Status:             "offline",
+			LastConversationID: sid,
+			Status:             status,
 			CreatedAt:          tsOr(a.Created, now),
 			LastSeenAt:         tsOr(a.Seen, now),
+			RetiredAt:          retiredAt,
 		}); err != nil {
 			if err == store.ErrNameTaken {
 				rep.Collisions = append(rep.Collisions, fmt.Sprintf("agent %s (%s in space %s): name collision", a.ID, nm, sp))
@@ -552,8 +590,14 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		title := firstLine(m.Text, 120)
 		taskRef := nonEmpty(m.TaskID, m.Task)
 		payload, _ := json.Marshal(map[string]any{"legacy_msg_id": m.ID, "task_id": taskRef})
+		itemKind := "fyi"
+		if strings.EqualFold(m.Kind, "task") {
+			itemKind = "task"
+		} else if m.ExpectsReply || len(m.Options) > 0 {
+			itemKind = "question"
+		}
 		_, err := st.CreateInboxItem(ctx, store.InboxItem{
-			Kind:         "question",
+			Kind:         itemKind,
 			AgentID:      nonEmpty(m.FromAgent, m.From),
 			Space:        nonEmpty(m.Space, nonEmpty(m.FromSpace, "default")),
 			RefID:        ref,

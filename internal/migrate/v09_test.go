@@ -30,8 +30,9 @@ func TestImportV09RealPeerlink09170Shapes(t *testing.T) {
 	}`)
 	write("agents.json", `{
 		"agents": [
-			{"id":"a5","name":"insta-graham","cwd":"/proj/ig","sid":"sid-ig-1","summary":"Posts daily","active":1798000000.5},
-			{"id":"a12","name":"builder","cwd":"/proj/api","sid":"agy-9999","summary":"Builds","active":1798000010.2}
+			{"id":"a4","name":"insta-graham","cwd":"/proj/ig","sid":"sid-ig-OLD","summary":"Stale","seen":1797000000.0,"active":1797000000.0},
+			{"id":"a5","name":"insta-graham","cwd":"/proj/ig","sid":"sid-ig-1","summary":"Posts daily","seen":1798000000.5,"active":1798000000.5},
+			{"id":"a12","name":"builder","cwd":"/proj/api","sid":"agy-9999","summary":"Builds","seen":1798000010.2,"active":1798000010.2}
 		],
 		"sessions": {},
 		"seq": 54,
@@ -67,7 +68,7 @@ func TestImportV09RealPeerlink09170Shapes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry-run failed: %v", err)
 	}
-	if dry.Agents != 2 || dry.Tasks != 1 || dry.Rules != 1 || dry.Schedules != 3 || dry.SchedulesActive != 2 || dry.SchedulesDone != 1 || dry.OpenInboxItems != 1 {
+	if dry.Agents != 3 || dry.ResumableID != 2 || len(dry.RetiredDuplicates) != 1 || dry.Tasks != 1 || dry.Rules != 1 || dry.Schedules != 3 || dry.SchedulesActive != 2 || dry.SchedulesDone != 1 || dry.OpenInboxItems != 1 {
 		t.Fatalf("unexpected dry-run counts: %+v", dry)
 	}
 	if dry.Counters["agent"] != 54 || dry.Counters["task"] != 95 || dry.Counters["rule"] != 5 || dry.Counters["schedule"] != 28 || dry.Counters["msg"] != 1640 {
@@ -86,8 +87,12 @@ func TestImportV09RealPeerlink09170Shapes(t *testing.T) {
 		t.Fatalf("import failed: %v", err)
 	}
 	a5, _ := st.GetAgent("a5")
-	if a5.Role != "IG Poster" || a5.LastConversationID != "sid-ig-1" || a5.CLIKind != "claude" {
-		t.Fatalf("a5 role/sid not imported from config.sessions: %+v", a5)
+	if a5.Status != "held" || a5.Role != "IG Poster" || a5.LastConversationID != "sid-ig-1" || a5.CLIKind != "claude" {
+		t.Fatalf("a5 should be imported held with newer SID & role: %+v", a5)
+	}
+	a4, _ := st.GetAgent("a4")
+	if a4.RetiredAt == 0 || a4.Status != "retired" || a4.LastConversationID != "" {
+		t.Fatalf("stale duplicate a4 should be imported retired & non-resumable: %+v", a4)
 	}
 	a12, _ := st.GetAgent("a12")
 	if a12.CLIKind != "agy" || a12.Role != "Builder" {
@@ -134,7 +139,7 @@ func TestImportV09RealPeerlink09170Shapes(t *testing.T) {
 	// Idempotent re-run skips online agents.
 	_, _ = st.UpdateAgentFields(context.Background(), "a5", func(a *store.Agent) { a.Status = "online" })
 	rep2, err := ImportV09(context.Background(), src, st, false)
-	if err != nil || rep2.SkippedOnline != 1 || rep.Agents != 2 {
+	if err != nil || rep2.SkippedOnline != 1 || rep.Agents != 3 {
 		t.Fatalf("unexpected idempotent re-run: %+v err=%v", rep2, err)
 	}
 }

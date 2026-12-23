@@ -22,6 +22,8 @@ func (s *Server) routesOnDemand() {
 	s.mux.HandleFunc("PATCH /v1/agents/{id}", s.handlePatchAgent)
 	s.mux.HandleFunc("POST /v1/agents/{id}/start", s.handleStartAgent)
 	s.mux.HandleFunc("POST /v1/agents/{id}/sleep", s.handleSleepAgent)
+	s.mux.HandleFunc("POST /v1/agents/{id}/release", s.handleReleaseAgent)
+	s.mux.HandleFunc("POST /v1/agents/release-batch", s.handleReleaseBatch)
 	s.mux.HandleFunc("GET /v1/agents/context-pack", s.handleAgentContextPack)
 	s.mux.HandleFunc("GET /v1/agents/turn-context", s.handleAgentTurnContext)
 	s.mux.HandleFunc("GET /v1/agents/{id}/context-pack", s.handleOwnerContextPack)
@@ -243,6 +245,20 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 	if a.RetiredAt != 0 {
 		return nil, fmt.Errorf("agent %s is permanently retired", agentID)
 	}
+	if a.Status == "held" {
+		if !ownerOverride {
+			return map[string]any{"status": "held", "agent_id": a.ID, "name": a.CanonicalName},
+				fmt.Errorf("agent %s (%s) is held (still on peerlink) and will not auto-start until released", a.CanonicalName, a.ID)
+		}
+		// Explicit owner Start releases the held agent.
+		_, _ = s.store.UpdateAgentFields(ctx, a.ID, func(ag *store.Agent) {
+			if ag.Status == "held" {
+				ag.Status = "offline"
+			}
+		})
+		a.Status = "offline"
+		s.log.Info("agent.release", "agent", a.ID, "name", a.CanonicalName, "via", "owner_start")
+	}
 	if a.Status == "online" && s.getTerminal(agentID) != "" {
 		return map[string]any{"status": "already_online", "agent_id": a.ID, "terminal": s.getTerminal(agentID)}, nil
 	}
@@ -339,6 +355,57 @@ func (s *Server) handleStartAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleReleaseAgent(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	updated, err := s.store.UpdateAgentFields(r.Context(), id, func(a *store.Agent) {
+		if a.Status == "held" {
+			a.Status = "offline"
+		}
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.log.Info("agent.release", "agent", updated.ID, "name", updated.CanonicalName)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent": updated})
+}
+
+func (s *Server) handleReleaseBatch(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	if err := readJSON(r, &body); err != nil || len(body.IDs) == 0 {
+		writeErr(w, http.StatusBadRequest, "ids array is required")
+		return
+	}
+	var released []string
+	for _, id := range body.IDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, err := s.store.UpdateAgentFields(r.Context(), id, func(a *store.Agent) {
+			if a.Status == "held" {
+				a.Status = "offline"
+			}
+		}); err == nil {
+			released = append(released, id)
+		}
+	}
+	s.log.Info("agent.release_batch", "count", len(released), "ids", strings.Join(released, ","))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "released": nonNil(released)})
 }
 
 // SleepAgent puts a live agent to sleep temporarily (preserving agent_id, name, session, and handoff),
