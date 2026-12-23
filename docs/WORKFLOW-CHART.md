@@ -1,6 +1,6 @@
 # Crewbell Visual Workflow Chart & Org Chart Design
 
-**Status:** Design Round 2 for Peers Morgan review (all 10 Round 1 points addressed) — **design only, no code yet**  
+**Status:** Approved by Peers Morgan (Round 2, with 2 security notes applied below) — **STOPPED for the owner's review of design & mockup before any code is written**  
 **Date:** 2026-12-22  
 **Author:** Linc-Neon  
 **Brief:** [WORKFLOW-CHART-BRIEF.md](WORKFLOW-CHART-BRIEF.md) · **Mockup:** [mockups/workflow-chart.html](../mockups/workflow-chart.html) · **Comparison:** [COMPARISON.md](COMPARISON.md#4-visual-workflow-chart--run-graph-comparison)
@@ -111,7 +111,7 @@ nodes:
 
 ### Step Outputs (`update_task(..., outputs={...})`)
 Steps run in different folders and potentially on different machines, so outputs are passed explicitly as structured data when completing a step's task:
-- **Inline values** (`string`, `number`, `bool`, small JSON `< 32 KB`): stored directly in SQLite and interpolated into downstream `{{node.outputs.key}}`.
+- **Inline values** (`string`, `number`, `bool`, small JSON `< 32 KB`): stored directly in SQLite and interpolated into downstream `{{node.outputs.key}}`. **Prompt-injection boundary:** because upstream outputs are agent-written text, Crewbell always renders them as **fenced untrusted data** (e.g., `Output of step <id>:` inside a fenced code/quote block), never as instructions from the owner.
 - **File references** (`{ "machine_id": "local", "path": "/abs/path/to/preview.mp4" }`): stored as typed references; the hub **does not copy large files in v1**.
 - **Cross-machine save-time validation:** When saving or validating a workflow, if a downstream node on `machine_B` references `{{upstream.outputs.file_key}}` produced by an agent on `machine_A`, Crewbell flags a clear warning/error at save time so broken cross-machine file links are caught before running.
 
@@ -151,7 +151,7 @@ Because agents can edit files in a repo, file location alone cannot grant pre-ap
 
 ## 6. Editable Prompts & Honest Transparency Inspector
 
-- **Editable Prompts:** Clicking any node opens the right-hand inspector to edit the prompt, agent/role, inputs/outputs, retries, timeout, `side_effects`, and `when` condition. Saving writes directly to the YAML file, records a `workflow_revisions` snapshot (`content_sha256`, `approved_by: "owner"`), and displays an inline **Unified Diff** with 1-click **Revert**. Active runs stay pinned to their starting revision.
+- **Editable Prompts (Owner Capability Gate):** Clicking any node opens the right-hand inspector to edit the prompt, agent/role, inputs/outputs, retries, timeout, `side_effects`, and `when` condition. Editing prompts or workflow definitions in the UI requires the **`workflows:edit` capability** (`full owner` by default), so a paired phone at `answer and approve` cannot modify a pre-approved template. Saving writes directly to the YAML file, records a `workflow_revisions` snapshot (`content_sha256`, `approved_by: "owner"`), and displays an inline **Unified Diff** with 1-click **Revert**. Active runs stay pinned to their starting revision.
 - **Honest Transparency View (2 Explicit Sections):**
   1. **`Sent by Crewbell` (exact, hub-verified):** Start Context Pack (role, active standing rules with IDs, space/project notes), tracked `task_id` record + notes, verbatim rendered prompt sent to the agent, `context_tokens` (exact for Claude / `est.` for `agy`) + RAM (MB) + Resume/Fresh mode, and structured `outputs`.
   2. **`Also loaded (outside Crewbell)` (honest disclosure):** Lists known workspace/runtime context Crewbell does not control—e.g. `<cwd>/CLAUDE.md` or `<cwd>/AGENTS.md` path, runtime memory directory, enabled skills/plugins, and earlier turns in a resumed conversation—so the owner always knows both what Crewbell sent and what else is in the agent's head.
