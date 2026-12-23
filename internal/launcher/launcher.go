@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -24,8 +27,8 @@ type Spec struct {
 
 // Handle identifies a launched terminal/process.
 type Handle struct {
-	Backend     string `json:"backend"`
-	TerminalRef string `json:"terminal_ref,omitempty"`
+	Backend     string   `json:"backend"`
+	TerminalRef string   `json:"terminal_ref,omitempty"`
 	Command     []string `json:"command,omitempty"`
 }
 
@@ -36,23 +39,43 @@ type Backend interface {
 	Launch(ctx context.Context, sp Spec) (Handle, error)
 }
 
+// Waker is an optional interface implemented by launchers that can nudge an idle terminal.
+type Waker interface {
+	Send(ctx context.Context, terminalRef, text string) error
+}
+
 // HerdrBackend launches approved agents inside a detached herdr terminal (`hc run`),
 // passing CREWBELL_* env vars cleanly through `crewbell exec K=V -- <cli>` with no shell quoting.
 type HerdrBackend struct {
-	HCPath     string
-	ClaudePath string
-	AgyPath    string
-	RunCmd     func(ctx context.Context, name string, args ...string) ([]byte, error)
+	HCPath          string
+	ClaudePath      string
+	AgyPath         string
+	ClaudePluginDir string
+	RunCmd          func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
 func NewHerdr() *HerdrBackend {
 	hc, _ := exec.LookPath("hc")
 	cl, _ := exec.LookPath("claude")
 	ag, _ := exec.LookPath("agy")
+	if ag == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			for _, cand := range []string{
+				filepath.Join(home, ".gemini", "bin", "agy.exe"),
+				filepath.Join(home, ".gemini", "bin", "agy"),
+			} {
+				if _, err := os.Stat(cand); err == nil {
+					ag = cand
+					break
+				}
+			}
+		}
+	}
 	return &HerdrBackend{
-		HCPath:     hc,
-		ClaudePath: cl,
-		AgyPath:    ag,
+		HCPath:          hc,
+		ClaudePath:      cl,
+		AgyPath:         ag,
+		ClaudePluginDir: strings.TrimSpace(os.Getenv("CREWBELL_CLAUDE_PLUGIN_DIR")),
 		RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return exec.CommandContext(ctx, name, args...).CombinedOutput()
 		},
@@ -61,6 +84,21 @@ func NewHerdr() *HerdrBackend {
 
 func (h *HerdrBackend) Name() string    { return "herdr" }
 func (h *HerdrBackend) Available() bool { return h.HCPath != "" }
+
+var invalidHCNameRe = regexp.MustCompile(`[^a-z0-9_-]+`)
+
+func sanitizeHCName(name string) string {
+	s := strings.ToLower(strings.TrimSpace(name))
+	s = invalidHCNameRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-_")
+	if s == "" {
+		s = "agent"
+	}
+	if len(s) > 32 {
+		s = s[:32]
+	}
+	return s
+}
 
 // BuildArgv constructs the exact `hc run` argument vector without invoking it (pure, testable).
 func (h *HerdrBackend) BuildArgv(sp Spec) ([]string, error) {
@@ -76,9 +114,9 @@ func (h *HerdrBackend) BuildArgv(sp Spec) ([]string, error) {
 		cb = "crewbell"
 	}
 	argv := []string{
-		"run", "-d", "--rm",
+		"run", "--bg", "--json", "--outlive-parent",
 		"--cwd", sp.Dir,
-		"--title", sp.Name,
+		"--name", sanitizeHCName(sp.Name),
 		"--label", "crewbell.agent=" + sp.AgentID,
 		"--label", "crewbell.space=" + sp.Space,
 		"--",
@@ -109,6 +147,9 @@ func (h *HerdrBackend) cliCommand(sp Spec) (string, []string, error) {
 			return "", nil, fmt.Errorf("claude is not installed on PATH")
 		}
 		var args []string
+		if h.ClaudePluginDir != "" {
+			args = append(args, "--plugin-dir", h.ClaudePluginDir)
+		}
 		if sp.ResumeID != "" {
 			args = append(args, "--resume", sp.ResumeID)
 		}
@@ -133,6 +174,15 @@ func (h *HerdrBackend) Launch(ctx context.Context, sp Spec) (Handle, error) {
 		ref = parsed.Address
 	}
 	return Handle{Backend: h.Name(), TerminalRef: ref, Command: append([]string{h.HCPath}, argv...)}, nil
+}
+
+// Send delivers text into a live herdr terminal to wake an idle agent.
+func (h *HerdrBackend) Send(ctx context.Context, terminalRef, text string) error {
+	if !h.Available() || strings.TrimSpace(terminalRef) == "" {
+		return nil
+	}
+	_, err := h.RunCmd(ctx, h.HCPath, "send", terminalRef, text)
+	return err
 }
 
 // RecordBackend records approved launches in memory (used in tests and dry-run mode).

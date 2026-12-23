@@ -339,22 +339,47 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 				opts = append(opts, fmt.Sprint(o))
 			}
 		}
+		taskID := strArg("task")
+		kind := strArg("kind")
+		if kind == "task" && toKind == "agent" && taskID == "" {
+			space := "default"
+			if a, err := s.store.GetAgent(toRef); err == nil && a.Space != "" {
+				space = a.Space
+			}
+			title := strings.TrimSpace(strings.SplitN(text, "\n", 2)[0])
+			if len(title) > 120 {
+				title = title[:119] + "…"
+			}
+			if created, err := s.store.CreateTask(ctx, store.Task{
+				Space:            space,
+				Title:            title,
+				OwnerAgentID:     toRef,
+				RequesterAgentID: agentID,
+				ParentID:         strArg("parent_task"),
+			}); err == nil {
+				taskID = created.ID
+				text = fmt.Sprintf("[Task %s] %s", taskID, text)
+			}
+		}
 		sent, err := s.broker.Send(ctx, delivery.Message{
 			FromAgentID:  agentID,
 			FromName:     fromName,
 			ToKind:       toKind,
 			ToRef:        toRef,
-			Kind:         strArg("kind"),
+			Kind:         kind,
 			Text:         text,
 			ExpectsReply: expects,
 			ReplyTo:      strArg("reply_to"),
-			TaskID:       strArg("task"),
+			TaskID:       taskID,
 			Options:      opts,
 			Wake:         true,
 			DefaultValue: strArg("default"),
 		})
 		if err != nil {
 			return err.Error(), true
+		}
+		if taskID != "" {
+			return fmt.Sprintf("Sent (%s) to %s (task %s).", sent.ID, to, taskID), false
 		}
 		return fmt.Sprintf("Sent (%s) to %s.", sent.ID, to), false
 

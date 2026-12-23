@@ -19,8 +19,8 @@ try {
   // ignore malformed hook stdin
 }
 
-// Honesty-hint PID (parent shell pid; the scoped launch token is the real security boundary).
-const pid = String(process.ppid || process.pid);
+// Honesty-hint PID (shared per-launch PID from crewbell exec, falling back to ppid).
+const pid = String(process.env.CREWBELL_PROC_PID || process.ppid || process.pid);
 
 async function post(path, body) {
   const res = await fetch(baseURL + path, {
@@ -43,6 +43,25 @@ function extractFramedIDs(text) {
 }
 
 async function main() {
+  if (event === 'SessionStart') {
+    const pulled = await post('/v1/deliveries/pull', {}).catch(() => ({ ok: false, data: {} }));
+    const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
+    if (msgs.length > 0) {
+      const ids = msgs.map((m) => m.id);
+      await post('/v1/deliveries/ack', { ids, stage: 'seen_in_turn' }).catch(() => {});
+      const ctx = msgs.map((m) => `[Crewbell] ${m.from_name || m.from_agent_id} · cb:${m.id}\n${m.text}`).join('\n\n');
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: 'SessionStart',
+          additionalContext: `Unread Crewbell messages delivered on session start:\n\n${ctx}`,
+        },
+      }) + '\n');
+      return;
+    }
+    process.stdout.write('{}\n');
+    return;
+  }
+
   if (event === 'UserPromptSubmit') {
     const ids = extractFramedIDs(input.prompt || input.text || '');
     if (ids.length) {

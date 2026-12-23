@@ -53,10 +53,11 @@ type activeStream struct {
 
 // Broker handles durable agent-keyed delivery, idempotent acks, and single-stream push per generation.
 type Broker struct {
-	store   *store.Store
-	log     *events.Logger
-	mu      sync.Mutex
-	streams map[string]*activeStream // agent_id -> single active stream
+	store     *store.Store
+	log       *events.Logger
+	mu        sync.Mutex
+	streams   map[string]*activeStream // agent_id -> single active stream
+	onDeliver func(agentID string, msg Message)
 }
 
 func NewBroker(st *store.Store, log *events.Logger) *Broker {
@@ -65,6 +66,13 @@ func NewBroker(st *store.Store, log *events.Logger) *Broker {
 		log:     log,
 		streams: make(map[string]*activeStream),
 	}
+}
+
+// OnDeliver registers an optional callback invoked when a wakeable message is queued for an agent.
+func (b *Broker) OnDeliver(fn func(agentID string, msg Message)) {
+	b.mu.Lock()
+	b.onDeliver = fn
+	b.mu.Unlock()
 }
 
 // AttachStream installs one live push stream for (agentID, gen).
@@ -203,6 +211,14 @@ func (b *Broker) Send(ctx context.Context, msg Message) (Message, error) {
 
 	for _, tid := range targets {
 		b.pushIfLive(tid, msg)
+		if msg.Wake {
+			b.mu.Lock()
+			cb := b.onDeliver
+			b.mu.Unlock()
+			if cb != nil {
+				go cb(tid, msg)
+			}
+		}
 	}
 	b.log.Info("msg.send", "id", msg.ID, "from", msg.FromAgentID, "to_kind", msg.ToKind, "to", msg.ToRef)
 	return msg, nil

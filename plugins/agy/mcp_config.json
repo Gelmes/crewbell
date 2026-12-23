@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "crewbell": {
+      "command": "crewbell",
+      "args": ["mcp"]
+    }
+  }
+}

@@ -50,3 +50,44 @@ Verified in `internal/launcher/launcher_test.go` and `tests/scenarios/spawn_test
 
 - Installing `plugins/claude-code` or running `agy mcp add crewbell -- crewbell mcp` / `agy plugin install ./plugins/agy` is opt-in and left for whenever the owner chooses to run a live interactive session or cut over.
 - Add a square PNG icon (512–2048px) and `author` field to `plugins/claude-code/.claude-plugin/plugin.json` before submitting to the public Claude plugin catalog (flagged as non-blocking warnings by `claude plugin validate`).
+
+---
+
+## 5. Real-Agent Interactive Trial Results (`127.0.0.1:7910`, `trial/real/home`)
+
+**Date:** 2026-12-22  
+**Runtimes tested live:** Real Claude Code (`v2.1.356`, loaded via `--plugin-dir plugins/claude-code` for the trial session only) and real Antigravity CLI (`agy 1.6.2`, loaded via workspace-scoped `.agents/plugins/crewbell` for the trial session only).  
+**Isolation guarantee:** Ran exclusively on `127.0.0.1:7910` with `--home trial/real/home`. `~/.crewbell`, `:7900`, `~/.peerlink`, `:7899`, and all live agents remained untouched.
+
+### 5.1 Real-World Fixes Landed Before/During Launch
+
+Running against real `hc`, `claude`, and `agy` immediately surfaced and resolved five integration gaps:
+1. **`crewbell mcp` live hub proxy:** Switched `crewbell mcp` (when `CREWBELL_URL` + `CREWBELL_TOKEN` are set) to proxy stdio JSON-RPC to `POST /v1/mcp` so tool calls use the live hub's delivery broker, generation fencing, and single SQLite writer.
+2. **`HerdrBackend` CLI flags & Windows `agy` discovery:** Updated `hc run` args to `--bg --json --outlive-parent --name <sanitized>`, added `~/.gemini/bin/agy.exe` fallback lookup, and added `CREWBELL_CLAUDE_PLUGIN_DIR` support for session-only Claude plugin loading.
+3. **`crewbell exec` PATH + shared launch PID:** `crewbell exec` now prepends its own binary directory to `PATH` (so `claude`/`agy` find `crewbell` without global install) and exports `CREWBELL_PROC_PID` so the CLI, its MCP server, and its hooks bind cleanly to one launch process.
+4. **Idle wakeup, tracked tasks, Inbox reply routing, and restart:** Added `Broker.OnDeliver` -> `HerdrBackend.Send` idle terminal wakeup, auto-creation of tracked `store.Task` rows on `send_message(kind="task")`, automatic reply delivery back to the asking agent when the owner resolves a `question` Inbox item, `SessionStart` unread delivery + `PreInvocation` `seen_in_turn` ack, and `POST /v1/agents/{id}/relaunch`.
+5. **Self-contained `agy` plugin:** Added `plugins/agy/mcp_config.json` alongside `plugin.json` and `hooks.json`.
+
+### 5.2 Live End-to-End Scenarios Verified
+
+| # | Scenario | Observed Result |
+|---|---|---|
+| 1 | Spawn approval via Web UI | **PASS** — Queued `i1` (`claude-trial`) and `i2` (`agy-trial`); the owner clicked **Approve & Launch** in `127.0.0.1:7910` Web UI; Crewbell allocated `a1`/`a2` (`gen=1`) and launched `t2f` (Claude) and `t2g` (`agy`). |
+| 2 | Agent-to-agent messaging + idle wakeup | **PASS** — `claude-trial` (`a1`) sent `m1` and `m2` to `agy-trial` (`a2`); idle `t2g` woke immediately with `[Crewbell] claude-trial · cb:m1`. `agy-trial` replied with `m3`; idle `t2f` woke automatically (`turn` advanced `1 -> 2`). |
+| 3 | Task handoff & completion | **PASS** — `m2` (`kind: "task"`) created tracked task `t1` (`owner: a2`, `requester: a1`, `space: trial`). `agy-trial` wrote `hello.txt` (`hello-from-agy-trial`) and called `update_task(id="t1", status="done", note="Wrote hello.txt")`. |
+| 4 | Button question in Crewbell Inbox | **PASS** — `agy-trial` sent `m4` (`to: "user"`, `expects_reply: true`, `options: ["Looks great", "Needs tweak"]`) -> Inbox item `i3`. the owner clicked **Looks great** in the Web UI -> Crewbell routed `m5` back to `agy-trial`, which woke up and acknowledged it. |
+| 5 | Restart both agents + unread delivery | **PASS** — Stopped `t2f`/`t2g`, queued offline unread messages `m6` (for `a1`) and `m7` (for `a2`), and relaunched via `POST /v1/agents/{id}/relaunch` (`gen=2` in `t2h`/`t2j`). Both sessions confirmed receipt of `m6`/`m7` on `SessionStart`. Roster remained strictly `a1` (`claude-trial`, `gen=2`) and `a2` (`agy-trial`, `gen=2`) with **zero duplicates / zero `-2` suffixes** (meanwhile legacy `peerlink` in `t2h`'s status bar immediately drifted to `claude-agent-2`). |
+| 6 | Web UI & Digest consistency | **PASS** — `/v1/agents`, `/v1/tasks`, `/v1/inbox`, and `/v1/digest` (`space: trial`, `agents: 2`, `open_tasks: 0`, `done_tasks: 1`, `inbox_open: 0`) all matched live state. |
+| 7 | Clean teardown | **PASS** — Stopped `t2h`/`t2j` and shut down trial hub cleanly via `crewbell.exe stop --port 7910 --home trial\real\home`. |
+
+### 5.3 Rough Edges Observed (Follow-Up Polish)
+
+1. **First-launch folder trust prompts:** Brand-new workspaces pause at Claude Code / `agy` folder trust prompts on first launch until confirmed once.
+2. **`agy` plugin MCP server naming & `PreToolUse` auto-allow:** `agy` namespaces plugin MCP servers as `<plugin>_<server>` (`crewbell_crewbell`), which caused `agy-trial` to look for `crewbell` first and caused `PreToolUse` (`matcher: "mcp_crewbell_*"`) not to auto-allow lazy `call_mcp_tool` invocations. Follow-up: add a tiny `plugins/agy/rules/AGENTS.md` pointing to `crewbell_crewbell` and update the `PreToolUse` matcher for `call_mcp_tool`.
+3. **Inbox item space inheritance:** `Broker.Send` created `i3` under `space: "default"` instead of inheriting the sending agent's space (`"trial"`). Easy fix in `Broker.Send`.
+4. **ConPTY startup race on immediate `hc send`:** Sending a prompt to `agy` 6s after boot showed a harmless `7;1$y` terminal capability response prefix on the first input line.
+
+### 5.4 Post-Trial Verification
+
+- `go vet ./...` and `go test -count=1 ./...` — **PASS (12/12 packages green)**
+- `node --check plugins/claude-code/hooks/crewbell-hook.mjs` — **PASS**

@@ -3,10 +3,12 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/crewbell/crewbell/internal/delivery"
@@ -27,6 +29,8 @@ type Server struct {
 	auth      *AuthGuard
 	launcher  launcher.Backend
 	baseURL   string
+	termMu    sync.Mutex
+	terminals map[string]string // agent_id -> terminal_ref
 	log       *events.Logger
 	startedAt time.Time
 	onStop    func()
@@ -47,6 +51,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		broker:    broker,
 		mcp:       mcp.NewWithServices(st, broker, mgr),
 		auth:      NewAuthGuard(hubKey),
+		terminals: make(map[string]string),
 		log:       log,
 		startedAt: time.Now(),
 		mux:       http.NewServeMux(),
@@ -333,6 +338,18 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("inbox.resolve", "item", resolved.ID, "resolution", resolved.Resolution)
+	if resolved.Kind == "question" && resolved.AgentID != "" && resolved.AgentID != "user" {
+		_, _ = s.broker.Send(r.Context(), delivery.Message{
+			FromAgentID: "user",
+			FromName:    "user",
+			ToKind:      "agent",
+			ToRef:       resolved.AgentID,
+			Kind:        "message",
+			ReplyTo:     resolved.RefID,
+			Text:        fmt.Sprintf("Owner answered (%s): %s", resolved.ID, resolved.Resolution),
+			Wake:        true,
+		})
+	}
 	extra, launchErr := s.maybeLaunchApprovedSpawn(r.Context(), resolved)
 	if launchErr != nil {
 		writeErr(w, http.StatusConflict, launchErr.Error())

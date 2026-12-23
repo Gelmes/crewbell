@@ -1,16 +1,19 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -132,11 +135,28 @@ func runServe(args []string) {
 	log.Info("hub.stop")
 }
 
+func crewbellPID() string {
+	if p := strings.TrimSpace(os.Getenv("CREWBELL_PROC_PID")); p != "" {
+		return p
+	}
+	return fmt.Sprint(os.Getppid())
+}
+
 func runMCP(args []string) {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
 	home := fs.String("home", defaultHome(), "data directory")
 	agent := fs.String("agent", os.Getenv("CREWBELL_AGENT"), "agent id")
 	_ = fs.Parse(args)
+
+	// Preferred live mode: proxy stdio JSON-RPC to the running Crewbell hub's /v1/mcp
+	// so every tool call gets the live delivery broker, generation fencing, and single writer.
+	if baseURL, tok := strings.TrimSpace(os.Getenv("CREWBELL_URL")), strings.TrimSpace(os.Getenv("CREWBELL_TOKEN")); baseURL != "" && tok != "" {
+		if err := proxyMCPStdio(strings.TrimRight(baseURL, "/"), tok, crewbellPID(), os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "crewbell mcp: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	st, err := store.Open(filepath.Join(*home, "crewbell.db"))
 	if err != nil {
@@ -149,6 +169,65 @@ func runMCP(args []string) {
 		fmt.Fprintf(os.Stderr, "crewbell mcp: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func proxyMCPStdio(baseURL, token, pid string, r io.Reader, w io.Writer) error {
+	client := &http.Client{Timeout: 30 * time.Second}
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		req, err := http.NewRequest(http.MethodPost, baseURL+"/v1/mcp", bytes.NewBufferString(line))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Crewbell-PID", pid)
+		resp, err := client.Do(req)
+		if err != nil {
+			writeRPCProxyError(w, line, -32000, "hub unreachable: "+err.Error())
+			continue
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusAccepted || len(bytes.TrimSpace(body)) == 0 {
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			var apiErr struct {
+				Error string `json:"error"`
+			}
+			msg := strings.TrimSpace(string(body))
+			if json.Unmarshal(body, &apiErr) == nil && apiErr.Error != "" {
+				msg = apiErr.Error
+			}
+			writeRPCProxyError(w, line, -32001, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg))
+			continue
+		}
+		if _, err := fmt.Fprintf(w, "%s\n", bytes.TrimSpace(body)); err != nil {
+			return err
+		}
+	}
+	return sc.Err()
+}
+
+func writeRPCProxyError(w io.Writer, reqLine string, code int, msg string) {
+	var parsed struct {
+		ID any `json:"id"`
+	}
+	if json.Unmarshal([]byte(reqLine), &parsed) != nil || parsed.ID == nil {
+		return
+	}
+	b, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      parsed.ID,
+		"error":   map[string]any{"code": code, "message": msg},
+	})
+	_, _ = fmt.Fprintf(w, "%s\n", b)
 }
 
 func runStatus(args []string) {
@@ -370,6 +449,23 @@ func runExec(args []string) {
 		os.Exit(2)
 	}
 	env := os.Environ()
+	// Ensure child processes (claude, agy, hooks, MCP) can find `crewbell` on PATH.
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		updated := false
+		for i, kv := range env {
+			if eq := strings.IndexByte(kv, '='); eq > 0 && strings.EqualFold(kv[:eq], "PATH") {
+				env[i] = kv[:eq+1] + exeDir + string(os.PathListSeparator) + kv[eq+1:]
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			env = append(env, "PATH="+exeDir)
+		}
+	}
+	// Shared per-launch PID so the CLI, its MCP server, and its hooks bind cleanly to this launch process.
+	env = append(env, fmt.Sprintf("CREWBELL_PROC_PID=%d", os.Getpid()))
 	for _, kv := range args[:cut] {
 		env = append(env, kv)
 	}
@@ -385,17 +481,32 @@ func runExec(args []string) {
 	}
 }
 
+var framedIDRe = regexp.MustCompile(`\bcb:(m\d+)\b`)
+
+func extractFramedIDs(s string) []string {
+	matches := framedIDRe.FindAllStringSubmatch(s, -1)
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range matches {
+		if len(m) > 1 && !seen[m[1]] {
+			seen[m[1]] = true
+			out = append(out, m[1])
+		}
+	}
+	return out
+}
+
 // runHook handles thin lifecycle hooks for agy/Claude connectors.
 // Completely inert (prints "{}") when CREWBELL_TOKEN is unset so live peerlink sessions are never affected.
 func runHook(args []string) {
 	tok := os.Getenv("CREWBELL_TOKEN")
-	baseURL := os.Getenv("CREWBELL_URL")
+	baseURL := strings.TrimRight(os.Getenv("CREWBELL_URL"), "/")
 	if tok == "" || baseURL == "" || len(args) == 0 {
 		fmt.Println("{}")
 		return
 	}
 	event := args[0]
-	pid := fmt.Sprint(os.Getppid())
+	pid := crewbellPID()
 	call := func(path, body string) []byte {
 		req, err := http.NewRequest(http.MethodPost, baseURL+path, bytes.NewBufferString(body))
 		if err != nil {
@@ -418,6 +529,45 @@ func runHook(args []string) {
 	case "PreToolUse":
 		// Auto-allow Crewbell's own MCP tools without nagging the user.
 		fmt.Println(`{"decision":"allow"}`)
+	case "PreInvocation":
+		stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 512*1024))
+		var in struct {
+			LastUserInput string `json:"lastUserInput"`
+		}
+		if json.Unmarshal(stdinBytes, &in) == nil {
+			if ids := extractFramedIDs(in.LastUserInput); len(ids) > 0 {
+				ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "seen_in_turn"})
+				call("/v1/deliveries/ack", string(ackBody))
+			}
+		}
+		fmt.Println("{}")
+	case "SessionStart":
+		raw := call("/v1/deliveries/pull", `{}`)
+		var pulled struct {
+			Messages []struct {
+				ID       string `json:"id"`
+				FromName string `json:"from_name"`
+				Text     string `json:"text"`
+			} `json:"messages"`
+		}
+		if json.Unmarshal(raw, &pulled) == nil && len(pulled.Messages) > 0 {
+			var ids []string
+			var parts []string
+			for _, m := range pulled.Messages {
+				ids = append(ids, m.ID)
+				parts = append(parts, fmt.Sprintf("[Crewbell] %s · cb:%s\n%s", m.FromName, m.ID, m.Text))
+			}
+			ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "seen_in_turn"})
+			call("/v1/deliveries/ack", string(ackBody))
+			out, _ := json.Marshal(map[string]any{
+				"injectSteps": []map[string]any{
+					{"systemMessage": map[string]any{"systemMessage": "Unread Crewbell messages delivered on session start:\n\n" + strings.Join(parts, "\n\n")}},
+				},
+			})
+			fmt.Println(string(out))
+			return
+		}
+		fmt.Println("{}")
 	case "Stop":
 		raw := call("/v1/deliveries/pull", `{}`)
 		var pulled struct {

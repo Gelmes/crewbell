@@ -3,11 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/crewbell/crewbell/internal/delivery"
 	"github.com/crewbell/crewbell/internal/launcher"
 	"github.com/crewbell/crewbell/internal/store"
 )
@@ -25,12 +28,47 @@ type spawnPayload struct {
 
 func (s *Server) routesSpawns() {
 	s.mux.HandleFunc("POST /v1/spawns", s.handleRequestSpawn)
+	s.mux.HandleFunc("POST /v1/agents/{id}/relaunch", s.handleRelaunchAgent)
+}
+
+func (s *Server) setTerminal(agentID, ref string) {
+	s.termMu.Lock()
+	if ref == "" {
+		delete(s.terminals, agentID)
+	} else {
+		s.terminals[agentID] = ref
+	}
+	s.termMu.Unlock()
+}
+
+func (s *Server) getTerminal(agentID string) string {
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	return s.terminals[agentID]
 }
 
 // SetLauncher installs the pluggable launcher backend (e.g. HerdrBackend or RecordBackend).
 func (s *Server) SetLauncher(b launcher.Backend, baseURL string) {
 	s.launcher = b
 	s.baseURL = baseURL
+	if waker, ok := b.(launcher.Waker); ok {
+		s.broker.OnDeliver(func(agentID string, msg delivery.Message) {
+			ref := s.getTerminal(agentID)
+			if ref == "" {
+				return
+			}
+			from := msg.FromName
+			if from == "" {
+				from = msg.FromAgentID
+			}
+			framed := fmt.Sprintf("[Crewbell] %s · cb:%s\n%s", from, msg.ID, msg.Text)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := waker.Send(ctx, ref, framed); err != nil {
+				s.log.Info("wake.error", "agent", agentID, "terminal", ref, "err", err.Error())
+			}
+		})
+	}
 }
 
 // handleRequestSpawn queues a spawn approval in the owner's Inbox. Nothing starts without owner approval.
@@ -139,6 +177,7 @@ func (s *Server) maybeLaunchApprovedSpawn(ctx context.Context, item store.InboxI
 	if err != nil {
 		return nil, err
 	}
+	s.setTerminal(agent.ID, handle.TerminalRef)
 	s.log.Info("spawn.launched", "item", item.ID, "agent", agent.ID, "backend", handle.Backend, "terminal", handle.TerminalRef)
 	return map[string]any{
 		"spawn_status": "launched",
@@ -146,4 +185,59 @@ func (s *Server) maybeLaunchApprovedSpawn(ctx context.Context, item store.InboxI
 		"generation":   launch.Generation,
 		"handle":       handle,
 	}, nil
+}
+
+// handleRelaunchAgent mints generation+1 for an existing agent (fencing any previous generation)
+// and launches a fresh terminal with the same agent_id and canonical_name.
+func (s *Server) handleRelaunchAgent(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	agent, err := s.store.GetAgent(id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	launch, err := s.identity.MintLaunch(r.Context(), agent.ID, "restart")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.launcher == nil || !s.launcher.Available() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":     "minted_no_launcher",
+			"agent_id":   agent.ID,
+			"generation": launch.Generation,
+		})
+		return
+	}
+	exe, _ := os.Executable()
+	handle, err := s.launcher.Launch(r.Context(), launcher.Spec{
+		AgentID:    agent.ID,
+		Name:       agent.CanonicalName,
+		Space:      agent.Space,
+		Dir:        agent.Cwd,
+		CLIKind:    agent.CLIKind,
+		Token:      launch.Token,
+		BaseURL:    s.baseURL,
+		CrewbellEx: exe,
+	})
+	if err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	s.setTerminal(agent.ID, handle.TerminalRef)
+	s.log.Info("agent.relaunch", "agent", agent.ID, "gen", launch.Generation, "terminal", handle.TerminalRef)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "relaunched",
+		"agent_id":   agent.ID,
+		"name":       agent.CanonicalName,
+		"generation": launch.Generation,
+		"handle":     handle,
+	})
 }

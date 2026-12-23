@@ -17,8 +17,10 @@ web/dist/
 *.db
 *.db-wal
 *.db-shm
+hub.key
 secrets.json
 events.log*
+trial/real/home/
 
 # OS & editor junk
 .DS_Store

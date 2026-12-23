@@ -26,7 +26,7 @@ func TestHerdrBuildArgvClaudeAndAgy(t *testing.T) {
 		t.Fatalf("claude BuildArgv: %v", err)
 	}
 	joined := strings.Join(argv, " ")
-	for _, want := range []string{"--title api", "crewbell.agent=a1", "CREWBELL_TOKEN=tok_a1_g1_abc", "/bin/claude"} {
+	for _, want := range []string{"--bg", "--name api", "crewbell.agent=a1", "CREWBELL_TOKEN=tok_a1_g1_abc", "/bin/claude"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing %q in argv: %s", want, joined)
 		}
