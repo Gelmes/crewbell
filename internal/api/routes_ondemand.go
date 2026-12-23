@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -65,6 +66,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"day_end_cutoff":  s.dayEndCutoff(),
 		"max_live_agents": s.maxLiveAgents(),
+		"runtime_models":  ondemand.LoadRuntimeModels(s.store, s.homeDir),
 	})
 }
 
@@ -73,8 +75,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		DayEndCutoff  *string `json:"day_end_cutoff"`
-		MaxLiveAgents *int    `json:"max_live_agents"`
+		DayEndCutoff  *string                                `json:"day_end_cutoff"`
+		MaxLiveAgents *int                                   `json:"max_live_agents"`
+		RuntimeModels map[string]ondemand.RuntimeModelCatalog `json:"runtime_models"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -94,9 +97,15 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.store.SetConfig(r.Context(), "max_live_agents", strconv.Itoa(*body.MaxLiveAgents))
 	}
+	if len(body.RuntimeModels) > 0 {
+		if raw, err := json.Marshal(body.RuntimeModels); err == nil {
+			_ = s.store.SetConfig(r.Context(), "runtime_models_json", string(raw))
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"day_end_cutoff":  s.dayEndCutoff(),
 		"max_live_agents": s.maxLiveAgents(),
+		"runtime_models":  ondemand.LoadRuntimeModels(s.store, s.homeDir),
 	})
 }
 
@@ -112,6 +121,9 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 		ContextLimitTokens *int64  `json:"context_limit_tokens"`
 		Role               *string `json:"role"`
 		Summary            *string `json:"summary"`
+		CLIKind            *string `json:"cli_kind"`
+		Model              *string `json:"model"`
+		Effort             *string `json:"effort"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -125,6 +137,7 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "idle_timeout_hours must be 0 (disabled) or >= 2 hours")
 		return
 	}
+	runtimeChanged := false
 	updated, err := s.store.UpdateAgentFields(r.Context(), id, func(a *store.Agent) {
 		if body.RunStyle != nil {
 			a.RunStyle = strings.ToLower(strings.TrimSpace(*body.RunStyle))
@@ -144,6 +157,27 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 		if body.Summary != nil {
 			a.Summary = strings.TrimSpace(*body.Summary)
 		}
+		if body.CLIKind != nil {
+			nv := strings.ToLower(strings.TrimSpace(*body.CLIKind))
+			if nv != "" && nv != a.CLIKind {
+				a.CLIKind = nv
+				runtimeChanged = true
+			}
+		}
+		if body.Model != nil {
+			nv := strings.TrimSpace(*body.Model)
+			if nv != a.Model {
+				a.Model = nv
+				runtimeChanged = true
+			}
+		}
+		if body.Effort != nil {
+			nv := strings.ToLower(strings.TrimSpace(*body.Effort))
+			if nv != a.Effort {
+				a.Effort = nv
+				runtimeChanged = true
+			}
+		}
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "agent not found")
@@ -153,7 +187,20 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	resp := map[string]any{"agent": updated}
+	if runtimeChanged && updated.Status == "online" {
+		resp["restart_needed"] = true
+		resp["note"] = "Model/effort change applies on next start or resume; restart required for this live session."
+	}
+	// Preserve top-level agent fields for backward compatibility with callers decoding store.Agent directly.
+	raw, _ := json.Marshal(updated)
+	var flat map[string]any
+	_ = json.Unmarshal(raw, &flat)
+	if resp["restart_needed"] == true {
+		flat["restart_needed"] = true
+		flat["note"] = resp["note"]
+	}
+	writeJSON(w, http.StatusOK, flat)
 }
 
 // StartAgent launches (or resumes) an agent on demand.
@@ -220,7 +267,8 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 	exe, _ := os.Executable()
 	sp := launcher.Spec{
 		AgentID: a.ID, Name: a.CanonicalName, Space: a.Space, Dir: a.Cwd,
-		CLIKind: a.CLIKind, Token: launch.Token, BaseURL: s.baseURL, CrewbellEx: exe, ResumeID: resumeID,
+		CLIKind: a.CLIKind, Token: launch.Token, BaseURL: s.baseURL, CrewbellEx: exe,
+		ResumeID: resumeID, Model: a.Model, Effort: a.Effort,
 	}
 	handle, err := s.launcher.Launch(ctx, sp)
 	if err != nil && mode == "resume" {
@@ -453,6 +501,16 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 	cutoff := s.dayEndCutoff()
 	var liveCount, sleepingCount, totalRAM int
 	var totalCtx int64
+	type modelAgg struct {
+		Model          string `json:"model"`
+		Effort         string `json:"effort"`
+		Agents         int    `json:"agents"`
+		LiveAgents     int    `json:"live_agents"`
+		ContextTokens  int64  `json:"context_tokens"`
+		TotalTokensIn  int64  `json:"total_tokens_in"`
+		TotalTokensOut int64  `json:"total_tokens_out"`
+	}
+	byModelMap := map[string]*modelAgg{}
 	rows := make([]map[string]any, 0, len(agents))
 	for _, a := range agents {
 		ramMB := 0
@@ -472,6 +530,28 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 		} else {
 			sleepingCount++
 		}
+		mLabel := a.Model
+		if mLabel == "" {
+			mLabel = a.CLIKind + " (default)"
+		}
+		eLabel := a.Effort
+		if eLabel == "" {
+			eLabel = "default"
+		}
+		aggKey := mLabel + "|" + eLabel
+		agg := byModelMap[aggKey]
+		if agg == nil {
+			agg = &modelAgg{Model: mLabel, Effort: eLabel}
+			byModelMap[aggKey] = agg
+		}
+		agg.Agents++
+		if a.Status == "online" {
+			agg.LiveAgents++
+		}
+		agg.ContextTokens += a.ContextTokens
+		agg.TotalTokensIn += a.TotalTokensIn
+		agg.TotalTokensOut += a.TotalTokensOut
+
 		rows = append(rows, map[string]any{
 			"agent_id":             a.ID,
 			"canonical_name":       a.CanonicalName,
@@ -479,6 +559,8 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 			"run_style":            a.RunStyle,
 			"status":               a.Status,
 			"cli_kind":             a.CLIKind,
+			"model":                a.Model,
+			"effort":               a.Effort,
 			"ram_mb":               ramMB,
 			"context_tokens":       a.ContextTokens,
 			"context_source":       a.ContextSource,
@@ -489,19 +571,24 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 			"last_session_day":     a.LastSessionDay,
 		})
 	}
+	byModel := make([]modelAgg, 0, len(byModelMap))
+	for _, v := range byModelMap {
+		byModel = append(byModel, *v)
+	}
 	avgRAM := 220
 	if liveCount > 0 && totalRAM > 0 {
 		avgRAM = totalRAM / liveCount
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"live_agents":           liveCount,
-		"sleeping_agents":       sleepingCount,
-		"max_live_agents":       s.maxLiveAgents(),
-		"day_end_cutoff":        cutoff,
-		"total_ram_mb":          totalRAM,
+		"live_agents":            liveCount,
+		"sleeping_agents":        sleepingCount,
+		"max_live_agents":        s.maxLiveAgents(),
+		"day_end_cutoff":         cutoff,
+		"total_ram_mb":           totalRAM,
 		"estimated_saved_ram_mb": sleepingCount * avgRAM,
-		"total_context_tokens":  totalCtx,
-		"agents":                rows,
+		"total_context_tokens":   totalCtx,
+		"by_model":               byModel,
+		"agents":                 rows,
 	})
 }
 

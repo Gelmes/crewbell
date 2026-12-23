@@ -99,12 +99,37 @@ async function retireAgent(id, name) {
   } catch (e) { showToast(e.message); }
 }
 
-async function updateRunStyle(id, runStyle) {
+// Global UI state for config-driven runtime models & workflow chart
+let runtimeModels = {};
+let allWorkflows = [];
+let allWorkflowRuns = [];
+let selectedWorkflowId = null;
+let selectedRunId = null;
+let selectedNodeId = null;
+let inspectorTab = 'edit';
+let agentRestartNotes = {};
+
+function modelsForRuntime(cli) {
+  const key = (cli || 'claude').toLowerCase();
+  return runtimeModels[key] || { models: [], efforts: ['low', 'medium', 'high'] };
+}
+
+async function updateAgentConfig(id, patch) {
   try {
-    await api('PATCH', `/v1/agents/${encodeURIComponent(id)}`, { run_style: runStyle });
-    showToast(`Updated ${id} run style -> ${runStyle}`);
+    const res = await api('PATCH', `/v1/agents/${encodeURIComponent(id)}`, patch);
+    if (res.restart_needed) {
+      agentRestartNotes[id] = res.note || 'Applies on next start/resume; restart required.';
+      showToast(agentRestartNotes[id]);
+    } else {
+      delete agentRestartNotes[id];
+      showToast(`Updated ${id}`);
+    }
     refreshAll();
   } catch (e) { showToast(e.message); }
+}
+
+async function updateRunStyle(id, runStyle) {
+  return updateAgentConfig(id, { run_style: runStyle });
 }
 
 function initNav() {
@@ -171,22 +196,92 @@ function initNav() {
     } catch (e) { showToast(e.message); }
   });
 
-  $('newPipelineBtn').addEventListener('click', async () => {
-    const name = prompt('Pipeline name (e.g. draft-and-review):');
-    if (!name) return;
-    const step1Agent = prompt('Step 1 agent name or id:');
-    if (!step1Agent) return;
-    const step1Prompt = prompt('Step 1 prompt:');
-    if (!step1Prompt) return;
-    const step2Agent = prompt('Step 2 agent name or id (leave blank for 1-step):');
-    const steps = [{ name: 'Step 1', agent_ref: step1Agent, prompt: step1Prompt }];
-    if (step2Agent) {
-      const step2Prompt = prompt('Step 2 prompt:') || 'Review and finalize the previous step output.';
-      steps.push({ name: 'Step 2', agent_ref: step2Agent, prompt: step2Prompt });
+  $('wfModeHowBtn').addEventListener('click', () => {
+    $('wfModeHowBtn').classList.add('primary');
+    $('wfModeWhoBtn').classList.remove('primary');
+    $('wfHowPanel').style.display = '';
+    $('wfWhoPanel').style.display = 'none';
+    drawWorkflowEdges();
+  });
+  $('wfModeWhoBtn').addEventListener('click', () => {
+    $('wfModeWhoBtn').classList.add('primary');
+    $('wfModeHowBtn').classList.remove('primary');
+    $('wfHowPanel').style.display = 'none';
+    $('wfWhoPanel').style.display = '';
+  });
+  $('wfSelect').addEventListener('change', () => {
+    selectedWorkflowId = $('wfSelect').value;
+    selectedNodeId = null;
+    selectedRunId = null;
+    renderWorkflows(allWorkflows, allWorkflowRuns);
+  });
+  $('wfRunSelect').addEventListener('change', () => {
+    selectedRunId = $('wfRunSelect').value || null;
+    renderWorkflows(allWorkflows, allWorkflowRuns);
+  });
+  $('runWorkflowBtn').addEventListener('click', async () => {
+    if (!selectedWorkflowId) return;
+    const topic = prompt('Optional run input (topic):') || '';
+    try {
+      const r = await api('POST', `/v1/workflows/${encodeURIComponent(selectedWorkflowId)}/run`, { input: topic ? { topic } : {} });
+      selectedRunId = r.id;
+      showToast(`Workflow run ${r.id}: ${r.status}`);
+      refreshAll();
+    } catch (e) { showToast(e.message); }
+  });
+  $('approveWorkflowBtn').addEventListener('click', async () => {
+    if (!selectedWorkflowId) return;
+    try {
+      await api('POST', `/v1/workflows/${encodeURIComponent(selectedWorkflowId)}/approve`, {});
+      showToast(`Approved ${selectedWorkflowId}`);
+      refreshAll();
+    } catch (e) { showToast(e.message); }
+  });
+  $('wfDiffBtn').addEventListener('click', async () => {
+    if (!selectedWorkflowId) return;
+    const box = $('wfRevisionsBox');
+    if (box.style.display !== 'none') {
+      box.style.display = 'none';
+      return;
     }
     try {
-      const p = await api('POST', '/v1/pipelines', { name, space: 'default', concurrency: 'serial', steps });
-      showToast(`Saved pipeline ${p.name} (${p.id})`);
+      const data = await api('GET', `/v1/workflows/${encodeURIComponent(selectedWorkflowId)}/revisions`);
+      const revs = data.revisions || [];
+      box.style.display = '';
+      box.innerHTML = `<div class="card-top"><strong>Revisions (${revs.length})</strong><button class="btn subtle" id="closeRevBoxBtn">Close</button></div>
+        <div class="meta" style="margin-bottom:8px">${revs.map((rv) => `<button class="btn" data-revert="${rv.version}">Revert to v${rv.version} (${esc(rv.approved_by || 'unapproved')})</button>`).join('')}</div>
+        <div class="subtitle" style="margin-bottom:4px">Latest Unified Diff:</div>
+        <pre class="wf-pre">${esc(data.latest_diff || 'No previous revision to diff against.')}</pre>`;
+      $('closeRevBoxBtn').addEventListener('click', () => { box.style.display = 'none'; });
+      box.querySelectorAll('[data-revert]').forEach((b) => b.addEventListener('click', async () => {
+        try {
+          await api('POST', `/v1/workflows/${encodeURIComponent(selectedWorkflowId)}/revert`, { version: Number(b.dataset.revert) });
+          showToast(`Reverted ${selectedWorkflowId} to v${b.dataset.revert}`);
+          refreshAll();
+        } catch (e) { showToast(e.message); }
+      }));
+    } catch (e) { showToast(e.message); }
+  });
+  $('newWorkflowBtn').addEventListener('click', async () => {
+    const name = prompt('Workflow name (e.g. Content Pipeline):');
+    if (!name) return;
+    const space = prompt('Space:', 'default') || 'default';
+    const a1 = prompt('First step agent name or id:');
+    if (!a1) return;
+    const p1 = prompt('First step prompt:') || 'Draft the initial deliverable.';
+    const a2 = prompt('Parallel branch agent (optional, leave blank for serial):') || '';
+    const nodes = [{ id: 'step1', name: 'Step 1', type: 'agent', agent: a1, prompt: p1 }];
+    if (a2) {
+      nodes.push({ id: 'branch_a', name: 'Branch A', type: 'agent', agent: a1, needs: ['step1'], prompt: 'Parallel task A using {{step1.outputs.result}}' });
+      nodes.push({ id: 'branch_b', name: 'Branch B', type: 'agent', agent: a2, needs: ['step1'], prompt: 'Parallel task B using {{step1.outputs.result}}' });
+      nodes.push({ id: 'approve', name: 'Owner Review', type: 'approval', needs: ['branch_a', 'branch_b'], join: 'all', prompt: 'Approve combined outputs?', options: ['Approve', 'Cancel'] });
+    } else {
+      nodes.push({ id: 'approve', name: 'Owner Review', type: 'approval', needs: ['step1'], prompt: 'Approve step 1 output?', options: ['Approve', 'Cancel'] });
+    }
+    try {
+      const saved = await api('POST', '/v1/workflows', { name, space, kind: 'known', run_concurrency: 'serial', nodes });
+      selectedWorkflowId = saved.id;
+      showToast(`Saved workflow ${saved.name} (${saved.id})`);
       refreshAll();
     } catch (e) { showToast(e.message); }
   });
@@ -268,6 +363,15 @@ function renderAgents(agents) {
     root.innerHTML = agents.map((a) => {
       const online = a.status === 'online';
       const opts = styles.map((st) => `<option value="${st}" ${a.run_style === st ? 'selected' : ''}>${st}</option>`).join('');
+      const cat = modelsForRuntime(a.cli_kind);
+      const modelOpts = [`<option value="">(default model)</option>`]
+        .concat((cat.models || []).map((m) => `<option value="${esc(m)}" ${a.model === m ? 'selected' : ''}>${esc(m)}</option>`))
+        .join('');
+      const effortOpts = [`<option value="">(default effort)</option>`]
+        .concat((cat.efforts || []).map((ef) => `<option value="${esc(ef)}" ${a.effort === ef ? 'selected' : ''}>${esc(ef)}</option>`))
+        .join('');
+      const rtOpts = ['claude', 'agy', 'mcp'].map((rt) => `<option value="${rt}" ${a.cli_kind === rt ? 'selected' : ''}>${rt}</option>`).join('');
+      const note = agentRestartNotes[a.id] ? `<div class="note-banner">${esc(agentRestartNotes[a.id])}</div>` : '';
       return `<div class="card">
         <div class="card-top">
           <strong>${esc(a.canonical_name)}</strong>
@@ -276,9 +380,14 @@ function renderAgents(agents) {
         <div class="meta">
           <span class="id-tag">${esc(a.id)}</span>
           <span class="chip neutral">${esc(a.space)}</span>
-          <span class="chip neutral">${esc(a.cli_kind)}</span>
-          <select class="inline-select" data-runstyle="${esc(a.id)}">${opts}</select>
+          <select class="inline-select" data-cli="${esc(a.id)}" title="Runtime">${rtOpts}</select>
+          <select class="inline-select" data-runstyle="${esc(a.id)}" title="Run Style">${opts}</select>
         </div>
+        <div class="meta" style="margin-top:6px">
+          <select class="inline-select" data-model="${esc(a.id)}" title="Default model">${modelOpts}</select>
+          <select class="inline-select" data-effort="${esc(a.id)}" title="Reasoning effort">${effortOpts}</select>
+        </div>
+        ${note}
         ${ctxBarHTML(a.context_tokens, a.context_limit_tokens, a.context_source)}
         <div class="subtitle" style="margin-top:6px">${esc(a.summary || a.cwd || 'No summary yet')}</div>
         <div class="card-actions">
@@ -291,6 +400,9 @@ function renderAgents(agents) {
         </div>
       </div>`;
     }).join('');
+    root.querySelectorAll('[data-cli]').forEach((el) => el.addEventListener('change', () => updateAgentConfig(el.dataset.cli, { cli_kind: el.value, model: '', effort: '' })));
+    root.querySelectorAll('[data-model]').forEach((el) => el.addEventListener('change', () => updateAgentConfig(el.dataset.model, { model: el.value })));
+    root.querySelectorAll('[data-effort]').forEach((el) => el.addEventListener('change', () => updateAgentConfig(el.dataset.effort, { effort: el.value })));
     root.querySelectorAll('[data-runstyle]').forEach((el) => el.addEventListener('change', () => updateRunStyle(el.dataset.runstyle, el.value)));
     root.querySelectorAll('[data-start]').forEach((b) => b.addEventListener('click', () => startAgent(b.dataset.start, false)));
     root.querySelectorAll('[data-fresh]').forEach((b) => b.addEventListener('click', () => startAgent(b.dataset.fresh, true)));
@@ -338,42 +450,242 @@ function renderTasks(tasks) {
   </div>`).join('');
 }
 
-function renderPipelines(pipes, runs) {
-  $('navPipeCount').textContent = String(pipes.length);
-  const pRoot = $('pipelineList');
-  if (!pipes.length) {
-    pRoot.innerHTML = '<div class="empty">No saved pipelines yet. Click + New Pipeline to create a multi-step workflow.</div>';
-  } else {
-    pRoot.innerHTML = pipes.map((p) => `<div class="card">
-      <div class="card-top">
-        <div class="meta"><span class="id-tag">${esc(p.id)}</span><strong>${esc(p.name)}</strong><span class="chip neutral">${esc(p.concurrency)}</span></div>
-        <button class="btn primary" data-runpipe="${esc(p.id)}">Run</button>
+function drawWorkflowEdges() {
+  const svg = $('wfEdgesSvg');
+  const canvas = $('wfCanvas');
+  if (!svg || !canvas) return;
+  const wf = allWorkflows.find((w) => w.id === selectedWorkflowId);
+  if (!wf) { svg.innerHTML = ''; return; }
+  const cRect = canvas.getBoundingClientRect();
+  svg.setAttribute('width', String(canvas.scrollWidth));
+  svg.setAttribute('height', String(canvas.scrollHeight));
+  const paths = [];
+  for (const n of wf.nodes || []) {
+    const toEl = canvas.querySelector(`[data-nodeid="${CSS.escape(n.id)}"]`);
+    if (!toEl) continue;
+    const tr = toEl.getBoundingClientRect();
+    const x2 = tr.left - cRect.left + canvas.scrollLeft;
+    const y2 = tr.top - cRect.top + tr.height / 2 + canvas.scrollTop;
+    for (const dep of n.needs || []) {
+      const fromEl = canvas.querySelector(`[data-nodeid="${CSS.escape(dep)}"]`);
+      if (!fromEl) continue;
+      const fr = fromEl.getBoundingClientRect();
+      const x1 = fr.right - cRect.left + canvas.scrollLeft;
+      const y1 = fr.top - cRect.top + fr.height / 2 + canvas.scrollTop;
+      const mx = (x1 + x2) / 2;
+      paths.push(`<path d="M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}" fill="none" stroke="var(--border-strong)" stroke-width="2" />`);
+    }
+  }
+  svg.innerHTML = paths.join('');
+}
+
+async function renderNodeInspector(wf, run) {
+  const box = $('wfInspector');
+  const node = (wf.nodes || []).find((n) => n.id === selectedNodeId);
+  if (!node) {
+    box.innerHTML = '<div class="subtitle">Click any workflow node to edit its prompt/model or inspect what Crewbell sent.</div>';
+    return;
+  }
+  const st = run && run.node_states ? run.node_states[node.id] : null;
+  const allModels = [...new Set(Object.values(runtimeModels).flatMap((c) => c.models || []))];
+  const allEfforts = [...new Set(Object.values(runtimeModels).flatMap((c) => c.efforts || []))];
+  const mOpts = [`<option value="">(agent default)</option>`].concat(allModels.map((m) => `<option value="${esc(m)}" ${node.model === m ? 'selected' : ''}>${esc(m)}</option>`)).join('');
+  const eOpts = [`<option value="">(agent default)</option>`].concat(allEfforts.map((ef) => `<option value="${esc(ef)}" ${node.effort === ef ? 'selected' : ''}>${esc(ef)}</option>`)).join('');
+
+  box.innerHTML = `
+    <div class="card-top">
+      <strong>${esc(node.name)} <span class="id-tag">${esc(node.id)}</span></strong>
+      <div class="seg-toggle">
+        <button class="btn ${inspectorTab === 'edit' ? 'primary' : ''}" id="tabEditBtn">Edit</button>
+        <button class="btn ${inspectorTab === 'inspect' ? 'primary' : ''}" id="tabInspectBtn">Transparency</button>
       </div>
-      <div class="subtitle">${(p.steps || []).map((s, i) => `${i + 1}. ${esc(s.name)} (${esc(s.agent_ref)})`).join(' → ')}</div>
-    </div>`).join('');
-    pRoot.querySelectorAll('[data-runpipe]').forEach((b) => {
-      b.addEventListener('click', async () => {
-        const input = prompt('Optional run input:') || '';
-        try {
-          const r = await api('POST', `/v1/pipelines/${encodeURIComponent(b.dataset.runpipe)}/run`, { input });
-          showToast(`Pipeline run ${r.id}: ${r.status}`);
-          refreshAll();
-        } catch (e) { showToast(e.message); }
-      });
+    </div>
+    <div id="wfInspBody"></div>`;
+  $('tabEditBtn').addEventListener('click', () => { inspectorTab = 'edit'; renderNodeInspector(wf, run); });
+  $('tabInspectBtn').addEventListener('click', () => { inspectorTab = 'inspect'; renderNodeInspector(wf, run); });
+
+  const body = $('wfInspBody');
+  if (inspectorTab === 'edit') {
+    body.innerHTML = `
+      <div class="stack">
+        <label class="wf-field">Agent or Role
+          <input id="edNodeAgent" value="${esc(node.agent || node.role || '')}" placeholder="agent name/id">
+        </label>
+        <div class="meta">
+          <label class="wf-field" style="flex:1">Model override
+            <select id="edNodeModel">${mOpts}</select>
+          </label>
+          <label class="wf-field" style="flex:1">Effort override
+            <select id="edNodeEffort">${eOpts}</select>
+          </label>
+        </div>
+        <div class="meta">
+          <label class="wf-field" style="flex:1">Join
+            <select id="edNodeJoin"><option value="all" ${node.join !== 'any' ? 'selected' : ''}>all</option><option value="any" ${node.join === 'any' ? 'selected' : ''}>any</option></select>
+          </label>
+          <label class="wf-field" style="flex:1">When condition
+            <input id="edNodeWhen" value="${esc(node.when || '')}" placeholder="approve.decision == 'Ship'">
+          </label>
+        </div>
+        <label class="wf-field">Prompt
+          <textarea id="edNodePrompt">${esc(node.prompt || '')}</textarea>
+        </label>
+        <label class="meta"><input type="checkbox" id="edNodeSideFx" ${node.side_effects ? 'checked' : ''}> Side effects (never auto-retry)</label>
+        <button class="btn primary" id="saveNodeBtn">Save &amp; Record Revision</button>
+      </div>`;
+    $('saveNodeBtn').addEventListener('click', async () => {
+      const updated = JSON.parse(JSON.stringify(wf));
+      const target = updated.nodes.find((x) => x.id === node.id);
+      if (target) {
+        const ref = $('edNodeAgent').value.trim();
+        if (target.role && !target.agent) target.role = ref; else target.agent = ref;
+        target.model = $('edNodeModel').value;
+        target.effort = $('edNodeEffort').value;
+        target.join = $('edNodeJoin').value;
+        target.when = $('edNodeWhen').value.trim();
+        target.prompt = $('edNodePrompt').value;
+        target.side_effects = $('edNodeSideFx').checked;
+      }
+      try {
+        await api('PUT', `/v1/workflows/${encodeURIComponent(wf.id)}`, updated);
+        showToast(`Saved ${wf.id} (new revision recorded)`);
+        refreshAll();
+      } catch (e) { showToast(e.message); }
     });
+    return;
   }
-  const rRoot = $('pipelineRunsList');
-  if (!runs.length) {
-    rRoot.innerHTML = '<div class="empty">No pipeline runs yet.</div>';
-  } else {
-    rRoot.innerHTML = runs.map((r) => `<div class="card">
-      <div class="card-top">
-        <div class="meta"><span class="id-tag">${esc(r.id)}</span><strong>Pipeline ${esc(r.pipeline_id)}</strong></div>
-        <span class="chip ${r.status === 'done' ? 'online' : r.status === 'failed' ? 'failed' : 'neutral'}">${esc(r.status)}</span>
+
+  if (!run || !st) {
+    body.innerHTML = '<div class="subtitle">Run this workflow to inspect exact prompts, context packs, and outputs for this step.</div>';
+    return;
+  }
+  body.innerHTML = '<div class="subtitle">Loading transparency view…</div>';
+  try {
+    const info = await api('GET', `/v1/workflow-runs/${encodeURIComponent(run.id)}/nodes/${encodeURIComponent(node.id)}/inspect`);
+    const sent = info.sent_by_crewbell || {};
+    const out = info.also_loaded_outside_crewbell || {};
+    body.innerHTML = `
+      <div class="stack">
+        <div><strong>1. Sent by Crewbell (exact)</strong></div>
+        <div class="meta">
+          <span class="chip neutral">Model: ${esc(sent.model || 'default')}${sent.model_override ? ' (step override)' : ''}</span>
+          <span class="chip neutral">Effort: ${esc(sent.effort || 'default')}</span>
+          <span class="chip neutral">Context: ${fmtTok(sent.context_tokens)} (${esc(sent.context_source || 'unknown')})</span>
+        </div>
+        <div class="subtitle">Rendered Prompt:</div>
+        <pre class="wf-pre">${esc(sent.rendered_prompt || '(none)')}</pre>
+        <div class="subtitle">Start Context Pack (Role + Standing Rules):</div>
+        <pre class="wf-pre">${esc(sent.context_pack || '(none)')}</pre>
+        <div class="subtitle">Outputs / Decision:</div>
+        <pre class="wf-pre">${esc(JSON.stringify(sent.outputs || (sent.decision ? { decision: sent.decision } : {}), null, 2))}</pre>
+        <div><strong>2. Also loaded (outside Crewbell)</strong></div>
+        <div class="subtitle">${esc(out.note || '')}</div>
+        <div class="meta">
+          <span class="chip neutral">Runtime: ${esc(out.cli_kind || 'n/a')}</span>
+          <span class="chip neutral">Resumed: ${out.resumed_conversation ? 'yes' : 'no'}</span>
+        </div>
+        <div class="subtitle">Workspace files: ${(out.workspace_rule_files || []).length ? esc(out.workspace_rule_files.join(', ')) : 'none detected'}</div>
+      </div>`;
+  } catch (e) {
+    body.innerHTML = `<div class="subtitle">${esc(e.message)}</div>`;
+  }
+}
+
+function renderWorkflows(wfs, runs) {
+  allWorkflows = wfs || [];
+  allWorkflowRuns = runs || [];
+  $('navPipeCount').textContent = String(allWorkflows.length);
+  const sel = $('wfSelect');
+  const runSel = $('wfRunSelect');
+  if (!allWorkflows.length) {
+    sel.innerHTML = '<option value="">No workflows yet</option>';
+    runSel.innerHTML = '<option value="">No runs</option>';
+    $('wfColumns').innerHTML = '<div class="empty">No workflows yet. Click + New Workflow to create a DAG with parallel branches &amp; approval gates.</div>';
+    $('wfEdgesSvg').innerHTML = '';
+    $('approveWorkflowBtn').style.display = 'none';
+    return;
+  }
+  if (!selectedWorkflowId || !allWorkflows.some((w) => w.id === selectedWorkflowId)) {
+    selectedWorkflowId = allWorkflows[0].id;
+  }
+  sel.innerHTML = allWorkflows.map((w) => `<option value="${esc(w.id)}" ${w.id === selectedWorkflowId ? 'selected' : ''}>${esc(w.name)} (v${w.version})${w.pending_approval ? ' [Pending Approval]' : ''}</option>`).join('');
+
+  const wf = allWorkflows.find((w) => w.id === selectedWorkflowId);
+  const wfRuns = allWorkflowRuns.filter((r) => r.workflow_id === wf.id);
+  if (!selectedRunId || !wfRuns.some((r) => r.id === selectedRunId)) {
+    selectedRunId = wfRuns.length ? wfRuns[0].id : null;
+  }
+  runSel.innerHTML = [`<option value="">Template view</option>`]
+    .concat(wfRuns.map((r) => `<option value="${esc(r.id)}" ${r.id === selectedRunId ? 'selected' : ''}>Run ${esc(r.id)} (${esc(r.status)})</option>`))
+    .join('');
+  const run = wfRuns.find((r) => r.id === selectedRunId) || null;
+  $('approveWorkflowBtn').style.display = wf.pending_approval ? '' : 'none';
+  $('wfFileMeta').textContent = `${wf.kind || 'known'} · ${wf.run_concurrency || 'serial'}`;
+
+  const nodeMap = Object.fromEntries((wf.nodes || []).map((n) => [n.id, n]));
+  const layers = wf.layers && wf.layers.length ? wf.layers : [(wf.nodes || []).map((n) => n.id)];
+  $('wfColumns').innerHTML = layers.map((col) => `<div class="wf-col">${col.map((nid) => {
+    const n = nodeMap[nid];
+    if (!n) return '';
+    const st = run && run.node_states ? run.node_states[nid] : null;
+    const statusChip = st ? `<span class="chip ${st.status === 'done' ? 'online' : st.status === 'failed' ? 'failed' : st.status === 'waiting_human' ? 'warn' : 'neutral'}">${esc(st.status)}</span>` : '';
+    const modelChip = (n.model || n.effort) ? `<span class="chip proposal">${esc(n.model || 'default')}${n.effort ? ' · ' + esc(n.effort) : ''}</span>` : '';
+    const fxChip = n.side_effects ? '<span class="chip fresh">side effects</span>' : '';
+    return `<div class="wf-node ${esc(n.type || 'agent')} ${selectedNodeId === nid ? 'selected' : ''}" data-nodeid="${esc(nid)}">
+      <div class="wf-node-title">${esc(n.name)}</div>
+      <div class="meta">
+        <span class="chip neutral">${esc(n.type || 'agent')}</span>
+        ${n.agent || n.role ? `<span class="id-tag">${esc(n.agent || ('role:' + n.role))}</span>` : ''}
+        ${statusChip}${modelChip}${fxChip}
       </div>
-      <div class="meta">${(r.step_states || []).map((s) => `<span class="chip neutral">${s.step + 1}. ${esc(s.name)}: ${esc(s.status)}</span>`).join('')}</div>
-    </div>`).join('');
+    </div>`;
+  }).join('')}</div>`).join('');
+
+  $('wfColumns').querySelectorAll('[data-nodeid]').forEach((el) => {
+    el.addEventListener('click', () => {
+      selectedNodeId = el.dataset.nodeid;
+      renderWorkflows(allWorkflows, allWorkflowRuns);
+    });
+  });
+  requestAnimationFrame(drawWorkflowEdges);
+  renderNodeInspector(wf, run);
+}
+
+function renderOrgChart(spaces) {
+  const root = $('orgChartGrid');
+  if (!spaces || !spaces.length) {
+    root.innerHTML = '<div class="empty">No spaces or agents yet.</div>';
+    return;
   }
+  const renderCard = (a, isLead) => `<div class="card ${isLead ? 'org-lead' : ''}">
+    <div class="card-top">
+      <strong>${esc(a.canonical_name)}${isLead ? ' (Lead)' : ''}</strong>
+      <span class="chip ${a.status === 'online' ? 'online' : 'sleeping'}">${esc(a.status)}</span>
+    </div>
+    <div class="meta">
+      <span class="chip neutral">${esc(a.cli_kind)}</span>
+      ${a.model ? `<span class="chip proposal">${esc(a.model)}${a.effort ? ' · ' + esc(a.effort) : ''}</span>` : ''}
+      ${a.role ? `<span class="id-tag">${esc(a.role)}</span>` : ''}
+    </div>
+    <div class="meta" style="margin-top:8px">
+      ${(a.workflow_steps || []).length
+        ? a.workflow_steps.map((s) => `<button class="btn subtle" data-jumpwf="${esc(s.workflow_id)}" data-jumpnode="${esc(s.node_id)}">${esc(s.workflow_name)}: ${esc(s.node_name)}</button>`).join('')
+        : '<span class="subtitle">No workflow steps assigned</span>'}
+    </div>
+  </div>`;
+  root.innerHTML = spaces.map((sp) => `<div class="card">
+    <div class="card-top"><strong>Space: ${esc(sp.space)}</strong><span class="chip neutral">${(sp.members || []).length + (sp.lead ? 1 : 0)} agents</span></div>
+    ${sp.lead ? renderCard(sp.lead, true) : ''}
+    <div class="org-members">${(sp.members || []).map((m) => renderCard(m, false)).join('')}</div>
+  </div>`).join('');
+  root.querySelectorAll('[data-jumpwf]').forEach((b) => {
+    b.addEventListener('click', () => {
+      selectedWorkflowId = b.dataset.jumpwf;
+      selectedNodeId = b.dataset.jumpnode;
+      $('wfModeHowBtn').click();
+      renderWorkflows(allWorkflows, allWorkflowRuns);
+    });
+  });
 }
 
 function renderCost(cost) {
@@ -384,15 +696,31 @@ function renderCost(cost) {
     <div class="kpi"><strong>${fmtTok(cost.total_context_tokens || 0)}</strong><span>Active Context Tokens</span></div>
     <div class="kpi"><strong>${esc(cost.day_end_cutoff || '03:30')}</strong><span>Workday Cutoff</span></div>
   `;
+  const byModel = cost.by_model || [];
+  $('costByModel').innerHTML = byModel.length
+    ? `<strong style="display:block;margin-bottom:8px">Cost &amp; Usage by Model / Effort</strong>
+      <table class="cost-table">
+        <thead><tr><th>Model</th><th>Effort</th><th>Agents (Live)</th><th>Context Tokens</th><th>Tokens (In / Out)</th></tr></thead>
+        <tbody>${byModel.map((m) => `<tr>
+          <td><strong>${esc(m.model)}</strong></td>
+          <td><span class="chip neutral">${esc(m.effort)}</span></td>
+          <td>${m.agents} (${m.live_agents} live)</td>
+          <td>${fmtTok(m.context_tokens)}</td>
+          <td>${fmtTok(m.total_tokens_in)} / ${fmtTok(m.total_tokens_out)}</td>
+        </tr>`).join('')}</tbody>
+      </table>`
+    : '<div class="subtitle">No model usage data yet.</div>';
+
   const rows = cost.agents || [];
   if (!rows.length) {
     $('costTable').innerHTML = '<div class="empty">No agents yet.</div>';
     return;
   }
   $('costTable').innerHTML = `<table class="cost-table">
-    <thead><tr><th>Agent</th><th>Style</th><th>Status</th><th>RAM</th><th>Context</th><th>Next Start</th><th>Tokens (In / Out)</th></tr></thead>
+    <thead><tr><th>Agent</th><th>Model / Effort</th><th>Style</th><th>Status</th><th>RAM</th><th>Context</th><th>Next Start</th><th>Tokens (In / Out)</th></tr></thead>
     <tbody>${rows.map((a) => `<tr>
       <td><strong>${esc(a.canonical_name)}</strong> <span class="id-tag">${esc(a.agent_id)}</span></td>
+      <td>${esc(a.model || (a.cli_kind + ' default'))}${a.effort ? ` <span class="chip neutral">${esc(a.effort)}</span>` : ''}</td>
       <td>${esc(a.run_style)}</td>
       <td><span class="chip ${a.status === 'online' ? 'online' : 'sleeping'}">${esc(a.status)}</span></td>
       <td>${a.ram_mb ? `${a.ram_mb} MB` : '0 MB'}</td>
@@ -431,25 +759,28 @@ function renderSetup(rules, settings) {
 
 async function refreshAll() {
   try {
-    const [status, inbox, digest, agents, tasks, rules, pipes, runs, cost, settings] = await Promise.all([
+    const [status, inbox, digest, agents, tasks, rules, wfs, wfRuns, org, cost, settings] = await Promise.all([
       api('GET', '/v1/status'),
       api('GET', '/v1/inbox?status=open'),
       api('GET', '/v1/digest'),
       api('GET', '/v1/agents'),
       api('GET', '/v1/tasks'),
       api('GET', '/v1/rules'),
-      api('GET', '/v1/pipelines'),
-      api('GET', '/v1/pipeline-runs'),
+      api('GET', '/v1/workflows'),
+      api('GET', '/v1/workflow-runs'),
+      api('GET', '/v1/org'),
       api('GET', '/v1/cost'),
       api('GET', '/v1/settings'),
     ]);
+    runtimeModels = (settings && settings.runtime_models) || {};
     $('hubStatus').textContent = `Hub v${status.version} · Live`;
     $('hubMeta').textContent = `${status.agents} agents · ${status.inbox_open} in Inbox`;
     renderInbox(inbox.items || []);
     renderDigest(digest.spaces || []);
     renderAgents(agents.agents || []);
     renderTasks(tasks.tasks || []);
-    renderPipelines(pipes.pipelines || [], runs.runs || []);
+    renderWorkflows(wfs.workflows || [], wfRuns.runs || []);
+    renderOrgChart((org && org.spaces) || []);
     renderCost(cost || {});
     renderSetup(rules.rules || [], settings || {});
   } catch (e) {

@@ -20,6 +20,7 @@ import (
 	"github.com/crewbell/crewbell/internal/pipelines"
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
+	"github.com/crewbell/crewbell/internal/workflows"
 )
 
 // Server exposes Crewbell's versioned /v1 REST + SSE + MCP HTTP endpoints.
@@ -29,9 +30,11 @@ type Server struct {
 	broker        *delivery.Broker
 	mcp           *mcp.Server
 	pipelines     *pipelines.Runner
+	workflows     *workflows.Manager
 	auth          *AuthGuard
 	launcher      launcher.Backend
 	baseURL       string
+	homeDir       string
 	termMu        sync.Mutex
 	terminals     map[string]string // agent_id -> terminal_ref
 	freshLaunches map[string]bool   // agent_id -> inject Start Context Pack on next SessionStart
@@ -71,7 +74,24 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 			return s.SleepAgentScheduled(ctx, agentID, "one_shot")
 		},
 	})
-	s.mcp.OnTaskUpdate(s.pipelines.OnTaskUpdated)
+	s.workflows = workflows.NewManager(st, broker, log, "", workflows.Hooks{
+		EnsureRunning: func(ctx context.Context, agentID string) (string, error) {
+			res, err := s.StartAgent(ctx, agentID, false, false)
+			if err != nil {
+				return "", err
+			}
+			st, _ := res["status"].(string)
+			return st, nil
+		},
+	})
+	s.mcp.OnTaskUpdate(func(ctx context.Context, t store.Task) {
+		s.pipelines.OnTaskUpdated(ctx, t)
+		note := ""
+		if len(t.Notes) > 0 {
+			note = t.Notes[len(t.Notes)-1].Text
+		}
+		s.workflows.OnTaskUpdated(ctx, t.ID, t.Status, note)
+	})
 	s.mcp.OnAgentSleep(func(ctx context.Context, agentID, handoff string) {
 		_ = s.SleepAgent(ctx, agentID, "agent_sleep", handoff)
 	})
@@ -80,12 +100,14 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routesM3()
 	s.routesSpawns()
 	s.routesOnDemand()
+	s.routesWorkflows()
 	s.routesTerminal()
 	return s
 }
 
-func (s *Server) HubKey() string         { return s.auth.HubKey() }
-func (s *Server) OnShutdown(fn func())   { s.onStop = fn }
+func (s *Server) HubKey() string        { return s.auth.HubKey() }
+func (s *Server) OnShutdown(fn func())  { s.onStop = fn }
+func (s *Server) SetHomeDir(dir string) { s.homeDir = dir; s.workflows.SetHomeDir(dir) }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Crewbell-Protocol", strconv.Itoa(version.ProtocolVersion))
@@ -370,6 +392,12 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 			Text:        fmt.Sprintf("Owner answered (%s): %s", resolved.ID, resolved.Resolution),
 			Wake:        true,
 		})
+	}
+	if resolved.Kind == "workflow_gate" {
+		s.workflows.OnApprovalResolved(r.Context(), resolved)
+	}
+	if resolved.Kind == "workflow_proposal" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(resolved.Resolution)), "approve") {
+		_, _ = s.workflows.ApproveWorkflow(r.Context(), resolved.RefID, "owner")
 	}
 	extra, launchErr := s.maybeLaunchApprovedSpawn(r.Context(), resolved)
 	if launchErr != nil {

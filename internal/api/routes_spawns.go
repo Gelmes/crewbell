@@ -246,6 +246,8 @@ func (s *Server) maybeLaunchApprovedSpawn(ctx context.Context, item store.InboxI
 		BaseURL:    s.baseURL,
 		CrewbellEx: exe,
 		ResumeID:   p.ResumeID,
+		Model:      agent.Model,
+		Effort:     agent.Effort,
 	})
 	if err != nil {
 		return nil, err
@@ -299,6 +301,8 @@ func (s *Server) handleRelaunchAgent(w http.ResponseWriter, r *http.Request) {
 		Token:      launch.Token,
 		BaseURL:    s.baseURL,
 		CrewbellEx: exe,
+		Model:      agent.Model,
+		Effort:     agent.Effort,
 	})
 	if err != nil {
 		writeErr(w, http.StatusConflict, err.Error())

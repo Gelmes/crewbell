@@ -117,6 +117,7 @@ func runServe(args []string) {
 
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
 	handler := api.NewWithKey(st, log, hubKey)
+	handler.SetHomeDir(*home)
 	handler.SetLauncher(launcher.NewHerdr(), "http://"+addr)
 	srv := &http.Server{
 		Addr:              addr,

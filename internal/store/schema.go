@@ -194,3 +194,30 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_runs_pipe ON pipeline_runs(pipeline_id, 
 const schemaV3 = `
 ALTER TABLE agents ADD COLUMN terminal_ref TEXT NOT NULL DEFAULT '';
 `
+
+const schemaV4 = `
+ALTER TABLE agents ADD COLUMN effort TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS workflow_revisions (
+	id             TEXT PRIMARY KEY,
+	workflow_id    TEXT NOT NULL,
+	version        INTEGER NOT NULL,
+	content_sha256 TEXT NOT NULL,
+	approved_by    TEXT NOT NULL DEFAULT '',
+	approved_at    INTEGER NOT NULL DEFAULT 0,
+	snapshot_text  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_wf_rev_wf ON workflow_revisions(workflow_id, version DESC);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+	id               TEXT PRIMARY KEY,
+	workflow_id      TEXT NOT NULL,
+	version          INTEGER NOT NULL DEFAULT 1,
+	status           TEXT NOT NULL DEFAULT 'queued',
+	input_json       TEXT NOT NULL DEFAULT '{}',
+	node_states_json TEXT NOT NULL DEFAULT '{}',
+	created_at       INTEGER NOT NULL,
+	finished_at      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_wf_runs_wf ON workflow_runs(workflow_id, created_at DESC);
+`

@@ -24,6 +24,8 @@ type Spec struct {
 	BaseURL    string
 	CrewbellEx string // path to crewbell binary (for `crewbell exec`)
 	ResumeID   string
+	Model      string
+	Effort     string
 }
 
 // Handle identifies a launched terminal/process.
@@ -142,9 +144,14 @@ func (h *HerdrBackend) BuildArgv(sp Spec) ([]string, error) {
 		"CREWBELL_AGENT=" + sp.AgentID,
 		"CREWBELL_TOKEN=" + sp.Token,
 		"CREWBELL_URL=" + sp.BaseURL,
-		"--",
-		cliBin,
 	}
+	if strings.TrimSpace(sp.Model) != "" {
+		argv = append(argv, "CREWBELL_MODEL="+strings.TrimSpace(sp.Model))
+	}
+	if strings.TrimSpace(sp.Effort) != "" {
+		argv = append(argv, "CREWBELL_EFFORT="+strings.TrimSpace(sp.Effort))
+	}
+	argv = append(argv, "--", cliBin)
 	argv = append(argv, cliArgs...)
 	return argv, nil
 }
@@ -167,6 +174,12 @@ func (h *HerdrBackend) cliCommand(sp Spec) (string, []string, error) {
 		var args []string
 		if h.ClaudePluginDir != "" {
 			args = append(args, "--plugin-dir", h.ClaudePluginDir)
+		}
+		if strings.TrimSpace(sp.Model) != "" {
+			args = append(args, "--model", strings.TrimSpace(sp.Model))
+		}
+		if strings.TrimSpace(sp.Effort) != "" {
+			args = append(args, "--effort", strings.TrimSpace(sp.Effort))
 		}
 		if sp.ResumeID != "" {
 			args = append(args, "--resume", sp.ResumeID)
