@@ -14,4 +14,4 @@ agy mcp add crewbell -- crewbell mcp
 agy plugin install ./plugins/agy
 ```
 
-When launched by Crewbell's `herdr` launcher (`crewbell exec CREWBELL_AGENT=... CREWBELL_TOKEN=... CREWBELL_URL=http://127.0.0.1:7900 -- agy --no-server`), `agy` automatically receives Crewbell's canonical tools and hooks with full generation fencing.
+When launched by Crewbell's `herdr` launcher (`crewbell exec CREWBELL_AGENT=... CREWBELL_TOKEN=... CREWBELL_URL=http://127.0.0.1:7901 -- agy --no-server`), `agy` automatically receives Crewbell's canonical tools and hooks with full generation fencing.

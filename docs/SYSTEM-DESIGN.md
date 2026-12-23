@@ -347,7 +347,7 @@ Remote agents execute code, so every remote action is treated as remote code exe
   - **Full Owner:** All capabilities including `devices:manage`, `permissions:grant`, `agents:retire`, and hub settings.
 - **Node-enforced folder boundary (defense in depth):** Each node keeps its own local `allowed_folders` config and enforces it independently on every launch, spawn, and `drive` command. **Even if the hub is compromised or a client holds `full owner`, the node refuses any launch outside its locally configured `allowed_folders`.** Spawns can be approved either from the hub Inbox or locally on the node.
 - **Configurable Bind, Host Allowlist & TLS:**
-  - Hub `bind_addr` and `allowed_hosts` become explicit config (default `127.0.0.1:7900` / localhost-only).
+  - Hub `bind_addr` and `allowed_hosts` become explicit config (default `127.0.0.1:7901` / localhost-only).
   - Opt-in remote access supports either a **Tailscale/WireGuard IP** (recommended zero-port path) or a **public HTTPS domain** (reverse proxy / Caddy / TLS). Plaintext HTTP is refused off-localhost.
   - All remote browser sessions require a **WebAuthn passkey / biometric step-up** (in addition to device key auth).
 - **Phone Terminal Typing (`drive`) — Windowed Step-Up (the owner's Rule):**

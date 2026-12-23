@@ -140,7 +140,11 @@ function initNav() {
       $('view-' + target).classList.add('active');
       document.querySelectorAll('.nav-btn').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
+      if (target === 'workflows') requestAnimationFrame(drawWorkflowEdges);
     });
+  });
+  window.addEventListener('resize', () => {
+    if ($('view-workflows')?.classList.contains('active')) requestAnimationFrame(drawWorkflowEdges);
   });
   $('themeBtn').addEventListener('click', () => {
     applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
@@ -201,7 +205,7 @@ function initNav() {
     $('wfModeWhoBtn').classList.remove('primary');
     $('wfHowPanel').style.display = '';
     $('wfWhoPanel').style.display = 'none';
-    drawWorkflowEdges();
+    requestAnimationFrame(drawWorkflowEdges);
   });
   $('wfModeWhoBtn').addEventListener('click', () => {
     $('wfModeWhoBtn').classList.add('primary');
@@ -591,7 +595,7 @@ async function renderNodeInspector(wf, run) {
   }
 }
 
-function renderWorkflows(wfs, runs) {
+function renderWorkflows(wfs, runs, isBackground = false) {
   allWorkflows = wfs || [];
   allWorkflowRuns = runs || [];
   $('navPipeCount').textContent = String(allWorkflows.length);
@@ -648,7 +652,9 @@ function renderWorkflows(wfs, runs) {
     });
   });
   requestAnimationFrame(drawWorkflowEdges);
-  renderNodeInspector(wf, run);
+  const insp = $('wfInspector');
+  const editingNow = isBackground && inspectorTab === 'edit' && insp && insp.contains(document.activeElement);
+  if (!editingNow) renderNodeInspector(wf, run);
 }
 
 function renderOrgChart(spaces) {
@@ -731,8 +737,10 @@ function renderCost(cost) {
   </table>`;
 }
 
-function renderSetup(rules, settings) {
-  $('setupBody').innerHTML = `
+function renderSetup(rules, settings, isBackground = false) {
+  const setupEl = $('setupBody');
+  if (isBackground && setupEl && setupEl.contains(document.activeElement)) return;
+  setupEl.innerHTML = `
     <div class="card">
       <strong>On-Demand Workday Policy</strong>
       <div class="subtitle" style="margin-bottom:10px">Agents stay on for the workday (no short idle timeouts) and sleep cleanly at the cutoff when idle.</div>
@@ -757,7 +765,7 @@ function renderSetup(rules, settings) {
   });
 }
 
-async function refreshAll() {
+async function refreshAll(isBackground = false) {
   try {
     const [status, inbox, digest, agents, tasks, rules, wfs, wfRuns, org, cost, settings] = await Promise.all([
       api('GET', '/v1/status'),
@@ -779,10 +787,10 @@ async function refreshAll() {
     renderDigest(digest.spaces || []);
     renderAgents(agents.agents || []);
     renderTasks(tasks.tasks || []);
-    renderWorkflows(wfs.workflows || [], wfRuns.runs || []);
+    renderWorkflows(wfs.workflows || [], wfRuns.runs || [], isBackground);
     renderOrgChart((org && org.spaces) || []);
     renderCost(cost || {});
-    renderSetup(rules.rules || [], settings || {});
+    renderSetup(rules.rules || [], settings || {}, isBackground);
   } catch (e) {
     $('hubStatus').textContent = 'Hub offline';
     showToast(e.message);
@@ -791,5 +799,5 @@ async function refreshAll() {
 
 applyTheme(localStorage.getItem('crewbell-theme') || 'light');
 initNav();
-refreshAll();
-setInterval(refreshAll, 10000);
+refreshAll(false);
+setInterval(() => refreshAll(true), 10000);

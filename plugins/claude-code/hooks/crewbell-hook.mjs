@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 
 const token = (process.env.CREWBELL_TOKEN || '').trim();
-const baseURL = (process.env.CREWBELL_URL || 'http://127.0.0.1:7900').replace(/\/$/, '');
+const baseURL = (process.env.CREWBELL_URL || 'http://127.0.0.1:7901').replace(/\/$/, '');
 const event = process.argv[2] || '';
 
 if (!token || !event) {

@@ -14,7 +14,7 @@ Crewbell connects local coding agents (Claude Code, Antigravity CLI, and any MCP
 - **Explicit agent identity & generation fencing:** Immutable `agent_id`s, process-bound per-launch tokens, and immediate fencing of superseded sessions—no ghost copies or `-2/-3` suffix creep.
 - **One canonical MCP tool schema:** Served directly by the hub to every runtime; per-runtime adapters stay thin lifecycle hooks.
 - **Calm Inbox first:** Permissions, questions, approvals, admin proposals, and human tasks in one prioritized queue, backed by an Inbox-safety policy (`>= 24h` default delays, audited closes) and a "Where Things Stand" per-space Digest.
-- **Always-on, zero-ceremony:** Single static Go binary with an embedded TypeScript Web UI, OS login service support (Windows, macOS, Linux), and an optional lightweight tray client.
+- **Always-on, zero-ceremony:** Single static Go binary with an embedded TypeScript Web UI (default `http://127.0.0.1:7901`, `--home ~/.crewbell`), OS login service support (Windows, macOS, Linux), and an optional lightweight tray client.
 
 ## Documentation
 
