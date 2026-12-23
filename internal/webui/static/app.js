@@ -774,7 +774,7 @@ function renderSetup(rules, settings, isBackground = false) {
 
 async function refreshAll(isBackground = false) {
   try {
-    const [status, inbox, digest, agents, tasks, rules, wfs, wfRuns, org, cost, settings] = await Promise.all([
+    const [status, inbox, digest, agents, tasks, rules, wfs, wfRuns, org, cost, settings, devices] = await Promise.all([
       api('GET', '/v1/status'),
       api('GET', '/v1/inbox?status=open'),
       api('GET', '/v1/digest'),
@@ -786,6 +786,7 @@ async function refreshAll(isBackground = false) {
       api('GET', '/v1/org'),
       api('GET', '/v1/cost'),
       api('GET', '/v1/settings'),
+      api('GET', '/v1/devices'),
     ]);
     runtimeModels = (settings && settings.runtime_models) || {};
     $('hubStatus').textContent = `Hub v${status.version} · Live`;
@@ -797,14 +798,25 @@ async function refreshAll(isBackground = false) {
     renderWorkflows(wfs.workflows || [], wfRuns.runs || [], isBackground);
     renderOrgChart((org && org.spaces) || []);
     renderCost(cost || {});
+    if (window.CrewbellDevices) window.CrewbellDevices.renderDevices(devices || {}, isBackground);
     renderSetup(rules.rules || [], settings || {}, isBackground);
   } catch (e) {
+    const msg = String((e && e.message) || e || '');
+    if (msg.toLowerCase().includes('owner authentication required')) {
+      $('hubStatus').textContent = 'Sign in required';
+      $('hubMeta').textContent = 'Run crewbell open';
+      if (!isBackground) {
+        $('inboxList').innerHTML = `<div class="card"><strong>Owner sign-in required</strong><div class="subtitle" style="margin-top:6px">Opening the hub port directly does not sign you in. Run <code>crewbell open --home ~/.crewbell --port 7901</code> (or click the Crewbell dashboard tile) to open an authenticated tab.</div></div>`;
+      }
+      return;
+    }
     $('hubStatus').textContent = 'Hub offline';
-    showToast(e.message);
+    showToast(msg);
   }
 }
 
 applyTheme(localStorage.getItem('crewbell-theme') || 'light');
 initNav();
+if (window.CrewbellDevices) window.CrewbellDevices.initDevicesUI();
 refreshAll(false);
 setInterval(() => refreshAll(true), 10000);

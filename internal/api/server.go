@@ -74,6 +74,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		startedAt:     time.Now(),
 		mux:           http.NewServeMux(),
 	}
+	s.auth.SetStore(st)
 	// Single choke-point hooks: every InboxItem create/resolve and every Broker message
 	// (including agent-created questions, spawns, workflows, schedules, and messages to user)
 	// immediately fans out to /v1/client/events SSE subscribers.
@@ -150,7 +151,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requireOwner(w http.ResponseWriter, r *http.Request) bool {
 	if !s.auth.IsOwner(r) {
-		writeErr(w, http.StatusUnauthorized, "owner authentication required")
+		writeErr(w, http.StatusUnauthorized, "owner authentication required — run 'crewbell open' to sign in")
 		return false
 	}
 	return true
@@ -195,6 +196,7 @@ func (s *Server) handleRedeemLoginLink(w http.ResponseWriter, r *http.Request) {
 		Name:     sessionCookieName,
 		Value:    sess,
 		Path:     "/",
+		MaxAge:   int(sessionTTL.Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 	})

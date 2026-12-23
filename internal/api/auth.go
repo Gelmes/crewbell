@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"net"
@@ -12,14 +14,20 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/crewbell/crewbell/internal/store"
 )
 
-const sessionCookieName = "crewbell_session"
+const (
+	sessionCookieName = "crewbell_session"
+	sessionTTL        = 30 * 24 * time.Hour
+)
 
 // AuthGuard enforces localhost Host allowlist, Origin checks, JSON-only POSTs,
-// hub key authentication, and memory-only browser session cookies (minted via one-time login links).
+// hub key authentication, and owner browser session cookies (persisted in SQLite when attached).
 type AuthGuard struct {
 	hubKey   string
+	store    *store.Store
 	mu       sync.Mutex
 	links    map[string]time.Time // one-time login token -> expires
 	sessions map[string]time.Time // session cookie token -> expires
@@ -34,6 +42,18 @@ func NewAuthGuard(hubKey string) *AuthGuard {
 		links:    make(map[string]time.Time),
 		sessions: make(map[string]time.Time),
 	}
+}
+
+// SetStore attaches a SQLite store so owner browser sessions survive hub restarts.
+func (a *AuthGuard) SetStore(st *store.Store) {
+	a.mu.Lock()
+	a.store = st
+	a.mu.Unlock()
+}
+
+func hashSessionToken(tok string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(tok)))
+	return hex.EncodeToString(sum[:])
 }
 
 // LoadOrCreateHubKey loads <home>/hub.key or creates a new 0600 key if absent.
@@ -121,13 +141,38 @@ func (a *AuthGuard) HasValidCookie(r *http.Request) bool {
 	if err != nil || c.Value == "" {
 		return false
 	}
+	now := time.Now()
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	exp, ok := a.sessions[c.Value]
-	if !ok || time.Now().After(exp) {
-		delete(a.sessions, c.Value)
+	st := a.store
+	if ok {
+		if now.After(exp) {
+			delete(a.sessions, c.Value)
+			a.mu.Unlock()
+			if st != nil {
+				_ = st.DeleteOwnerSession(context.Background(), hashSessionToken(c.Value))
+			}
+			return false
+		}
+		a.mu.Unlock()
+		return true
+	}
+	a.mu.Unlock()
+
+	if st == nil {
 		return false
 	}
+	expUnix, err := st.GetOwnerSessionExpiry(hashSessionToken(c.Value))
+	if err != nil {
+		return false
+	}
+	if now.Unix() > expUnix {
+		_ = st.DeleteOwnerSession(context.Background(), hashSessionToken(c.Value))
+		return false
+	}
+	a.mu.Lock()
+	a.sessions[c.Value] = time.Unix(expUnix, 0)
+	a.mu.Unlock()
 	return true
 }
 
@@ -145,14 +190,21 @@ func (a *AuthGuard) MintOneTimeLink() string {
 
 func (a *AuthGuard) RedeemOneTimeLink(tok string) (string, bool) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	exp, ok := a.links[tok]
 	delete(a.links, tok)
 	if !ok || time.Now().After(exp) {
+		a.mu.Unlock()
 		return "", false
 	}
 	sess := randomHex(24)
-	a.sessions[sess] = time.Now().Add(30 * 24 * time.Hour)
+	sessExp := time.Now().Add(sessionTTL)
+	a.sessions[sess] = sessExp
+	st := a.store
+	a.mu.Unlock()
+
+	if st != nil {
+		_ = st.CreateOwnerSession(context.Background(), hashSessionToken(sess), sessExp.Unix())
+	}
 	return sess, true
 }
 

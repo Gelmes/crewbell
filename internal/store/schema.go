@@ -267,3 +267,12 @@ CREATE TABLE IF NOT EXISTS schedules (
 );
 CREATE INDEX IF NOT EXISTS idx_schedules_enabled ON schedules(enabled, approval_status);
 `
+
+const schemaV8 = `
+CREATE TABLE IF NOT EXISTS owner_sessions (
+	token_hash TEXT PRIMARY KEY,
+	expires_at INTEGER NOT NULL,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_owner_sessions_exp ON owner_sessions(expires_at);
+`

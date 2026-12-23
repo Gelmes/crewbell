@@ -133,3 +133,47 @@ func TestSecurityHostOriginContentTypeAndSessionCookie(t *testing.T) {
 	}
 	_ = identity.ErrPIDRequired
 }
+
+func TestOwnerSessionSurvivesHubRestart(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+
+	// Hub instance 1: mint login link and redeem session cookie.
+	srv1 := NewWithKey(st, log, "restart-secret")
+	linkReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/auth/link", bytes.NewBufferString(`{}`))
+	linkReq.Header.Set("Content-Type", "application/json")
+	linkReq.Header.Set("X-Crewbell-Key", "restart-secret")
+	rec := httptest.NewRecorder()
+	srv1.ServeHTTP(rec, linkReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mint link failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var linkResp struct {
+		Path string `json:"path"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &linkResp)
+
+	redeem := httptest.NewRecorder()
+	srv1.ServeHTTP(redeem, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7901"+linkResp.Path, nil))
+	if redeem.Code != http.StatusFound || len(redeem.Result().Cookies()) == 0 {
+		t.Fatalf("redeem failed: %d", redeem.Code)
+	}
+	cookie := redeem.Result().Cookies()[0]
+	if cookie.MaxAge <= 0 {
+		t.Fatalf("expected persistent MaxAge on owner session cookie, got %d", cookie.MaxAge)
+	}
+
+	// Hub instance 2 (fresh in-memory AuthGuard sharing the same SQLite store): cookie must still work.
+	srv2 := NewWithKey(st, log, "restart-secret")
+	inboxReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7901/v1/inbox", nil)
+	inboxReq.AddCookie(cookie)
+	inboxRec := httptest.NewRecorder()
+	srv2.ServeHTTP(inboxRec, inboxReq)
+	if inboxRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after hub restart with persisted session cookie, got %d (%s)", inboxRec.Code, inboxRec.Body.String())
+	}
+}
