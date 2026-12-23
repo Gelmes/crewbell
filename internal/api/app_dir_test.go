@@ -25,9 +25,12 @@ func TestServePhoneAppOnProxiedTSNetAndKeepOwnerUILocal(t *testing.T) {
 	appDir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(appDir, "index.html"), []byte("<html><body>Phone PWA</body></html>"), 0o644)
 	_ = os.WriteFile(filepath.Join(appDir, "sw.js"), []byte("self.addEventListener('push', ()=>{});"), 0o644)
+	_ = os.WriteFile(filepath.Join(appDir, "app.js"), []byte("export const ok = true;"), 0o644)
+	_ = os.WriteFile(filepath.Join(appDir, "manifest.webmanifest"), []byte(`{"name":"Crewbell"}`), 0o644)
 	_ = os.MkdirAll(filepath.Join(appDir, "vendor"), 0o755)
 	_ = os.WriteFile(filepath.Join(appDir, "vendor", "lib.js"), []byte("console.log('vendor');"), 0o644)
 	_ = st.SetConfig(context.Background(), "app_dir", appDir)
+	_ = st.SetConfig(context.Background(), "pair_base_url", "https://hub.tail0000.ts.net:7902")
 
 	proxied := func(path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "https://hub.tail0000.ts.net:7902"+path, nil)
@@ -47,9 +50,31 @@ func TestServePhoneAppOnProxiedTSNetAndKeepOwnerUILocal(t *testing.T) {
 	if rec := proxied("/sw.js"); rec.Code != 200 || rec.Header().Get("Cache-Control") != "no-cache" {
 		t.Fatalf("GET /sw.js proxied: code=%d cc=%q", rec.Code, rec.Header().Get("Cache-Control"))
 	}
-	// 3. Other assets short-cached.
+	// 3. Other assets short-cached, .webmanifest served as application/manifest+json.
 	if rec := proxied("/vendor/lib.js"); rec.Code != 200 || !strings.Contains(rec.Header().Get("Cache-Control"), "max-age=300") {
 		t.Fatalf("GET /vendor/lib.js proxied: code=%d cc=%q", rec.Code, rec.Header().Get("Cache-Control"))
+	}
+	if rec := proxied("/manifest.webmanifest"); rec.Code != 200 || !strings.Contains(rec.Header().Get("Content-Type"), "application/manifest+json") {
+		t.Fatalf("GET /manifest.webmanifest: code=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	// 3b. ES module script fetch with same-origin Origin header allowed; untrusted Origin refused (403).
+	modReq := httptest.NewRequest(http.MethodGet, "https://hub.tail0000.ts.net:7902/app.js", nil)
+	modReq.Host = "hub.tail0000.ts.net:7902"
+	modReq.Header.Set("X-Forwarded-For", "100.64.0.5")
+	modReq.Header.Set("Origin", "https://hub.tail0000.ts.net:7902")
+	recMod := httptest.NewRecorder()
+	srv.ServeHTTP(recMod, modReq)
+	if recMod.Code != 200 {
+		t.Fatalf("GET /app.js with same-origin Origin: expected 200, got %d (%s)", recMod.Code, recMod.Body.String())
+	}
+	badMod := httptest.NewRequest(http.MethodGet, "https://hub.tail0000.ts.net:7902/app.js", nil)
+	badMod.Host = "hub.tail0000.ts.net:7902"
+	badMod.Header.Set("X-Forwarded-For", "100.64.0.5")
+	badMod.Header.Set("Origin", "https://evil.example.com")
+	recBadMod := httptest.NewRecorder()
+	srv.ServeHTTP(recBadMod, badMod)
+	if recBadMod.Code != 403 {
+		t.Fatalf("GET /app.js with evil Origin: expected 403, got %d", recBadMod.Code)
 	}
 	// 4. Proxied /api/* and owner /v1/inbox stay 403.
 	if rec := proxied("/api/status"); rec.Code != 403 {

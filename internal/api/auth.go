@@ -100,7 +100,7 @@ func (a *AuthGuard) CheckTransport(w http.ResponseWriter, r *http.Request) bool 
 	}
 	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
 		u, err := url.Parse(orig)
-		allowed := err == nil && (isLocalHost(u.Host) || (isProxyablePath && a.isAllowedClientOrigin(orig)))
+		allowed := err == nil && (isLocalHost(u.Host) || ((isProxyablePath || (isProxyableApp && (r.Method == http.MethodGet || r.Method == http.MethodHead))) && a.isAllowedClientOrigin(orig)))
 		if !allowed {
 			writeErr(w, http.StatusForbidden, "cross-origin request refused")
 			return false

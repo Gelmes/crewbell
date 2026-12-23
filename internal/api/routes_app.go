@@ -57,6 +57,9 @@ func (s *Server) servePhoneApp(w http.ResponseWriter, r *http.Request) {
 	}
 
 	base := strings.ToLower(path.Base(cleanURL))
+	if strings.HasSuffix(base, ".webmanifest") {
+		w.Header().Set("Content-Type", "application/manifest+json")
+	}
 	if base == "index.html" || base == "sw.js" {
 		w.Header().Set("Cache-Control", "no-cache")
 	} else {
