@@ -214,4 +214,35 @@ func TestTailscaleProxyHostAllowedOnClientRoutesOnly(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for evil.example on /v1/client/me, got %d", rec.Code)
 	}
+
+	// Proxied requests carrying X-Forwarded-For or Tailscale-User-* headers must be refused on owner routes
+	// even if the client spoofs Host: 127.0.0.1:7901.
+	for _, hdr := range [][2]string{
+		{"X-Forwarded-For", "100.64.0.5"},
+		{"Tailscale-User-Login", "owner@example.com"},
+		{"Tailscale-User-Name", "owner"},
+	} {
+		for _, path := range []string{"/v1/inbox", "/"} {
+			r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7901"+path, nil)
+			r.Host = "127.0.0.1:7901"
+			r.Header.Set("X-Crewbell-Key", "proxy-secret")
+			r.Header.Set(hdr[0], hdr[1])
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("expected 403 on %s with spoofed localhost Host + %s, got %d (%s)", path, hdr[0], w.Code, w.Body.String())
+			}
+		}
+	}
+
+	// Proxied /v1/health and /v1/client/* remain allowed when carrying Tailscale proxy headers.
+	rClient := httptest.NewRequest(http.MethodGet, "https://hub.tail0000.ts.net:7902/v1/health", nil)
+	rClient.Host = "hub.tail0000.ts.net:7902"
+	rClient.Header.Set("X-Forwarded-For", "100.64.0.5")
+	rClient.Header.Set("Tailscale-User-Login", "owner@example.com")
+	wClient := httptest.NewRecorder()
+	srv.ServeHTTP(wClient, rClient)
+	if wClient.Code != http.StatusOK {
+		t.Fatalf("expected 200 on proxied /v1/health, got %d (%s)", wClient.Code, wClient.Body.String())
+	}
 }

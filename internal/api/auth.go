@@ -84,6 +84,10 @@ func (a *AuthGuard) HubKey() string { return a.hubKey }
 func (a *AuthGuard) CheckTransport(w http.ResponseWriter, r *http.Request) bool {
 	isClientAPI := strings.HasPrefix(r.URL.Path, "/v1/client/")
 	isProxyablePath := isClientAPI || r.URL.Path == "/v1/health"
+	if hasProxyHeaders(r) && !isProxyablePath {
+		writeErr(w, http.StatusForbidden, "proxied requests are limited to client API")
+		return false
+	}
 	if !isLocalHost(r.Host) && !(isProxyablePath && a.isAllowedProxyHost(r.Host)) {
 		writeErr(w, http.StatusForbidden, "host not allowed")
 		return false
@@ -207,6 +211,15 @@ func (a *AuthGuard) RedeemOneTimeLink(tok string) (string, bool) {
 		_ = st.CreateOwnerSession(context.Background(), hashSessionToken(sess), sessExp.Unix())
 	}
 	return sess, true
+}
+
+func hasProxyHeaders(r *http.Request) bool {
+	for _, h := range []string{"X-Forwarded-For", "X-Forwarded-Host", "Tailscale-User-Login", "Tailscale-User-Name"} {
+		if strings.TrimSpace(r.Header.Get(h)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func isLocalHost(hostport string) bool {
