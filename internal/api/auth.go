@@ -60,17 +60,30 @@ func LoadOrCreateHubKey(homeDir string) (string, error) {
 func (a *AuthGuard) HubKey() string { return a.hubKey }
 
 // CheckTransport enforces Host allowlist, Origin match, and Content-Type: application/json on POST/PUT /v1/*.
+// For /v1/client/*, supports CORS headers and OPTIONS preflight for localhost and configured origins.
 func (a *AuthGuard) CheckTransport(w http.ResponseWriter, r *http.Request) bool {
 	if !isLocalHost(r.Host) {
 		writeErr(w, http.StatusForbidden, "host not allowed")
 		return false
 	}
+	isClientAPI := strings.HasPrefix(r.URL.Path, "/v1/client/")
 	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
 		u, err := url.Parse(orig)
-		if err != nil || !isLocalHost(u.Host) {
+		allowed := err == nil && (isLocalHost(u.Host) || (isClientAPI && isAllowedClientOrigin(orig)))
+		if !allowed {
 			writeErr(w, http.StatusForbidden, "cross-origin request refused")
 			return false
 		}
+		if isClientAPI {
+			w.Header().Set("Access-Control-Allow-Origin", orig)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Crewbell-Key")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		}
+	}
+	if isClientAPI && r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return false
 	}
 	if (r.Method == http.MethodPost || r.Method == http.MethodPut) && strings.HasPrefix(r.URL.Path, "/v1/") {
 		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
@@ -80,6 +93,19 @@ func (a *AuthGuard) CheckTransport(w http.ResponseWriter, r *http.Request) bool 
 		}
 	}
 	return true
+}
+
+func isAllowedClientOrigin(orig string) bool {
+	raw := strings.TrimSpace(os.Getenv("CREWBELL_CLIENT_ORIGINS"))
+	if raw == "" {
+		return false
+	}
+	for _, part := range strings.Split(raw, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), orig) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *AuthGuard) IsHubKey(r *http.Request) bool {

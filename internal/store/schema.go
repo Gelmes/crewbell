@@ -225,3 +225,19 @@ CREATE INDEX IF NOT EXISTS idx_wf_runs_wf ON workflow_runs(workflow_id, created_
 const schemaV5 = `
 ALTER TABLE agents ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'ask';
 `
+
+const schemaV6 = `
+CREATE TABLE IF NOT EXISTS devices (
+	id                   TEXT PRIMARY KEY,
+	name                 TEXT NOT NULL,
+	public_key           TEXT NOT NULL DEFAULT '',
+	token_hash           TEXT NOT NULL DEFAULT '',
+	capabilities_json    TEXT NOT NULL DEFAULT '[]',
+	push_sub_json        TEXT NOT NULL DEFAULT '',
+	drive_unlocked_until INTEGER NOT NULL DEFAULT 0,
+	created_at           INTEGER NOT NULL,
+	last_seen_at         INTEGER NOT NULL DEFAULT 0,
+	revoked_at           INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_devices_token ON devices(token_hash);
+`

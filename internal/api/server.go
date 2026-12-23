@@ -39,6 +39,9 @@ type Server struct {
 	terminals     map[string]string // agent_id -> terminal_ref
 	freshLaunches map[string]bool   // agent_id -> inject Start Context Pack on next SessionStart
 	wakeQueue     []string          // FIFO wake queue when max_live_agents cap is reached
+	pairMu        sync.Mutex
+	pairCodes     map[string]pairCodeEntry
+	clientBus     *clientEventBus
 	log           *events.Logger
 	startedAt     time.Time
 	onStop        func()
@@ -61,6 +64,8 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		auth:          NewAuthGuard(hubKey),
 		terminals:     make(map[string]string),
 		freshLaunches: make(map[string]bool),
+		pairCodes:     make(map[string]pairCodeEntry),
+		clientBus:     newClientEventBus(),
 		log:           log,
 		startedAt:     time.Now(),
 		mux:           http.NewServeMux(),
@@ -91,6 +96,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 			note = t.Notes[len(t.Notes)-1].Text
 		}
 		s.workflows.OnTaskUpdated(ctx, t.ID, t.Status, note)
+		s.clientBus.Publish("update", t.ID, map[string]any{"kind": "task", "task": t})
 	})
 	s.mcp.OnAgentSleep(func(ctx context.Context, agentID, handoff string) {
 		_ = s.SleepAgent(ctx, agentID, "agent_sleep", handoff)
@@ -102,6 +108,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routesOnDemand()
 	s.routesWorkflows()
 	s.routesTerminal()
+	s.routesClient()
 	return s
 }
 

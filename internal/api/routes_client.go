@@ -1,0 +1,782 @@
+package api
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/crewbell/crewbell/internal/delivery"
+	"github.com/crewbell/crewbell/internal/launcher"
+	"github.com/crewbell/crewbell/internal/store"
+	"github.com/crewbell/crewbell/internal/version"
+)
+
+type clientEvent struct {
+	ID      string `json:"id"`
+	Event   string `json:"event"` // message | update | inbox
+	Ts      int64  `json:"ts"`
+	Payload any    `json:"payload"`
+}
+
+type clientEventBus struct {
+	mu   sync.Mutex
+	seq  atomic.Int64
+	subs map[chan clientEvent]string // chan -> deviceID (empty for owner)
+}
+
+func newClientEventBus() *clientEventBus {
+	return &clientEventBus{subs: make(map[chan clientEvent]string)}
+}
+
+func (b *clientEventBus) Subscribe(deviceID string) chan clientEvent {
+	ch := make(chan clientEvent, 32)
+	b.mu.Lock()
+	b.subs[ch] = deviceID
+	b.mu.Unlock()
+	return ch
+}
+
+func (b *clientEventBus) Unsubscribe(ch chan clientEvent) {
+	b.mu.Lock()
+	if _, ok := b.subs[ch]; ok {
+		delete(b.subs, ch)
+		close(ch)
+	}
+	b.mu.Unlock()
+}
+
+func (b *clientEventBus) DisconnectDevice(deviceID string) {
+	b.mu.Lock()
+	for ch, did := range b.subs {
+		if did == deviceID {
+			delete(b.subs, ch)
+			close(ch)
+		}
+	}
+	b.mu.Unlock()
+}
+
+func (b *clientEventBus) Publish(eventType, itemID string, payload any) {
+	if b == nil {
+		return
+	}
+	n := b.seq.Add(1)
+	id := itemID
+	if id == "" {
+		id = fmt.Sprintf("ev%d", n)
+	}
+	ev := clientEvent{ID: id, Event: eventType, Ts: time.Now().Unix(), Payload: payload}
+	b.mu.Lock()
+	for ch := range b.subs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	b.mu.Unlock()
+}
+
+type pairCodeEntry struct {
+	Capabilities []string
+	ExpiresAt    time.Time
+}
+
+var defaultClientCapabilities = []string{
+	"inbox:read", "agents:read", "tasks:read", "cost:read",
+	"inbox:resolve", "messages:send",
+}
+
+func hashClientToken(tok string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(tok)))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Server) routesClient() {
+	// Owner device management
+	s.mux.HandleFunc("POST /v1/devices/pair-code", s.handleMintPairCode)
+	s.mux.HandleFunc("GET /v1/devices", s.handleListDevices)
+	s.mux.HandleFunc("PATCH /v1/devices/{id}", s.handlePatchDevice)
+	s.mux.HandleFunc("POST /v1/devices/{id}/revoke", s.handleRevokeDevice)
+
+	// Client auth & identity (/v1/client/*)
+	s.mux.HandleFunc("POST /v1/client/register", s.handleClientRegister)
+	s.mux.HandleFunc("POST /v1/client/refresh", s.handleClientRefresh)
+	s.mux.HandleFunc("GET /v1/client/me", s.handleClientMe)
+
+	// Single SSE stream (event types: message, update, inbox)
+	s.mux.HandleFunc("GET /v1/client/events", s.handleClientEvents)
+
+	// Inbox, messages, agents, tasks
+	s.mux.HandleFunc("GET /v1/client/inbox", s.handleClientInbox)
+	s.mux.HandleFunc("POST /v1/client/inbox/{id}/resolve", s.handleClientResolveInbox)
+	s.mux.HandleFunc("GET /v1/client/agents", s.handleClientAgents)
+	s.mux.HandleFunc("GET /v1/client/tasks", s.handleClientTasks)
+	s.mux.HandleFunc("GET /v1/client/messages", s.handleClientMessages)
+	s.mux.HandleFunc("POST /v1/client/messages", s.handleClientSendMessage)
+
+	// Sessions & permission prompts (peerlink-app-api.md step 2)
+	s.mux.HandleFunc("GET /v1/client/sessions", s.handleClientSessions)
+	s.mux.HandleFunc("GET /v1/client/sessions/{id}/transcript", s.handleClientTranscript)
+	s.mux.HandleFunc("GET /v1/client/prompts", s.handleClientPrompts)
+	s.mux.HandleFunc("POST /v1/client/prompts/{id}/answer", s.handleClientAnswerPrompt)
+
+	// Terminal & windowed drive step-up
+	s.mux.HandleFunc("POST /v1/client/drive/unlock", s.handleClientDriveUnlock)
+	s.mux.HandleFunc("GET /v1/client/agents/{id}/terminal", s.handleClientTerminalRead)
+	s.mux.HandleFunc("POST /v1/client/agents/{id}/terminal/input", s.handleClientTerminalInput)
+	s.mux.HandleFunc("POST /v1/client/agents/{id}/terminal/keys", s.handleClientTerminalKeys)
+
+	// Web Push subscription registration (stored now; VAPID dispatch activates in Phase B)
+	s.mux.HandleFunc("POST /v1/client/push/subscribe", s.handleClientPushSubscribe)
+}
+
+// requireClient authenticates a paired client bearer token (or owner auth) and checks capability.
+func (s *Server) requireClient(w http.ResponseWriter, r *http.Request, cap string) (store.Device, bool, bool) {
+	if s.auth.IsOwner(r) {
+		return store.Device{ID: "owner", Name: "owner", Capabilities: []string{"full_owner"}}, true, true
+	}
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	if !strings.HasPrefix(authz, "Bearer ") {
+		writeErr(w, http.StatusUnauthorized, "client bearer token required")
+		return store.Device{}, false, false
+	}
+	rawTok := strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
+	dev, err := s.store.GetDeviceByTokenHash(hashClientToken(rawTok))
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "invalid or revoked client token")
+		return store.Device{}, false, false
+	}
+	if cap != "" && !dev.HasCapability(cap) {
+		writeErr(w, http.StatusForbidden, "missing capability: "+cap)
+		return store.Device{}, false, false
+	}
+	return dev, false, true
+}
+
+func (s *Server) handleMintPairCode(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	var body struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	_ = readJSON(r, &body)
+	caps := body.Capabilities
+	if len(caps) == 0 {
+		caps = append([]string(nil), defaultClientCapabilities...)
+	}
+	code := strings.ToUpper(randomHex(4))
+	exp := time.Now().Add(10 * time.Minute)
+	s.pairMu.Lock()
+	if s.pairCodes == nil {
+		s.pairCodes = make(map[string]pairCodeEntry)
+	}
+	s.pairCodes[code] = pairCodeEntry{Capabilities: caps, ExpiresAt: exp}
+	s.pairMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code":         code,
+		"capabilities": caps,
+		"expires_at":   exp.Unix(),
+	})
+}
+
+func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	devs, err := s.store.ListDevices()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": nonNil(devs)})
+}
+
+func (s *Server) handlePatchDevice(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	var body struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	dev, err := s.store.UpdateDeviceCapabilities(r.Context(), r.PathValue("id"), body.Capabilities)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "device not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.log.Info("device.capabilities", "device", dev.ID, "name", dev.Name, "caps", strings.Join(dev.Capabilities, ","))
+	writeJSON(w, http.StatusOK, dev)
+}
+
+func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.store.RevokeDevice(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "device not found")
+		return
+	} else if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.clientBus.DisconnectDevice(id)
+	s.log.Info("device.revoke", "device", id)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "device_id": id, "revoked": true})
+}
+
+func (s *Server) handleClientRegister(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Code         string   `json:"code"`
+		Name         string   `json:"name"`
+		PublicKey    string   `json:"public_key"`
+		Capabilities []string `json:"capabilities"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var caps []string
+	if s.auth.IsOwner(r) && strings.TrimSpace(body.Code) == "" {
+		caps = body.Capabilities
+		if len(caps) == 0 {
+			caps = append([]string(nil), defaultClientCapabilities...)
+		}
+	} else {
+		code := strings.ToUpper(strings.TrimSpace(body.Code))
+		s.pairMu.Lock()
+		entry, ok := s.pairCodes[code]
+		if ok {
+			delete(s.pairCodes, code)
+		}
+		s.pairMu.Unlock()
+		if !ok || time.Now().After(entry.ExpiresAt) {
+			writeErr(w, http.StatusUnauthorized, "invalid or expired pairing code")
+			return
+		}
+		caps = entry.Capabilities
+	}
+	tok := "cbdev_" + randomHex(24)
+	dev, err := s.store.CreateDevice(r.Context(), store.Device{
+		Name:         strings.TrimSpace(body.Name),
+		PublicKey:    strings.TrimSpace(body.PublicKey),
+		TokenHash:    hashClientToken(tok),
+		Capabilities: caps,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.log.Info("device.register", "device", dev.ID, "name", dev.Name)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"device_id":    dev.ID,
+		"name":         dev.Name,
+		"token":        tok,
+		"capabilities": dev.Capabilities,
+		"hub_version":  version.Version,
+	})
+}
+
+func (s *Server) handleClientRefresh(w http.ResponseWriter, r *http.Request) {
+	dev, isOwner, ok := s.requireClient(w, r, "")
+	if !ok {
+		return
+	}
+	if isOwner {
+		writeErr(w, http.StatusBadRequest, "refresh requires a paired client bearer token")
+		return
+	}
+	newTok := "cbdev_" + randomHex(24)
+	if err := s.store.UpdateDeviceToken(r.Context(), dev.ID, hashClientToken(newTok)); err != nil {
+		writeErr(w, http.StatusUnauthorized, "device revoked or not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_id":    dev.ID,
+		"token":        newTok,
+		"capabilities": dev.Capabilities,
+	})
+}
+
+func (s *Server) handleClientMe(w http.ResponseWriter, r *http.Request) {
+	dev, isOwner, ok := s.requireClient(w, r, "")
+	if !ok {
+		return
+	}
+	now := time.Now().Unix()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_id":            dev.ID,
+		"name":                 dev.Name,
+		"is_owner":             isOwner,
+		"capabilities":         dev.Capabilities,
+		"has_push_sub":         dev.HasPushSub,
+		"drive_unlocked":       isOwner || (dev.DriveUnlockedUntil > now),
+		"drive_unlocked_until": dev.DriveUnlockedUntil,
+		"hub_version":          version.Version,
+		"protocol":             version.ProtocolVersion,
+	})
+}
+
+func (s *Server) handleClientEvents(w http.ResponseWriter, r *http.Request) {
+	dev, _, ok := s.requireClient(w, r, "inbox:read")
+	if !ok {
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch := s.clientBus.Subscribe(dev.ID)
+	defer s.clientBus.Unsubscribe(ch)
+
+	ready, _ := json.Marshal(map[string]any{"device_id": dev.ID, "hub_version": version.Version, "ts": time.Now().Unix()})
+	fmt.Fprintf(w, "event: ready\ndata: %s\n\n", ready)
+	flusher.Flush()
+
+	keepalive := time.NewTicker(25 * time.Second)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-keepalive.C:
+			fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		case ev, open := <-ch:
+			if !open {
+				return
+			}
+			b, _ := json.Marshal(ev)
+			fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.ID, ev.Event, b)
+			flusher.Flush()
+		}
+	}
+}
+
+func formatClientInboxItem(it store.InboxItem) map[string]any {
+	now := time.Now().Unix()
+	var defaultAfter int64
+	if it.DefaultAt > now {
+		defaultAfter = it.DefaultAt - now
+	}
+	return map[string]any{
+		"id":            it.ID,
+		"kind":          it.Kind,
+		"agent_id":      it.AgentID,
+		"space":         it.Space,
+		"ref_id":        it.RefID,
+		"title":         it.Title,
+		"body":          it.Body,
+		"options":       nonNil(it.Options),
+		"default":       it.DefaultValue,
+		"default_at":    it.DefaultAt,
+		"default_after": defaultAfter,
+		"status":        it.Status,
+		"resolution":    it.Resolution,
+		"created_at":    it.CreatedAt,
+		"resolved_at":   it.ResolvedAt,
+	}
+}
+
+func (s *Server) handleClientInbox(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireClient(w, r, "inbox:read"); !ok {
+		return
+	}
+	status := r.URL.Query().Get("status")
+	if status == "" {
+		status = "open"
+	}
+	if status == "all" {
+		status = ""
+	}
+	items, err := s.store.ListInbox(status)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		out = append(out, formatClientInboxItem(it))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+}
+
+func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireClient(w, r, "inbox:resolve"); !ok {
+		return
+	}
+	var body struct {
+		Resolution string `json:"resolution"`
+	}
+	if err := readJSON(r, &body); err != nil || strings.TrimSpace(body.Resolution) == "" {
+		writeErr(w, http.StatusBadRequest, "resolution is required")
+		return
+	}
+	id := r.PathValue("id")
+	item, err := s.store.ResolveInboxItem(r.Context(), id, strings.TrimSpace(body.Resolution))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "inbox item not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.log.Info("inbox.resolve", "item", item.ID, "kind", item.Kind, "resolution", item.Resolution, "via", "client")
+	s.clientBus.Publish("inbox", item.ID, formatClientInboxItem(item))
+	writeJSON(w, http.StatusOK, map[string]any{"item": formatClientInboxItem(item)})
+}
+
+func (s *Server) handleClientAgents(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireClient(w, r, "agents:read"); !ok {
+		return
+	}
+	list, err := s.store.ListAgents(r.URL.Query().Get("space"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"agents": nonNil(list)})
+}
+
+func (s *Server) handleClientTasks(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireClient(w, r, "tasks:read"); !ok {
+		return
+	}
+	list, err := s.store.ListTasks(r.URL.Query().Get("space"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": nonNil(list)})
+}
+
+func (s *Server) handleClientMessages(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireClient(w, r, "inbox:read"); !ok {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	msgs, err := s.store.ListRecentMessages(r.URL.Query().Get("agent"), limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": nonNil(msgs)})
+}
+
+func (s *Server) handleClientSendMessage(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireClient(w, r, "messages:send"); !ok {
+		return
+	}
+	var body struct {
+		To      string `json:"to"`
+		Text    string `json:"text"`
+		ReplyTo string `json:"reply_to"`
+	}
+	if err := readJSON(r, &body); err != nil || strings.TrimSpace(body.To) == "" || strings.TrimSpace(body.Text) == "" {
+		writeErr(w, http.StatusBadRequest, "to and text are required")
+		return
+	}
+	toRef := strings.TrimSpace(body.To)
+	toKind := "agent"
+	if strings.HasPrefix(toRef, "space:") {
+		toKind = "space"
+		toRef = strings.TrimSpace(strings.TrimPrefix(toRef, "space:"))
+	}
+	res, err := s.broker.Send(r.Context(), delivery.Message{
+		FromAgentID: "",
+		FromName:    "user",
+		ToKind:      toKind,
+		ToRef:       toRef,
+		Text:        strings.TrimSpace(body.Text),
+		ReplyTo:     strings.TrimSpace(body.ReplyTo),
+		Kind:        "message",
+		Wake:        true,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	payload := map[string]any{
+		"id": res.ID, "from": "user", "to": toRef, "text": res.Text, "ts": res.Ts,
+	}
+	s.clientBus.Publish("message", res.ID, payload)
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleClientSessions(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireClient(w, r, "agents:read"); !ok {
+		return
+	}
+	agents, err := s.store.ListAgents(r.URL.Query().Get("space"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sessions := make([]map[string]any, 0, len(agents))
+	for _, a := range agents {
+		sessions = append(sessions, map[string]any{
+			"id":                   a.ID,
+			"agent_id":             a.ID,
+			"name":                 a.CanonicalName,
+			"space":                a.Space,
+			"cli_kind":             a.CLIKind,
+			"status":               a.Status,
+			"busy":                 a.Busy,
+			"terminal_ref":         a.TerminalRef,
+			"last_conversation_id": a.LastConversationID,
+			"model":                a.Model,
+			"effort":               a.Effort,
+			"permission_mode":      a.PermissionMode,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+func (s *Server) handleClientTranscript(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireClient(w, r, "agents:read"); !ok {
+		return
+	}
+	id := r.PathValue("id")
+	msgs, err := s.store.ListRecentMessages(id, 50)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	screen := ""
+	if ref := s.getTerminal(id); ref != "" {
+		if ctrl, ok := s.launcher.(launcher.Controller); ok {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			screen, _ = ctrl.Read(ctx, ref)
+			cancel()
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id": id,
+		"messages":   nonNil(msgs),
+		"screen":     screen,
+	})
+}
+
+func (s *Server) handleClientPrompts(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireClient(w, r, "inbox:read"); !ok {
+		return
+	}
+	items, err := s.store.ListInbox("open")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	prompts := make([]map[string]any, 0)
+	for _, it := range items {
+		if it.Kind == "permission" || it.Kind == "question" || it.Kind == "spawn" {
+			prompts = append(prompts, formatClientInboxItem(it))
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"prompts": prompts})
+}
+
+func (s *Server) handleClientAnswerPrompt(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireClient(w, r, "inbox:resolve"); !ok {
+		return
+	}
+	var body struct {
+		Resolution string `json:"resolution"`
+		Allow      *bool  `json:"allow"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res := strings.TrimSpace(body.Resolution)
+	if res == "" && body.Allow != nil {
+		if *body.Allow {
+			res = "allow"
+		} else {
+			res = "deny"
+		}
+	}
+	if res == "" {
+		writeErr(w, http.StatusBadRequest, "resolution or allow is required")
+		return
+	}
+	id := r.PathValue("id")
+	item, err := s.store.ResolveInboxItem(r.Context(), id, res)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "prompt not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.clientBus.Publish("inbox", item.ID, formatClientInboxItem(item))
+	writeJSON(w, http.StatusOK, map[string]any{"prompt": formatClientInboxItem(item)})
+}
+
+func (s *Server) handleClientDriveUnlock(w http.ResponseWriter, r *http.Request) {
+	dev, isOwner, ok := s.requireClient(w, r, "drive")
+	if !ok {
+		return
+	}
+	var body struct {
+		Minutes int `json:"minutes"`
+	}
+	_ = readJSON(r, &body)
+	mins := body.Minutes
+	if mins < 30 || mins > 60 {
+		mins = 45
+	}
+	until := time.Now().Add(time.Duration(mins) * time.Minute).Unix()
+	if !isOwner {
+		if err := s.store.UpdateDeviceDriveUnlock(r.Context(), dev.ID, until); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	s.log.Info("device.drive_unlock", "device", dev.ID, "minutes", mins)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "drive_unlocked_until": until})
+}
+
+func (s *Server) requireDriveUnlocked(w http.ResponseWriter, r *http.Request) (store.Device, bool) {
+	dev, isOwner, ok := s.requireClient(w, r, "drive")
+	if !ok {
+		return store.Device{}, false
+	}
+	if !isOwner && dev.DriveUnlockedUntil <= time.Now().Unix() {
+		writeErr(w, http.StatusForbidden, "drive step-up unlock required (POST /v1/client/drive/unlock)")
+		return store.Device{}, false
+	}
+	return dev, true
+}
+
+func (s *Server) handleClientTerminalRead(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireClient(w, r, "agents:read"); !ok {
+		return
+	}
+	id := r.PathValue("id")
+	ref := s.getTerminal(id)
+	if ref == "" {
+		writeErr(w, http.StatusNotFound, "agent has no live terminal")
+		return
+	}
+	ctrl, ok := s.launcher.(launcher.Controller)
+	if !ok {
+		writeErr(w, http.StatusNotImplemented, "launcher backend does not support terminal read")
+		return
+	}
+	screen, err := ctrl.Read(r.Context(), ref)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	info, _ := ctrl.Inspect(r.Context(), ref)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"agent_id": id, "terminal": ref, "screen": screen, "state": info.State, "status": info.Status, "turn": info.Turn,
+	})
+}
+
+func (s *Server) handleClientTerminalInput(w http.ResponseWriter, r *http.Request) {
+	dev, ok := s.requireDriveUnlocked(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	ref := s.getTerminal(id)
+	if ref == "" {
+		writeErr(w, http.StatusNotFound, "agent has no live terminal")
+		return
+	}
+	waker, ok := s.launcher.(launcher.Waker)
+	if !ok {
+		writeErr(w, http.StatusNotImplemented, "launcher backend does not support terminal input")
+		return
+	}
+	var body struct {
+		Text string `json:"text"`
+	}
+	if err := readJSON(r, &body); err != nil || strings.TrimSpace(body.Text) == "" {
+		writeErr(w, http.StatusBadRequest, "text is required")
+		return
+	}
+	s.log.Info("client.terminal.input", "device", dev.ID, "agent", id, "terminal", ref, "bytes", len(body.Text))
+	if err := waker.Send(r.Context(), ref, body.Text); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent_id": id})
+}
+
+func (s *Server) handleClientTerminalKeys(w http.ResponseWriter, r *http.Request) {
+	dev, ok := s.requireDriveUnlocked(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	ref := s.getTerminal(id)
+	if ref == "" {
+		writeErr(w, http.StatusNotFound, "agent has no live terminal")
+		return
+	}
+	ctrl, ok := s.launcher.(launcher.Controller)
+	if !ok {
+		writeErr(w, http.StatusNotImplemented, "launcher backend does not support terminal keys")
+		return
+	}
+	var body struct {
+		Keys []string `json:"keys"`
+	}
+	if err := readJSON(r, &body); err != nil || len(body.Keys) == 0 {
+		writeErr(w, http.StatusBadRequest, "keys array is required")
+		return
+	}
+	s.log.Info("client.terminal.keys", "device", dev.ID, "agent", id, "terminal", ref, "keys", strings.Join(body.Keys, ","))
+	if err := ctrl.Keys(r.Context(), ref, body.Keys...); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent_id": id})
+}
+
+func (s *Server) handleClientPushSubscribe(w http.ResponseWriter, r *http.Request) {
+	dev, isOwner, ok := s.requireClient(w, r, "inbox:read")
+	if !ok {
+		return
+	}
+	var raw map[string]any
+	if err := readJSON(r, &raw); err != nil || len(raw) == 0 {
+		writeErr(w, http.StatusBadRequest, "push subscription object required")
+		return
+	}
+	b, _ := json.Marshal(raw)
+	if !isOwner {
+		if err := s.store.UpdateDevicePushSub(r.Context(), dev.ID, string(b)); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	s.log.Info("device.push_subscribe", "device", dev.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "device_id": dev.ID})
+}
