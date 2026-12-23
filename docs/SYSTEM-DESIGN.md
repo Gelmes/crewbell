@@ -21,7 +21,7 @@
 
 Peerlink-Next is designed from scratch around five invariants:
 1. **Small core, clean extensions:** Core handles identity, messaging/delivery, tasks, declared spaces, rules, Inbox, schedules, and canonical MCP tools. Chat bridges, issue trackers, terminal UI mods, worktrees, advisory file locks, and multi-machine federation live outside the core behind a versioned extension API.
-2. **Single-machine v1:** v1 targets one developer machine (with optional remote phone/browser access over HTTPS/Tailscale). Multi-machine hub-to-hub federation is explicitly deferred to post-v1.
+2. **Single-hub, multi-machine ready:** Crewbell uses a **one-hub + lightweight-nodes** topology (plus paired phone/browser clients). v1 runs single-machine by default (`machine_id = "local"`, bound to `127.0.0.1`), while keeping the `machine_id` and per-machine `Backend` seams clean so remote nodes and paired phones plug in without rework (Section 13). Multi-hub federation is not needed.
 3. **Explicit identity, never guessed:** Every agent has an immutable `agent_id`, per-launch scoped credentials, monotonic generation fencing, and process-bound single-stream enforcement. Names are display labels only.
 4. **Honest, capability-aware delivery:** Deliveries are keyed to `agent_id` in durable SQLite, pushed over persistent streams, and confirmed according to what each runtime's hooks can actually prove.
 5. **Structural human safety under a same-OS-user threat model:** Agents run as the same OS user, so owner authority rests on memory-only tokens and out-of-band step-up confirmation (host screen or paired-phone passkey/biometrics), never on file permissions alone.
@@ -293,3 +293,90 @@ A new open-source user on Windows, macOS, or Linux goes from zero to a working m
 4. **First interaction (45s):**
    - In `web`, ask: *"Ask `api` what endpoints return orders."*
    - `api` wakes up, replies, and any human decision or permission lands directly in the **Inbox** (and optionally on a paired phone via QR scan).
+
+---
+
+## 13. Multi-Machine Server Mode & Phone / Client Pairing
+
+> **Status:** Design Round 2 (incorporating Peers Morgan's Round 1 review + the owner's 12-22 decisions). **Design-first; implementation follows the local pilot.**
+
+Crewbell scales across multiple developer machines and mobile devices using a **single-hub + lightweight-nodes + paired-clients** architecture—replacing ad-hoc per-machine daemons with one unified coordination hub and one Inbox.
+
+### 13.1 Topology & v1 Seams (No Rework Later)
+
+- **One Hub (server):** Holds the authoritative SQLite state (agents, spaces, tasks, deliveries, Inbox, pipelines, device registry), serves the Web UI and `/v1/client/*` API, and terminates Web Push (VAPID keys live on the hub).
+- **Lightweight Nodes (`role: node`):** Run on every other machine that hosts agents. A node connects **outbound only** to the hub over one long-lived authenticated stream (WebSocket or HTTP/2 over TLS)—no open inbound ports on home or laptop networks.
+  - Agents on a remote machine talk **only** to their local node (`127.0.0.1`), which relays `/v1/mcp`, deliveries, telemetry, and terminal I/O over the node stream.
+  - Each node maintains a small durable **local outbox** so transient hub outages never drop messages or tool acks; on reconnect, the outbox drains idempotently.
+- **v1 Seams (kept clean from day one):**
+  - Every `agent` and `launch` carries a `machine_id` (default `"local"`).
+  - The hub selects a `launcher.Backend` **per `machine_id`**. Every launcher/terminal operation (`Launch`, `Send`, `Read`, `Keys`, `Stop`, `Inspect`, and process-tree RAM sampling) goes strictly through the `Backend`/`Controller` interface so a `RemoteNodeBackend` implements the exact same contract. The Web UI terminal side panel and idle wakeup **never** invoke `hc` directly from the hub.
+
+### 13.2 Device Identity, Pairing & Instant Revocation
+
+Every remote machine (**node**) and mobile/browser device (**client**) gets its own revocable asymmetric identity—no shared passwords, and **being on the Tailscale tailnet is transport only, never authentication**.
+
+1. **Node Pairing (`crewbell join <hub-url>`):**
+   - The node generates a per-device **Ed25519 keypair** (stored in OS keychain / protected local state) and sends a join request with a one-time pairing code (Syncthing-style).
+   - The hub queues a `pair` item in the owner's **Inbox** showing device name, role (`node`), public-key fingerprint, and declared allowed folders. Nothing is trusted until the owner approves in the Inbox.
+2. **Phone / Client Pairing (QR Code):**
+   - The hub Web UI (**Machines & Devices** page) displays a QR code containing the hub URL + short-lived one-time pairing code.
+   - The PWA scans the QR code, generates a **non-extractable WebCrypto keypair** (ECDSA P-256 or Ed25519, stored in IndexedDB), signs the hub's challenge, and awaits owner approval in the Inbox.
+3. **Instant Device Revocation Sequence:**
+   - When the owner revokes a device (`POST /v1/devices/{id}/revoke`, requiring step-up):
+     1. Hub marks the device `revoked_at = now` in SQLite atomically.
+     2. Hub immediately closes the device's live stream(s) (`409 Device Revoked`).
+     3. **If the device is a `node`:** Hub atomically advances/fences **every active launch generation** (`launches.fenced_at = now`) for all agents on that `machine_id`, closes their delivery streams, and rejects any subsequent launch-token request from that machine with `409 Generation Superseded`.
+     4. **If the device is a `client`:** Hub invalidates all active client session tokens, SSE streams, and Web Push subscriptions for that device immediately.
+     5. Hub writes an audited `device.revoke` event to `events.log`.
+
+### 13.3 Security Model: Capabilities Checked by Both Hub & Node
+
+Remote agents execute code, so every remote action is treated as remote code execution:
+
+- **Per-device capability sets (enforced by BOTH hub and node):**
+  - **View-only:** `inbox:read`, `agents:read`, `tasks:read`, `cost:read`.
+  - **Answer & Approve *(default for newly paired clients)*:** View-only + `inbox:resolve` (standard questions/approvals), `messages:send`.
+  - **Start Agents *(explicitly granted)*:** Answer & Approve + `agents:start`, `agents:sleep`, `spawns:request`, and **`drive`** (terminal/session typing), **scoped to specific `machine_id`s, allowed folders, and runtimes/models**.
+  - **Full Owner:** All capabilities including `devices:manage`, `permissions:grant`, `agents:retire`, and hub settings.
+- **Node-enforced folder boundary (defense in depth):** Each node keeps its own local `allowed_folders` config and enforces it independently on every launch, spawn, and `drive` command. **Even if the hub is compromised or a client holds `full owner`, the node refuses any launch outside its locally configured `allowed_folders`.** Spawns can be approved either from the hub Inbox or locally on the node.
+- **Configurable Bind, Host Allowlist & TLS:**
+  - Hub `bind_addr` and `allowed_hosts` become explicit config (default `127.0.0.1:7900` / localhost-only).
+  - Opt-in remote access supports either a **Tailscale/WireGuard IP** (recommended zero-port path) or a **public HTTPS domain** (reverse proxy / Caddy / TLS). Plaintext HTTP is refused off-localhost.
+  - All remote browser sessions require a **WebAuthn passkey / biometric step-up** (in addition to device key auth).
+- **Phone Terminal Typing (`drive`) — Windowed Step-Up (the owner's Rule):**
+  - Phone/client terminal typing and session replies are **supported** (`drive` capability, mapped to `start agents` and above, scoped to the same permitted machines and folders; **OFF by default** for new devices until explicitly granted).
+  - **Windowed unlock, not per-keystroke:** A single biometric/passkey step-up unlocks `drive` for a **sliding active window** (default **45 minutes**, configurable 30–60 min while actively typing), automatically re-locking when the device locks or the app is backgrounded for more than **10 minutes**.
+  - **Separate, rarer step-ups** are still required for truly high-risk actions: approving dangerous/destructive tools, granting/raising device permissions, and pairing or revoking devices.
+  - Every `drive` input/keystroke and spawn is **rate-limited and audit-logged** on both hub and node.
+
+### 13.4 Cross-Machine Identity, Offline Machines & Web UI
+
+- **Global space uniqueness:** Agent `canonical_name` stays unique per space across all machines; every agent card displays its `machine_id` badge (e.g., `local`, `work-laptop`).
+- **Offline machine behavior:** When a node's outbound stream disconnects:
+  - Its agents immediately display **`machine offline`** (distinct from `sleeping`).
+  - Messages and tasks addressed to those agents **queue durably at the hub** until that machine reconnects.
+  - The hub **never** silently starts or migrates those agents onto another machine.
+- **Machines & Devices Web UI:** One page to pair new nodes (`crewbell join` code) or phones (QR code), inspect online/offline status and allowed folders, edit per-device capability scopes, rename, or instantly revoke any device.
+
+### 13.5 Phone Client Plan: Port `phone-companion` (Do Not Build From Scratch)
+
+Instead of building a second mobile UI, Crewbell **ports the existing `phone-companion` PWA** (owned by Peers Morgan):
+- **Keep:** The battle-tested PWA frontend (`public/`: chat, gesture terminal, approval cards, Inbox, Push Service Worker, and Fold5 layouts).
+- **Drop:** The per-PC Node server (`server/`, ~3k lines). Its responsibilities (transcripts, `hc attach`/read/keys, Claude hook intake, Web Push) move into the Crewbell node and hub.
+- **Key architectural win:** Today `phone-companion` holds one link per PC daemon. On Crewbell, the app pairs **once** with the hub (one WebCrypto key, one token, one SSE stream), and the hub merges all machines transparently.
+- **Web Push privacy & utility:** Web Push payloads are already end-to-end encrypted to the device (RFC 8291). Include **only** the `agent_name` and `tool_name` (plus item ID) in the push payload so Allow/Deny notification actions work immediately; fetch full prompt details over authenticated HTTPS on open, and require step-up for risky approvals.
+- **5-Step Migration Path (Peers Morgan owns app side once `/v1/client/*` lands):**
+  1. Hub exposes `/v1/client/*` (inbox, messages, tasks, agents, sessions/prompts, terminal, push registration) matching `phone-companion/docs/peerlink-app-api.md`.
+  2. Add a Crewbell adapter beside `server/peerclient.js` with per-link `kind: "peerlink" | "crewbell"` so both run side-by-side during the pilot.
+  3. Move Web Push (VAPID keys + dispatch) into the hub.
+  4. Serve terminal and chat from the Crewbell node, relayed through the hub.
+  5. Retire `phone-companion/server/` per `phone-companion/docs/retire-server.md`.
+
+### 13.6 Brief Comparison with Similar Models
+
+| Model | What Crewbell Adopts | Where Crewbell Differs |
+|---|---|---|
+| **Tailscale / WireGuard** | Zero-open-port encrypted overlay transport as the easiest multi-machine path. | Tailnet membership is **not** auth—Crewbell still enforces per-device Ed25519/WebCrypto keys, capability scopes, and step-up so a compromised peer on the tailnet cannot control agents. |
+| **Syncthing Device Pairing** | Per-device asymmetric keypair + one-time code / QR approval in the UI + independent per-device revoke. | Star topology (**one hub + outbound-only nodes**) instead of mesh sync, giving one authoritative SQLite Inbox and generation fencer without split-brain merges. |
+| **MCP Remote (Streamable HTTP)** | Canonical `/v1/mcp` tool schema over HTTP so every runtime speaks one protocol. | Agents talk only to their **local node** (never directly across WAN); the node handles local folder enforcement, local outbox buffering, and outbound multiplexed relay to the hub. |
