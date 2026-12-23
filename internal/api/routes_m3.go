@@ -3,8 +3,6 @@ package api
 import (
 	"net/http"
 	"sort"
-
-	"github.com/crewbell/crewbell/internal/webui"
 )
 
 type spaceDigest struct {
@@ -17,7 +15,7 @@ type spaceDigest struct {
 
 func (s *Server) routesM3() {
 	s.mux.HandleFunc("GET /v1/digest", s.handleDigest)
-	s.mux.Handle("GET /", webui.Handler())
+	s.mux.HandleFunc("GET /", s.handleRoot)
 }
 
 func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {

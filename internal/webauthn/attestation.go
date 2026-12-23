@@ -184,8 +184,23 @@ func toInt64(v any) (int64, bool) {
 	return n, ok
 }
 
+const (
+	maxCBORDepth = 16
+	maxCBORBytes = 64 * 1024
+)
+
 // Minimal RFC 8949 CBOR decoder covering WebAuthn attestationObject & COSE_Key structures.
 func cborDecode(data []byte) (any, int, error) {
+	if len(data) > maxCBORBytes {
+		return nil, 0, errors.New("CBOR input exceeds size limit")
+	}
+	return cborDecodeDepth(data, 0)
+}
+
+func cborDecodeDepth(data []byte, depth int) (any, int, error) {
+	if depth > maxCBORDepth {
+		return nil, 0, errors.New("CBOR nesting depth exceeded")
+	}
 	if len(data) == 0 {
 		return nil, 0, errors.New("unexpected end of CBOR data")
 	}
@@ -240,14 +255,14 @@ func cborDecode(data []byte) (any, int, error) {
 		return -1 - int64(v), pos, err
 	case 2: // byte string
 		n, err := readUint()
-		if err != nil || uint64(pos)+n > uint64(len(data)) {
+		if err != nil || n > uint64(len(data)-pos) {
 			return nil, 0, errors.New("truncated CBOR bytes")
 		}
 		out := append([]byte(nil), data[pos:pos+int(n)]...)
 		return out, pos + int(n), nil
 	case 3: // text string
 		n, err := readUint()
-		if err != nil || uint64(pos)+n > uint64(len(data)) {
+		if err != nil || n > uint64(len(data)-pos) {
 			return nil, 0, errors.New("truncated CBOR text")
 		}
 		out := string(data[pos : pos+int(n)])
@@ -257,9 +272,12 @@ func cborDecode(data []byte) (any, int, error) {
 		if err != nil {
 			return nil, 0, err
 		}
-		arr := make([]any, 0, n)
+		if n > uint64(len(data)-pos) {
+			return nil, 0, errors.New("CBOR array length exceeds input")
+		}
+		arr := make([]any, 0, int(n))
 		for i := uint64(0); i < n; i++ {
-			elem, used, err := cborDecode(data[pos:])
+			elem, used, err := cborDecodeDepth(data[pos:], depth+1)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -272,14 +290,22 @@ func cborDecode(data []byte) (any, int, error) {
 		if err != nil {
 			return nil, 0, err
 		}
-		m := make(map[any]any, n)
+		if n > uint64(len(data)-pos)/2 {
+			return nil, 0, errors.New("CBOR map length exceeds input")
+		}
+		m := make(map[any]any, int(n))
 		for i := uint64(0); i < n; i++ {
-			k, usedK, err := cborDecode(data[pos:])
+			k, usedK, err := cborDecodeDepth(data[pos:], depth+1)
 			if err != nil {
 				return nil, 0, err
 			}
+			switch k.(type) {
+			case int64, string:
+			default:
+				return nil, 0, errors.New("unsupported CBOR map key type")
+			}
 			pos += usedK
-			val, usedV, err := cborDecode(data[pos:])
+			val, usedV, err := cborDecodeDepth(data[pos:], depth+1)
 			if err != nil {
 				return nil, 0, err
 			}

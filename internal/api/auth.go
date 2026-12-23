@@ -84,11 +84,17 @@ func (a *AuthGuard) HubKey() string { return a.hubKey }
 func (a *AuthGuard) CheckTransport(w http.ResponseWriter, r *http.Request) bool {
 	isClientAPI := strings.HasPrefix(r.URL.Path, "/v1/client/")
 	isProxyablePath := isClientAPI || r.URL.Path == "/v1/health"
-	if hasProxyHeaders(r) && !isProxyablePath {
-		writeErr(w, http.StatusForbidden, "proxied requests are limited to client API")
-		return false
-	}
-	if !isLocalHost(r.Host) && !(isProxyablePath && a.isAllowedProxyHost(r.Host)) {
+	isProxyableApp := a.configuredAppDir() != "" && isProxiedAppPath(r)
+	if hasProxyHeaders(r) {
+		if !(isProxyablePath || isProxyableApp) {
+			writeErr(w, http.StatusForbidden, "proxied requests are limited to client API and phone app")
+			return false
+		}
+		if !a.isAllowedProxyHost(r.Host) {
+			writeErr(w, http.StatusForbidden, "host not allowed")
+			return false
+		}
+	} else if !isLocalHost(r.Host) && !(isProxyablePath && a.isAllowedProxyHost(r.Host)) {
 		writeErr(w, http.StatusForbidden, "host not allowed")
 		return false
 	}
@@ -237,6 +243,27 @@ func (a *AuthGuard) RedeemOneTimeLink(tok string) (string, bool) {
 		_ = st.CreateOwnerSession(context.Background(), hashSessionToken(sess), sessExp.Unix())
 	}
 	return sess, true
+}
+
+func isProxiedAppPath(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	p := r.URL.Path
+	return !strings.HasPrefix(p, "/v1/") && !strings.HasPrefix(p, "/api/") && !strings.HasPrefix(p, "/auth/")
+}
+
+func (a *AuthGuard) configuredAppDir() string {
+	if env := strings.TrimSpace(os.Getenv("CREWBELL_APP_DIR")); env != "" {
+		return env
+	}
+	a.mu.Lock()
+	st := a.store
+	a.mu.Unlock()
+	if st == nil {
+		return ""
+	}
+	return strings.TrimSpace(st.GetConfig("app_dir", ""))
 }
 
 func hasProxyHeaders(r *http.Request) bool {

@@ -75,6 +75,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"webauthn_rp_id":  strings.TrimSpace(s.store.GetConfig("webauthn_rp_id", "")),
 		"webauthn_origin": strings.TrimSpace(s.store.GetConfig("webauthn_origin", "")),
 		"vapid_subject":   s.configuredVAPIDSubject(),
+		"app_dir":         s.configuredAppDir(),
 	})
 }
 
@@ -91,6 +92,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		WebAuthnRPID   *string                                `json:"webauthn_rp_id"`
 		WebAuthnOrigin *string                                `json:"webauthn_origin"`
 		VAPIDSubject   *string                                `json:"vapid_subject"`
+		AppDir         *string                                `json:"app_dir"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -130,6 +132,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if body.VAPIDSubject != nil {
 		_ = s.store.SetConfig(r.Context(), "vapid_subject", strings.TrimSpace(*body.VAPIDSubject))
 	}
+	if body.AppDir != nil {
+		_ = s.store.SetConfig(r.Context(), "app_dir", strings.TrimSpace(*body.AppDir))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"day_end_cutoff":  s.dayEndCutoff(),
 		"max_live_agents": s.maxLiveAgents(),
@@ -139,6 +144,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		"webauthn_rp_id":  strings.TrimSpace(s.store.GetConfig("webauthn_rp_id", "")),
 		"webauthn_origin": strings.TrimSpace(s.store.GetConfig("webauthn_origin", "")),
 		"vapid_subject":   s.configuredVAPIDSubject(),
+		"app_dir":         s.configuredAppDir(),
 	})
 }
 
