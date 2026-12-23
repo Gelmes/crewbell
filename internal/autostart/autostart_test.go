@@ -10,7 +10,7 @@ func TestAutostartRenderInstallUninstallAllOSes(t *testing.T) {
 		goos string
 		want string
 	}{
-		{"windows", "WScript.Shell"},
+		{"windows", "supervise --port 7900"},
 		{"darwin", "<key>KeepAlive</key><true/>"},
 		{"linux", "Restart=on-failure"},
 	} {

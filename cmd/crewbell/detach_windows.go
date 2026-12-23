@@ -32,6 +32,13 @@ func detachCmdWithBreakaway(cmd *exec.Cmd, breakaway bool) {
 	}
 }
 
+func hideChildWindow(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+	}
+}
+
 // startDetached launches exe in a new process group with no inherited console or stdio,
 // requesting CREATE_BREAKAWAY_FROM_JOB so parent shell/runner job objects do not kill it.
 // If the parent job object forbids breakaway (ERROR_ACCESS_DENIED), it retries without the flag.

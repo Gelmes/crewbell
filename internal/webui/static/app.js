@@ -789,6 +789,8 @@ async function refreshAll(isBackground = false) {
       api('GET', '/v1/devices'),
     ]);
     runtimeModels = (settings && settings.runtime_models) || {};
+    const banner = $('hubOfflineBanner');
+    if (banner) { banner.style.display = 'none'; banner.textContent = ''; }
     $('hubStatus').textContent = `Hub v${status.version} · Live`;
     $('hubMeta').textContent = `${status.agents} agents · ${status.inbox_open} in Inbox`;
     renderInbox(inbox.items || []);
@@ -811,6 +813,11 @@ async function refreshAll(isBackground = false) {
       return;
     }
     $('hubStatus').textContent = 'Hub offline';
+    const banner = $('hubOfflineBanner');
+    if (banner) {
+      banner.style.display = '';
+      banner.textContent = `Crewbell hub is unreachable (${msg || 'connection failed'}). Run "crewbell open" or check hub-stderr.log.`;
+    }
     showToast(msg);
   }
 }

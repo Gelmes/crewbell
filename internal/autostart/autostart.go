@@ -52,13 +52,16 @@ func RenderSpec(o Options) (Spec, error) {
 		for _, a := range args {
 			fmt.Fprintf(&sb, "    <string>%s</string>\n", xmlEscape(a))
 		}
-		sb.WriteString("  </array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n</dict></plist>\n")
+		sb.WriteString("  </array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n")
+		fmt.Fprintf(&sb, "  <key>StandardErrorPath</key><string>%s</string>\n", xmlEscape(filepath.Join(o.DataDir, "hub-stderr.log")))
+		sb.WriteString("</dict></plist>\n")
 		return Spec{Path: p, Content: sb.String()}, nil
 
 	case "windows":
-		// Per-user Windows Startup folder VBScript launches crewbell serve completely hidden (no console flash).
+		// Per-user Windows Startup folder VBScript launches `crewbell supervise` completely hidden
+		// (no console flash) so crashes automatically restart and stderr is captured to hub-stderr.log.
 		p := filepath.Join(home, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "Crewbell.vbs")
-		cmd := fmt.Sprintf(`"%s" serve --port %d --home "%s"`, o.ExePath, o.Port, o.DataDir)
+		cmd := fmt.Sprintf(`"%s" supervise --port %d --home "%s"`, o.ExePath, o.Port, o.DataDir)
 		escaped := strings.ReplaceAll(cmd, `"`, `""`)
 		content := fmt.Sprintf("Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"%s\", 0, False\r\n", escaped)
 		return Spec{Path: p, Content: content}, nil

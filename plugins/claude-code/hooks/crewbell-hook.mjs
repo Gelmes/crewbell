@@ -23,27 +23,43 @@ try {
 const pid = String(process.env.CREWBELL_PROC_PID || process.ppid || process.pid);
 
 async function get(path) {
-  const res = await fetch(baseURL + path, {
-    method: 'GET',
-    headers: {
-      'Authorization': `Bearer ${token}`,
-      'X-Crewbell-PID': pid,
-    },
-  });
-  return { ok: res.ok, status: res.status, data: await res.json().catch(() => ({})) };
+  try {
+    const res = await fetch(baseURL + path, {
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'X-Crewbell-PID': pid,
+      },
+      signal: AbortSignal.timeout(4000),
+    });
+    return { ok: res.ok, status: res.status, unreachable: false, data: await res.json().catch(() => ({})) };
+  } catch (err) {
+    return { ok: false, status: 0, unreachable: true, error: (err && err.message) || String(err), data: {} };
+  }
 }
 
 async function post(path, body) {
-  const res = await fetch(baseURL + path, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`,
-      'X-Crewbell-PID': pid,
-    },
-    body: JSON.stringify(body),
-  });
-  return { ok: res.ok, status: res.status, data: await res.json().catch(() => ({})) };
+  try {
+    const res = await fetch(baseURL + path, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`,
+        'X-Crewbell-PID': pid,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(4000),
+    });
+    return { ok: res.ok, status: res.status, unreachable: false, data: await res.json().catch(() => ({})) };
+  } catch (err) {
+    return { ok: false, status: 0, unreachable: true, error: (err && err.message) || String(err), data: {} };
+  }
+}
+
+function unreachableNotice(errMsg) {
+  const msg = `[Crewbell] Hub unreachable at ${baseURL} (${errMsg || 'connection failed'}). Peer messages and Inbox are offline until the hub is restarted (crewbell open).`;
+  process.stderr.write(msg + '\n');
+  return msg;
 }
 
 function extractFramedIDs(text) {
@@ -56,18 +72,26 @@ function extractFramedIDs(text) {
 async function main() {
   if (event === 'SessionStart') {
     const sections = [];
-    const pack = await get('/v1/agents/context-pack').catch(() => ({ ok: false, data: {} }));
-    if (pack.ok && pack.data.context_pack) {
-      sections.push(pack.data.context_pack);
-    }
-    const pulled = await post('/v1/deliveries/pull', {}).catch(() => ({ ok: false, data: {} }));
-    const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
-    if (msgs.length > 0) {
-      const ids = msgs.map((m) => m.id);
-      // Ack as transport handoff at SessionStart; seen_in_turn is confirmed once the turn runs (MCP call or Stop).
-      await post('/v1/deliveries/ack', { ids, stage: 'transport' }).catch(() => {});
-      const ctx = msgs.map((m) => `[Crewbell] ${m.from_name || m.from_agent_id} · cb:${m.id}\n${m.text}`).join('\n\n');
-      sections.push(`Unread Crewbell messages delivered on session start:\n\n${ctx}`);
+    const pack = await get('/v1/agents/context-pack');
+    if (pack.unreachable) {
+      sections.push(unreachableNotice(pack.error));
+    } else {
+      if (pack.ok && pack.data.context_pack) {
+        sections.push(pack.data.context_pack);
+      }
+      const pulled = await post('/v1/deliveries/pull', {});
+      if (pulled.unreachable) {
+        sections.push(unreachableNotice(pulled.error));
+      } else {
+        const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
+        if (msgs.length > 0) {
+          const ids = msgs.map((m) => m.id);
+          // Ack as transport handoff at SessionStart; seen_in_turn is confirmed once the turn runs (MCP call or Stop).
+          await post('/v1/deliveries/ack', { ids, stage: 'transport' });
+          const ctx = msgs.map((m) => `[Crewbell] ${m.from_name || m.from_agent_id} · cb:${m.id}\n${m.text}`).join('\n\n');
+          sections.push(`Unread Crewbell messages delivered on session start:\n\n${ctx}`);
+        }
+      }
     }
     if (sections.length > 0) {
       process.stdout.write(JSON.stringify({
@@ -85,9 +109,18 @@ async function main() {
   if (event === 'UserPromptSubmit') {
     const ids = extractFramedIDs(input.prompt || input.text || '');
     if (ids.length) {
-      await post('/v1/deliveries/ack', { ids, stage: 'seen_in_turn' }).catch(() => {});
+      await post('/v1/deliveries/ack', { ids, stage: 'seen_in_turn' });
     }
-    const tc = await get('/v1/agents/turn-context').catch(() => ({ ok: false, data: {} }));
+    const tc = await get('/v1/agents/turn-context');
+    if (tc.unreachable) {
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: 'UserPromptSubmit',
+          additionalContext: unreachableNotice(tc.error),
+        },
+      }) + '\n');
+      return;
+    }
     if (tc.ok && tc.data.turn_context) {
       process.stdout.write(JSON.stringify({
         hookSpecificOutput: {
@@ -106,15 +139,20 @@ async function main() {
       await post('/v1/agents/telemetry', {
         session_id: input.session_id || '',
         transcript_path: input.transcript_path || '',
-      }).catch(() => {});
+      });
     }
     // Confirm any transport-acked deliveries from the turn that just ended before pulling new ones.
-    const pulled = await post('/v1/deliveries/pull', { confirm_transport: true }).catch(() => ({ ok: false, data: {} }));
+    const pulled = await post('/v1/deliveries/pull', { confirm_transport: true });
+    if (pulled.unreachable) {
+      unreachableNotice(pulled.error);
+      process.stdout.write('{}\n');
+      return;
+    }
     const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
     if (msgs.length > 0) {
       const ids = msgs.map((m) => m.id);
       // Ack only as transport-level handoff at Stop; seen_in_turn is confirmed inside the next turn (UserPromptSubmit).
-      await post('/v1/deliveries/ack', { ids, stage: 'transport' }).catch(() => {});
+      await post('/v1/deliveries/ack', { ids, stage: 'transport' });
       const reason = msgs.map((m) => `[Crewbell] ${m.from_name || m.from_agent_id} · cb:${m.id}\n${m.text}`).join('\n\n');
       process.stdout.write(JSON.stringify({ decision: 'block', reason }) + '\n');
       return;
@@ -126,4 +164,7 @@ async function main() {
   process.stdout.write('{}\n');
 }
 
-main().catch(() => process.stdout.write('{}\n'));
+main().catch((err) => {
+  process.stderr.write(`[Crewbell] hook error: ${(err && err.message) || err}\n`);
+  process.stdout.write('{}\n');
+});

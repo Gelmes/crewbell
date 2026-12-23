@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -43,6 +44,8 @@ func main() {
 		fmt.Printf("crewbell %s (protocol v%d)\n", version.BuildID(), version.ProtocolVersion)
 	case "serve":
 		runServe(args)
+	case "supervise":
+		runSupervise(args)
 	case "mcp":
 		runMCP(args)
 	case "status":
@@ -70,7 +73,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|open|web|pair|stop|restart|autostart|import|mcp|exec|hook|status|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|supervise|open|web|pair|stop|restart|autostart|import|mcp|exec|hook|status|version> [flags]")
 }
 
 func defaultHome() string {
@@ -90,26 +93,21 @@ func runServe(args []string) {
 	home := fs.String("home", defaultHome(), "data directory (default ~/.crewbell)")
 	_ = fs.Parse(args)
 
-	hubLock, err := lifecycle.AcquireHubLock(*home, *port)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "crewbell: %v\n", err)
-		os.Exit(1)
-	}
-	defer hubLock.Release()
-
-	st, err := store.Open(filepath.Join(*home, "crewbell.db"))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "crewbell: open store: %v\n", err)
-		os.Exit(1)
-	}
-	defer st.Close()
-
 	log, err := events.Open(*home)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crewbell: open event log: %v\n", err)
 		os.Exit(1)
 	}
 	defer log.Close()
+
+	hubLock, err := lifecycle.AcquireHubLock(*home, *port)
+	if err != nil {
+		log.Error("hub.fatal", "reason", "lock_failed", "error", err.Error(), "pid", os.Getpid())
+		fmt.Fprintf(os.Stderr, "crewbell: %v\n", err)
+		_ = log.Close()
+		os.Exit(1)
+	}
+	defer hubLock.Release()
 
 	if hubLock.Reclaimed != nil {
 		log.Warn("hub.stale_lock_reclaimed",
@@ -122,16 +120,29 @@ func runServe(args []string) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Error("hub.fatal", "reason", "panic", "error", fmt.Sprint(r), "pid", os.Getpid())
+			fmt.Fprintf(os.Stderr, "crewbell: fatal panic: %v\n%s\n", r, debug.Stack())
 			_ = log.Close()
 			_ = hubLock.Release()
-			fmt.Fprintf(os.Stderr, "crewbell: fatal panic: %v\n", r)
 			os.Exit(1)
 		}
 	}()
 
+	st, err := store.Open(filepath.Join(*home, "crewbell.db"))
+	if err != nil {
+		log.Error("hub.fatal", "reason", "store_open_failed", "error", err.Error(), "pid", os.Getpid())
+		fmt.Fprintf(os.Stderr, "crewbell: open store: %v\n", err)
+		_ = log.Close()
+		_ = hubLock.Release()
+		os.Exit(1)
+	}
+	defer st.Close()
+
 	hubKey, err := api.LoadOrCreateHubKey(*home)
 	if err != nil {
+		log.Error("hub.fatal", "reason", "hub_key_failed", "error", err.Error(), "pid", os.Getpid())
 		fmt.Fprintf(os.Stderr, "crewbell: hub key: %v\n", err)
+		_ = log.Close()
+		_ = hubLock.Release()
 		os.Exit(1)
 	}
 
@@ -168,7 +179,7 @@ func runServe(args []string) {
 		_ = srv.Shutdown(shCtx)
 	}()
 
-	log.Info("hub.start", "addr", addr, "version", version.Version, "build", version.BuildID(), "pid", os.Getpid())
+	log.Info("hub.start", "addr", addr, "version", version.Version, "build", version.BuildID(), "pid", os.Getpid(), "supervised", os.Getenv("CREWBELL_SUPERVISED") == "1")
 	fmt.Printf("crewbell %s listening on http://%s (home: %s)\n", version.BuildID(), addr, *home)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Error("hub.fatal", "reason", "listen_error", "addr", addr, "error", err.Error(), "pid", os.Getpid())
@@ -340,7 +351,7 @@ func runOpen(args []string) {
 			return err
 		},
 		StartHub: func() error {
-			return startDetached(exe, "serve", "--port", fmt.Sprint(*port), "--home", *home)
+			return startDetached(exe, "supervise", "--port", fmt.Sprint(*port), "--home", *home)
 		},
 		MintLoginURL: func() (string, error) {
 			k, err := api.LoadOrCreateHubKey(*home)
@@ -413,7 +424,7 @@ func runRestart(args []string) {
 		BaseURL: fmt.Sprintf("http://127.0.0.1:%d", *port),
 		HubKey:  hubKey,
 		StartHub: func() error {
-			return startDetached(exe, "serve", "--port", fmt.Sprint(*port), "--home", *home)
+			return startDetached(exe, "supervise", "--port", fmt.Sprint(*port), "--home", *home)
 		},
 	})
 	if err != nil {
@@ -567,10 +578,10 @@ func runHook(args []string) {
 	}
 	event := args[0]
 	pid := crewbellPID()
-	call := func(path, body string) []byte {
+	call := func(path, body string) ([]byte, error) {
 		req, err := http.NewRequest(http.MethodPost, baseURL+path, bytes.NewBufferString(body))
 		if err != nil {
-			return nil
+			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+tok)
@@ -578,29 +589,34 @@ func runHook(args []string) {
 		c := &http.Client{Timeout: 4 * time.Second}
 		resp, err := c.Do(req)
 		if err != nil {
-			return nil
+			return nil, err
 		}
 		defer resp.Body.Close()
 		var buf bytes.Buffer
 		_, _ = buf.ReadFrom(resp.Body)
-		return buf.Bytes()
+		return buf.Bytes(), nil
 	}
-	get := func(path string) []byte {
+	get := func(path string) ([]byte, error) {
 		req, err := http.NewRequest(http.MethodGet, baseURL+path, nil)
 		if err != nil {
-			return nil
+			return nil, err
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("X-Crewbell-PID", pid)
 		c := &http.Client{Timeout: 4 * time.Second}
 		resp, err := c.Do(req)
 		if err != nil {
-			return nil
+			return nil, err
 		}
 		defer resp.Body.Close()
 		var buf bytes.Buffer
 		_, _ = buf.ReadFrom(resp.Body)
-		return buf.Bytes()
+		return buf.Bytes(), nil
+	}
+	unreachableMsg := func(err error) string {
+		msg := fmt.Sprintf("[Crewbell] Hub unreachable at %s (%v). Peer messages and Inbox are offline until the hub is restarted (crewbell open).", baseURL, err)
+		fmt.Fprintln(os.Stderr, msg)
+		return msg
 	}
 	switch event {
 	case "PreToolUse":
@@ -619,10 +635,20 @@ func runHook(args []string) {
 		if json.Unmarshal(stdinBytes, &in) == nil {
 			if ids := extractFramedIDs(in.LastUserInput); len(ids) > 0 {
 				ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "seen_in_turn"})
-				call("/v1/deliveries/ack", string(ackBody))
+				_, _ = call("/v1/deliveries/ack", string(ackBody))
 			}
 		}
-		if rawTC := get("/v1/agents/turn-context"); len(rawTC) > 0 {
+		rawTC, err := get("/v1/agents/turn-context")
+		if err != nil {
+			out, _ := json.Marshal(map[string]any{
+				"injectSteps": []map[string]any{
+					{"systemMessage": map[string]any{"systemMessage": unreachableMsg(err)}},
+				},
+			})
+			fmt.Println(string(out))
+			return
+		}
+		if len(rawTC) > 0 {
 			var tc struct {
 				TurnContext string `json:"turn_context"`
 			}
@@ -639,33 +665,42 @@ func runHook(args []string) {
 		fmt.Println("{}")
 	case "SessionStart":
 		var sections []string
-		if rawPack := get("/v1/agents/context-pack"); len(rawPack) > 0 {
-			var pack struct {
-				ContextPack string `json:"context_pack"`
+		rawPack, err := get("/v1/agents/context-pack")
+		if err != nil {
+			sections = append(sections, unreachableMsg(err))
+		} else {
+			if len(rawPack) > 0 {
+				var pack struct {
+					ContextPack string `json:"context_pack"`
+				}
+				if json.Unmarshal(rawPack, &pack) == nil && strings.TrimSpace(pack.ContextPack) != "" {
+					sections = append(sections, strings.TrimSpace(pack.ContextPack))
+				}
 			}
-			if json.Unmarshal(rawPack, &pack) == nil && strings.TrimSpace(pack.ContextPack) != "" {
-				sections = append(sections, strings.TrimSpace(pack.ContextPack))
+			raw, pullErr := call("/v1/deliveries/pull", `{}`)
+			if pullErr != nil {
+				sections = append(sections, unreachableMsg(pullErr))
+			} else {
+				var pulled struct {
+					Messages []struct {
+						ID       string `json:"id"`
+						FromName string `json:"from_name"`
+						Text     string `json:"text"`
+					} `json:"messages"`
+				}
+				if json.Unmarshal(raw, &pulled) == nil && len(pulled.Messages) > 0 {
+					var ids []string
+					var parts []string
+					for _, m := range pulled.Messages {
+						ids = append(ids, m.ID)
+						parts = append(parts, fmt.Sprintf("[Crewbell] %s · cb:%s\n%s", m.FromName, m.ID, m.Text))
+					}
+					// Ack as transport handoff at SessionStart; seen_in_turn is confirmed once the turn runs (MCP call or Stop).
+					ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "transport"})
+					_, _ = call("/v1/deliveries/ack", string(ackBody))
+					sections = append(sections, "Unread Crewbell messages delivered on session start:\n\n"+strings.Join(parts, "\n\n"))
+				}
 			}
-		}
-		raw := call("/v1/deliveries/pull", `{}`)
-		var pulled struct {
-			Messages []struct {
-				ID       string `json:"id"`
-				FromName string `json:"from_name"`
-				Text     string `json:"text"`
-			} `json:"messages"`
-		}
-		if json.Unmarshal(raw, &pulled) == nil && len(pulled.Messages) > 0 {
-			var ids []string
-			var parts []string
-			for _, m := range pulled.Messages {
-				ids = append(ids, m.ID)
-				parts = append(parts, fmt.Sprintf("[Crewbell] %s · cb:%s\n%s", m.FromName, m.ID, m.Text))
-			}
-			// Ack as transport handoff at SessionStart; seen_in_turn is confirmed once the turn runs (MCP call or Stop).
-			ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "transport"})
-			call("/v1/deliveries/ack", string(ackBody))
-			sections = append(sections, "Unread Crewbell messages delivered on session start:\n\n"+strings.Join(parts, "\n\n"))
 		}
 		if len(sections) > 0 {
 			out, _ := json.Marshal(map[string]any{
@@ -689,11 +724,16 @@ func runHook(args []string) {
 					"session_id":      in.ConversationID,
 					"transcript_path": in.TranscriptPath,
 				})
-				call("/v1/agents/telemetry", string(tel))
+				_, _ = call("/v1/agents/telemetry", string(tel))
 			}
 		}
 		// Confirm any transport-acked deliveries from the turn that just ended before pulling new ones.
-		raw := call("/v1/deliveries/pull", `{"confirm_transport":true}`)
+		raw, err := call("/v1/deliveries/pull", `{"confirm_transport":true}`)
+		if err != nil {
+			unreachableMsg(err)
+			fmt.Println("{}")
+			return
+		}
 		var pulled struct {
 			Messages []struct {
 				ID       string `json:"id"`
@@ -710,7 +750,7 @@ func runHook(args []string) {
 			}
 			// Ack only as transport handoff at Stop; seen_in_turn is confirmed inside the turn (e.g. PreInvocation / MCP).
 			ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "transport"})
-			call("/v1/deliveries/ack", string(ackBody))
+			_, _ = call("/v1/deliveries/ack", string(ackBody))
 			out, _ := json.Marshal(map[string]any{"decision": "continue", "reason": strings.Join(parts, "\n\n")})
 			fmt.Println(string(out))
 			return
