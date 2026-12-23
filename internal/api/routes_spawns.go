@@ -16,14 +16,15 @@ import (
 )
 
 type spawnPayload struct {
-	Dir     string `json:"dir"`
-	Purpose string `json:"purpose"`
-	Space   string `json:"space"`
-	Name    string `json:"name"`
-	Role    string `json:"role"`
-	CLIKind string `json:"cli_kind"`
-	Worker  bool   `json:"worker"`
-	By      string `json:"by"`
+	Dir      string `json:"dir"`
+	Purpose  string `json:"purpose"`
+	Space    string `json:"space"`
+	Name     string `json:"name"`
+	Role     string `json:"role"`
+	CLIKind  string `json:"cli_kind"`
+	ResumeID string `json:"resume_id,omitempty"`
+	Worker   bool   `json:"worker"`
+	By       string `json:"by"`
 }
 
 func (s *Server) routesSpawns() {
@@ -181,6 +182,7 @@ func (s *Server) maybeLaunchApprovedSpawn(ctx context.Context, item store.InboxI
 		Token:      launch.Token,
 		BaseURL:    s.baseURL,
 		CrewbellEx: exe,
+		ResumeID:   p.ResumeID,
 	})
 	if err != nil {
 		return nil, err

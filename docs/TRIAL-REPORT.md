@@ -91,3 +91,14 @@ Running against real `hc`, `claude`, and `agy` immediately surfaced and resolved
 
 - `go vet ./...` and `go test -count=1 ./...` — **PASS (12/12 packages green)**
 - `node --check plugins/claude-code/hooks/crewbell-hook.mjs` — **PASS**
+
+---
+
+## 6. Single-Agent Live Pilot Notes (`linc-neon`, Port `7900`)
+
+**Pilot setup:** Moved `linc-neon` (`agy`, `Peerlink Next`) onto Crewbell (`127.0.0.1:7900`, `--home ~/.crewbell`) with workspace-scoped `.agents/plugins/crewbell/` (zero global `~/.gemini` edits, live `peerlink` on `:7899` untouched, autostart disabled, resuming conversation `193413c8-3a27-402e-b02d-a4c92c905a9b` with zero duplicate sessions).
+
+### Pilot Finding — `peerlink` ↔ `Crewbell` Bridge Gap During Mixed Migration
+- During a gradual migration where 1–2 pilot agents run on Crewbell while the rest of the team (including leads like Ken Johnson and Peers Morgan) stays on legacy `peerlink`, there is **no direct message bus link between Crewbell and `peerlink`**:
+  - Peer leads on `peerlink` must reach the Crewbell pilot agent via `hc send <terminal_id>` (and the owner via the Crewbell Inbox), rather than `peerlink`'s `send_message`.
+  - **Takeaway for cutover planning:** Either (1) build a thin optional `peerlink ↔ Crewbell` bridge extension (using `/v1/events` + `/v1/messages`) for mixed-fleet transitions, or (2) migrate an entire space/team together (starting with the space lead) once the single-agent pilot is validated.

@@ -21,6 +21,7 @@ hub.key
 secrets.json
 events.log*
 trial/real/home/
+.agents/
 
 # OS & editor junk
 .DS_Store
