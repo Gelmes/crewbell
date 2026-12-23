@@ -190,6 +190,13 @@ func (s *Server) handlePullDeliveries(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	var body struct {
+		ConfirmTransport bool `json:"confirm_transport"`
+	}
+	_ = readJSON(r, &body)
+	if body.ConfirmTransport {
+		_ = s.broker.ConfirmTransportSeen(r.Context(), l.AgentID)
+	}
 	msgs, err := s.broker.PullDue(r.Context(), l.AgentID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

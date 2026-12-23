@@ -94,7 +94,49 @@ func TestAuditedCloseThreadOnUserInboxItem(t *testing.T) {
 		t.Fatalf("audited close failed: %v %v", closed, err)
 	}
 	fyis, _ := st.ListInbox("open")
-	if len(fyis) != 1 || fyis[0].Kind != "fyi" {
-		t.Fatalf("expected 1 open audited FYI in inbox, got %+v", fyis)
+	if len(fyis) != 1 || fyis[0].Kind != "fyi" || fyis[0].Space != "acme" {
+		t.Fatalf("expected 1 open audited FYI in space acme, got %+v", fyis)
+	}
+}
+
+func TestConfirmTransportSeenAndInboxSpaceInheritance(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	a1, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "api", Space: "trial"})
+	a2, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "web", Space: "trial"})
+	log, _ := events.Open("")
+	b := NewBroker(st, log)
+
+	// Inbox question inherits sender's space ("trial"), not "default".
+	_, err = b.Send(ctx, Message{FromAgentID: a1.ID, FromName: "api", ToKind: "user", ToRef: "user", Text: "Deploy?", ExpectsReply: true, Options: []string{"Yes", "No"}})
+	if err != nil {
+		t.Fatalf("send question: %v", err)
+	}
+	items, _ := st.ListInbox("open")
+	if len(items) != 1 || items[0].Space != "trial" {
+		t.Fatalf("expected inbox item in space trial, got %+v", items)
+	}
+
+	// Stop/SessionStart transport ack -> ConfirmTransportSeen promotes to seen_in_turn so it never requeues.
+	m, _ := b.Send(ctx, Message{FromAgentID: a1.ID, FromName: "api", ToKind: "agent", ToRef: a2.ID, Text: "Ping", Wake: true})
+	due, _ := b.PullDue(ctx, a2.ID)
+	if len(due) != 1 {
+		t.Fatalf("expected 1 due msg, got %d", len(due))
+	}
+	if err := b.Ack(ctx, a2.ID, []string{m.ID}, "transport", nil); err != nil {
+		t.Fatalf("ack transport: %v", err)
+	}
+	if err := b.ConfirmTransportSeen(ctx, a2.ID); err != nil {
+		t.Fatalf("confirm transport seen: %v", err)
+	}
+	// Even if retry timer were reset, seen_in_turn must never be returned by PullDue again.
+	dueAfter, _ := b.PullDue(ctx, a2.ID)
+	if len(dueAfter) != 0 {
+		t.Fatalf("expected 0 due msgs after ConfirmTransportSeen, got %d", len(dueAfter))
 	}
 }

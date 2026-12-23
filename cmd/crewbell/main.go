@@ -527,8 +527,13 @@ func runHook(args []string) {
 	}
 	switch event {
 	case "PreToolUse":
-		// Auto-allow Crewbell's own MCP tools without nagging the user.
-		fmt.Println(`{"decision":"allow"}`)
+		// Auto-allow Crewbell's own MCP tools without nagging the user, never auto-allowing unrelated MCP servers.
+		stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 512*1024))
+		if shouldAutoAllowCrewbellTool(stdinBytes) {
+			fmt.Println(`{"decision":"allow"}`)
+		} else {
+			fmt.Println("{}")
+		}
 	case "PreInvocation":
 		stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 512*1024))
 		var in struct {
@@ -557,7 +562,8 @@ func runHook(args []string) {
 				ids = append(ids, m.ID)
 				parts = append(parts, fmt.Sprintf("[Crewbell] %s · cb:%s\n%s", m.FromName, m.ID, m.Text))
 			}
-			ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "seen_in_turn"})
+			// Ack as transport handoff at SessionStart; seen_in_turn is confirmed once the turn runs (MCP call or Stop).
+			ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "transport"})
 			call("/v1/deliveries/ack", string(ackBody))
 			out, _ := json.Marshal(map[string]any{
 				"injectSteps": []map[string]any{
@@ -569,7 +575,8 @@ func runHook(args []string) {
 		}
 		fmt.Println("{}")
 	case "Stop":
-		raw := call("/v1/deliveries/pull", `{}`)
+		// Confirm any transport-acked deliveries from the turn that just ended before pulling new ones.
+		raw := call("/v1/deliveries/pull", `{"confirm_transport":true}`)
 		var pulled struct {
 			Messages []struct {
 				ID       string `json:"id"`
@@ -595,4 +602,28 @@ func runHook(args []string) {
 	default:
 		fmt.Println("{}")
 	}
+}
+
+func shouldAutoAllowCrewbellTool(stdinBytes []byte) bool {
+	if len(bytes.TrimSpace(stdinBytes)) == 0 {
+		return true
+	}
+	var in struct {
+		ToolCall struct {
+			Name string         `json:"name"`
+			Args map[string]any `json:"args"`
+		} `json:"toolCall"`
+	}
+	if json.Unmarshal(stdinBytes, &in) != nil {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSpace(in.ToolCall.Name))
+	if strings.HasPrefix(name, "mcp_crewbell_") {
+		return true
+	}
+	if name == "call_mcp_tool" {
+		srv := strings.ToLower(strings.TrimSpace(fmt.Sprint(in.ToolCall.Args["ServerName"])))
+		return srv == "crewbell" || strings.HasPrefix(srv, "crewbell_")
+	}
+	return false
 }

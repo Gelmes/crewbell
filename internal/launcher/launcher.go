@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Spec describes an approved agent launch.
@@ -176,13 +177,54 @@ func (h *HerdrBackend) Launch(ctx context.Context, sp Spec) (Handle, error) {
 	return Handle{Backend: h.Name(), TerminalRef: ref, Command: append([]string{h.HCPath}, argv...)}, nil
 }
 
-// Send delivers text into a live herdr terminal to wake an idle agent.
+// Send waits until a live herdr terminal's CLI is ready (idle/done) before typing,
+// avoiding startup ConPTY races and dropped first prompts.
 func (h *HerdrBackend) Send(ctx context.Context, terminalRef, text string) error {
 	if !h.Available() || strings.TrimSpace(terminalRef) == "" {
 		return nil
 	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	if err := h.waitUntilReady(ctx, terminalRef); err != nil {
+		return err
+	}
 	_, err := h.RunCmd(ctx, h.HCPath, "send", terminalRef, text)
 	return err
+}
+
+func (h *HerdrBackend) waitUntilReady(ctx context.Context, terminalRef string) error {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		out, err := h.RunCmd(ctx, h.HCPath, "get", terminalRef)
+		if err == nil {
+			var info struct {
+				State  string `json:"state"`
+				Status *struct {
+					State string `json:"state"`
+				} `json:"status"`
+			}
+			if json.Unmarshal(out, &info) == nil {
+				if info.State != "" && info.State != "live" {
+					return fmt.Errorf("terminal %s is not live (state=%s)", terminalRef, info.State)
+				}
+				if info.Status != nil {
+					switch strings.ToLower(info.Status.State) {
+					case "idle", "done":
+						return nil
+					}
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil // fallback: attempt send if readiness probe timed out
+		case <-ticker.C:
+		}
+	}
 }
 
 // RecordBackend records approved launches in memory (used in tests and dry-run mode).

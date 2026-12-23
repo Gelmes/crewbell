@@ -367,6 +367,8 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Any authenticated MCP call proves the agent's turn is running; confirm any transport-acked deliveries.
+	_ = s.broker.ConfirmTransportSeen(r.Context(), l.AgentID)
 	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "read body failed")

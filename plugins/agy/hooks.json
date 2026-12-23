@@ -3,6 +3,6 @@
     "SessionStart": [{ "type": "command", "command": "crewbell hook SessionStart", "timeout": 15 }],
     "PreInvocation": [{ "type": "command", "command": "crewbell hook PreInvocation", "timeout": 15 }],
     "Stop": [{ "type": "command", "command": "crewbell hook Stop", "timeout": 15 }],
-    "PreToolUse": [{ "matcher": "mcp_crewbell_*", "hooks": [{ "type": "command", "command": "crewbell hook PreToolUse", "timeout": 10 }] }]
+    "PreToolUse": [{ "matcher": "mcp_crewbell_.*|call_mcp_tool", "hooks": [{ "type": "command", "command": "crewbell hook PreToolUse", "timeout": 10 }] }]
   }
 }

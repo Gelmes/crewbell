@@ -48,7 +48,8 @@ async function main() {
     const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
     if (msgs.length > 0) {
       const ids = msgs.map((m) => m.id);
-      await post('/v1/deliveries/ack', { ids, stage: 'seen_in_turn' }).catch(() => {});
+      // Ack as transport handoff at SessionStart; seen_in_turn is confirmed once the turn runs (MCP call or Stop).
+      await post('/v1/deliveries/ack', { ids, stage: 'transport' }).catch(() => {});
       const ctx = msgs.map((m) => `[Crewbell] ${m.from_name || m.from_agent_id} · cb:${m.id}\n${m.text}`).join('\n\n');
       process.stdout.write(JSON.stringify({
         hookSpecificOutput: {
@@ -72,7 +73,8 @@ async function main() {
   }
 
   if (event === 'Stop') {
-    const pulled = await post('/v1/deliveries/pull', {}).catch(() => ({ ok: false, data: {} }));
+    // Confirm any transport-acked deliveries from the turn that just ended before pulling new ones.
+    const pulled = await post('/v1/deliveries/pull', { confirm_transport: true }).catch(() => ({ ok: false, data: {} }));
     const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
     if (msgs.length > 0) {
       const ids = msgs.map((m) => m.id);

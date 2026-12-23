@@ -197,9 +197,16 @@ func (b *Broker) Send(ctx context.Context, msg Message) (Message, error) {
 		} else if msg.ExpectsReply {
 			kind = "question"
 		}
+		space := "default"
+		if msg.FromAgentID != "" && msg.FromAgentID != "user" {
+			if a, err := b.store.GetAgent(msg.FromAgentID); err == nil && a.Space != "" {
+				space = a.Space
+			}
+		}
 		_, _ = b.store.CreateInboxItem(ctx, store.InboxItem{
 			Kind:         kind,
 			AgentID:      msg.FromAgentID,
+			Space:        space,
 			RefID:        msg.ID,
 			Title:        firstLine(msg.Text, 120),
 			Body:         msg.Text,
@@ -333,6 +340,26 @@ func (b *Broker) Ack(ctx context.Context, agentID string, msgIDs []string, stage
 	})
 }
 
+// ConfirmTransportSeen promotes any delivered_transport deliveries for agentID to seen_in_turn.
+// Called when the agent proves its turn actually ran (e.g. an authenticated MCP call or the next Stop hook),
+// preventing duplicate requeues for Stop-block or SessionStart continuations that don't fire UserPromptSubmit.
+func (b *Broker) ConfirmTransportSeen(ctx context.Context, agentID string) error {
+	if agentID == "" {
+		return nil
+	}
+	now := time.Now().Unix()
+	return b.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`
+			UPDATE deliveries
+			SET state = 'seen_in_turn',
+			    seen_at = CASE WHEN seen_at = 0 THEN ? ELSE seen_at END,
+			    acked_at = CASE WHEN acked_at = 0 THEN ? ELSE acked_at END
+			WHERE target_agent_id = ? AND state = 'delivered_transport'`,
+			now, now, agentID)
+		return err
+	})
+}
+
 // CloseThreads marks messages handled. Closing an unanswered user Inbox item requires a reason
 // and automatically posts a 1-line audited FYI notice to the user's Inbox.
 func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []string, reason string) ([]string, error) {
@@ -368,14 +395,21 @@ func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []stri
 	if err != nil {
 		return nil, err
 	}
-	for _, mid := range userNotices {
-		_, _ = b.store.CreateInboxItem(ctx, store.InboxItem{
-			Kind:    "fyi",
-			AgentID: agentID,
-			RefID:   mid,
-			Title:   fmt.Sprintf("Dropped %s: %s", mid, reason),
-			Body:    fmt.Sprintf("Agent %s closed unanswered Inbox item %s (%s).", agentID, mid, reason),
-		})
+	if len(userNotices) > 0 {
+		space := "default"
+		if a, err := b.store.GetAgent(agentID); err == nil && a.Space != "" {
+			space = a.Space
+		}
+		for _, mid := range userNotices {
+			_, _ = b.store.CreateInboxItem(ctx, store.InboxItem{
+				Kind:    "fyi",
+				AgentID: agentID,
+				Space:   space,
+				RefID:   mid,
+				Title:   fmt.Sprintf("Dropped %s: %s", mid, reason),
+				Body:    fmt.Sprintf("Agent %s closed unanswered Inbox item %s (%s).", agentID, mid, reason),
+			})
+		}
 	}
 	return closed, nil
 }

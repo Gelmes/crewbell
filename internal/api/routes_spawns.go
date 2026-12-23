@@ -62,7 +62,7 @@ func (s *Server) SetLauncher(b launcher.Backend, baseURL string) {
 				from = msg.FromAgentID
 			}
 			framed := fmt.Sprintf("[Crewbell] %s · cb:%s\n%s", from, msg.ID, msg.Text)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
 			if err := waker.Send(ctx, ref, framed); err != nil {
 				s.log.Info("wake.error", "agent", agentID, "terminal", ref, "err", err.Error())

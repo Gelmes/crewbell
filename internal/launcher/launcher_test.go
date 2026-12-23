@@ -44,3 +44,31 @@ func TestHerdrBuildArgvClaudeAndAgy(t *testing.T) {
 		t.Fatalf("unexpected agy command: %s", cmdStr)
 	}
 }
+
+func TestHerdrSendWaitsUntilIdle(t *testing.T) {
+	polls := 0
+	sent := false
+	h := &HerdrBackend{
+		HCPath: "/bin/hc",
+		RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "get" {
+				polls++
+				if polls < 2 {
+					return []byte(`{"state":"live","status":{"state":"working"}}`), nil
+				}
+				return []byte(`{"state":"live","status":{"state":"idle"}}`), nil
+			}
+			if len(args) >= 3 && args[0] == "send" {
+				sent = true
+				return []byte(`{"started":true}`), nil
+			}
+			return nil, nil
+		},
+	}
+	if err := h.Send(context.Background(), "t99", "hello"); err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+	if polls != 2 || !sent {
+		t.Fatalf("expected 2 readiness polls before send, got polls=%d sent=%v", polls, sent)
+	}
+}
