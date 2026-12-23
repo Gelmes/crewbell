@@ -800,7 +800,7 @@ async function refreshAll(isBackground = false) {
     renderWorkflows(wfs.workflows || [], wfRuns.runs || [], isBackground);
     renderOrgChart((org && org.spaces) || []);
     renderCost(cost || {});
-    if (window.CrewbellDevices) window.CrewbellDevices.renderDevices(devices || {}, isBackground);
+    if (window.CrewbellDevices) window.CrewbellDevices.renderDevices(devices || {}, settings || {}, isBackground);
     renderSetup(rules.rules || [], settings || {}, isBackground);
   } catch (e) {
     const msg = String((e && e.message) || e || '');

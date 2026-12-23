@@ -70,6 +70,10 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"day_end_cutoff":  s.dayEndCutoff(),
 		"max_live_agents": s.maxLiveAgents(),
 		"runtime_models":  ondemand.LoadRuntimeModels(s.store, s.homeDir),
+		"pair_base_url":   s.configuredPairBaseURL(),
+		"client_origins":  strings.TrimSpace(s.store.GetConfig("client_origins", "")),
+		"webauthn_rp_id":  strings.TrimSpace(s.store.GetConfig("webauthn_rp_id", "")),
+		"webauthn_origin": strings.TrimSpace(s.store.GetConfig("webauthn_origin", "")),
 	})
 }
 
@@ -78,9 +82,13 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		DayEndCutoff  *string                                `json:"day_end_cutoff"`
-		MaxLiveAgents *int                                   `json:"max_live_agents"`
-		RuntimeModels map[string]ondemand.RuntimeModelCatalog `json:"runtime_models"`
+		DayEndCutoff   *string                                `json:"day_end_cutoff"`
+		MaxLiveAgents  *int                                   `json:"max_live_agents"`
+		RuntimeModels  map[string]ondemand.RuntimeModelCatalog `json:"runtime_models"`
+		PairBaseURL    *string                                `json:"pair_base_url"`
+		ClientOrigins  *string                                `json:"client_origins"`
+		WebAuthnRPID   *string                                `json:"webauthn_rp_id"`
+		WebAuthnOrigin *string                                `json:"webauthn_origin"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -105,10 +113,26 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			_ = s.store.SetConfig(r.Context(), "runtime_models_json", string(raw))
 		}
 	}
+	if body.PairBaseURL != nil {
+		_ = s.store.SetConfig(r.Context(), "pair_base_url", strings.TrimRight(strings.TrimSpace(*body.PairBaseURL), "/"))
+	}
+	if body.ClientOrigins != nil {
+		_ = s.store.SetConfig(r.Context(), "client_origins", strings.TrimSpace(*body.ClientOrigins))
+	}
+	if body.WebAuthnRPID != nil {
+		_ = s.store.SetConfig(r.Context(), "webauthn_rp_id", strings.TrimSpace(*body.WebAuthnRPID))
+	}
+	if body.WebAuthnOrigin != nil {
+		_ = s.store.SetConfig(r.Context(), "webauthn_origin", strings.TrimRight(strings.TrimSpace(*body.WebAuthnOrigin), "/"))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"day_end_cutoff":  s.dayEndCutoff(),
 		"max_live_agents": s.maxLiveAgents(),
 		"runtime_models":  ondemand.LoadRuntimeModels(s.store, s.homeDir),
+		"pair_base_url":   s.configuredPairBaseURL(),
+		"client_origins":  strings.TrimSpace(s.store.GetConfig("client_origins", "")),
+		"webauthn_rp_id":  strings.TrimSpace(s.store.GetConfig("webauthn_rp_id", "")),
+		"webauthn_origin": strings.TrimSpace(s.store.GetConfig("webauthn_origin", "")),
 	})
 }
 

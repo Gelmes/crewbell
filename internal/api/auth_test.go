@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/crewbell/crewbell/internal/events"
@@ -244,5 +245,27 @@ func TestTailscaleProxyHostAllowedOnClientRoutesOnly(t *testing.T) {
 	srv.ServeHTTP(wClient, rClient)
 	if wClient.Code != http.StatusOK {
 		t.Fatalf("expected 200 on proxied /v1/health, got %d (%s)", wClient.Code, wClient.Body.String())
+	}
+
+	// Config-driven CORS origin on /v1/client/* (preflight + SSE headers)
+	_ = st.SetConfig(rClient.Context(), "client_origins", "https://example.github.io")
+	pre := httptest.NewRequest(http.MethodOptions, "https://hub.tail0000.ts.net:7902/v1/client/events", nil)
+	pre.Host = "hub.tail0000.ts.net:7902"
+	pre.Header.Set("Origin", "https://example.github.io")
+	wPre := httptest.NewRecorder()
+	srv.ServeHTTP(wPre, pre)
+	if wPre.Code != http.StatusNoContent ||
+		wPre.Header().Get("Access-Control-Allow-Origin") != "https://example.github.io" ||
+		!strings.Contains(wPre.Header().Get("Access-Control-Allow-Headers"), "Last-Event-ID") {
+		t.Fatalf("expected 204 CORS preflight with Last-Event-ID, got %d hdr=%v", wPre.Code, wPre.Header())
+	}
+
+	badOrig := httptest.NewRequest(http.MethodOptions, "https://hub.tail0000.ts.net:7902/v1/client/events", nil)
+	badOrig.Host = "hub.tail0000.ts.net:7902"
+	badOrig.Header.Set("Origin", "https://untrusted.example")
+	wBad := httptest.NewRecorder()
+	srv.ServeHTTP(wBad, badOrig)
+	if wBad.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unconfigured CORS origin, got %d", wBad.Code)
 	}
 }

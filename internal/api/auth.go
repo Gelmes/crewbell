@@ -94,19 +94,20 @@ func (a *AuthGuard) CheckTransport(w http.ResponseWriter, r *http.Request) bool 
 	}
 	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
 		u, err := url.Parse(orig)
-		allowed := err == nil && (isLocalHost(u.Host) || (isClientAPI && isAllowedClientOrigin(orig)))
+		allowed := err == nil && (isLocalHost(u.Host) || (isProxyablePath && a.isAllowedClientOrigin(orig)))
 		if !allowed {
 			writeErr(w, http.StatusForbidden, "cross-origin request refused")
 			return false
 		}
-		if isClientAPI {
+		if isProxyablePath {
 			w.Header().Set("Access-Control-Allow-Origin", orig)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Crewbell-Key")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Crewbell-Key, Last-Event-ID")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Max-Age", "600")
 		}
 	}
-	if isClientAPI && r.Method == http.MethodOptions {
+	if isProxyablePath && r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return false
 	}
@@ -120,14 +121,39 @@ func (a *AuthGuard) CheckTransport(w http.ResponseWriter, r *http.Request) bool 
 	return true
 }
 
-func isAllowedClientOrigin(orig string) bool {
-	raw := strings.TrimSpace(os.Getenv("CREWBELL_CLIENT_ORIGINS"))
-	if raw == "" {
+func (a *AuthGuard) isAllowedClientOrigin(orig string) bool {
+	want := strings.TrimRight(strings.TrimSpace(orig), "/")
+	if want == "" {
 		return false
 	}
-	for _, part := range strings.Split(raw, ",") {
-		if strings.EqualFold(strings.TrimSpace(part), orig) {
-			return true
+	sources := []string{os.Getenv("CREWBELL_CLIENT_ORIGINS")}
+	a.mu.Lock()
+	st := a.store
+	a.mu.Unlock()
+	if st != nil {
+		sources = append(sources, st.GetConfig("client_origins", ""))
+		if pub := strings.TrimSpace(st.GetConfig("pair_base_url", "")); pub != "" {
+			sources = append(sources, pub)
+		}
+		if waOrig := strings.TrimSpace(st.GetConfig("webauthn_origin", "")); waOrig != "" {
+			sources = append(sources, waOrig)
+		}
+	}
+	if pub := strings.TrimSpace(os.Getenv("CREWBELL_PUBLIC_URL")); pub != "" {
+		sources = append(sources, pub)
+	}
+	for _, raw := range sources {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.TrimRight(strings.TrimSpace(part), "/")
+			if p == "" {
+				continue
+			}
+			if u, err := url.Parse(p); err == nil && u.Scheme != "" && u.Host != "" {
+				p = u.Scheme + "://" + u.Host
+			}
+			if strings.EqualFold(p, want) {
+				return true
+			}
 		}
 	}
 	return false

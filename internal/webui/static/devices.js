@@ -4,8 +4,8 @@
 
   let activePair = null;
   let pairCountdownTimer = null;
-  let knownReachableHosts = [];
-  let selectedPairHost = '';
+  let knownPublicURL = '';
+  let knownClientOrigins = '';
 
   function formatCountdown(expiresAtSec) {
     const rem = Math.max(0, Math.floor(expiresAtSec - Date.now() / 1000));
@@ -135,23 +135,29 @@
   }
 
   async function mintPairCode() {
-    const hostInput = document.getElementById('pairHostSelect');
-    const customInput = document.getElementById('pairHostCustom');
-    let host = '';
-    if (customInput && customInput.value.trim()) {
-      host = customInput.value.trim();
-    } else if (hostInput && hostInput.value.trim()) {
-      host = hostInput.value.trim();
-    }
-    selectedPairHost = host;
+    const pubInput = document.getElementById('pairPublicUrlInput');
+    const host = pubInput ? pubInput.value.trim() : knownPublicURL;
     try {
       const body = host ? { host } : {};
       activePair = await global.api('POST', '/v1/devices/pair-code', body);
-      if (Array.isArray(activePair.reachable_hosts) && activePair.reachable_hosts.length) {
-        knownReachableHosts = activePair.reachable_hosts;
-      }
       renderPairCard();
       global.showToast(`Minted 10-minute pairing code ${activePair.code}`);
+    } catch (e) {
+      global.showToast(e.message);
+    }
+  }
+
+  async function savePublicConfig() {
+    const pubInput = document.getElementById('pairPublicUrlInput');
+    const origInput = document.getElementById('clientOriginsInput');
+    const pair_base_url = pubInput ? pubInput.value.trim() : '';
+    const client_origins = origInput ? origInput.value.trim() : '';
+    try {
+      await global.api('PUT', '/v1/settings', { pair_base_url, client_origins });
+      knownPublicURL = pair_base_url;
+      knownClientOrigins = client_origins;
+      global.showToast('Saved public URL & app origin');
+      global.refreshAll();
     } catch (e) {
       global.showToast(e.message);
     }
@@ -168,37 +174,36 @@
     }
   }
 
-  function renderHostBar(hosts, isBackground) {
+  function renderHostBar(isBackground) {
     const bar = document.getElementById('pairHostBar');
     if (!bar) return;
     if (isBackground && bar.contains(document.activeElement)) return;
     const esc = global.esc;
-    const list = Array.isArray(hosts) ? hosts : [];
-    const options = [
-      `<option value=""${selectedPairHost === '' ? ' selected' : ''}>Hub loopback (default for phone-companion)</option>`,
-      ...list.map((h) => `<option value="${esc(h)}"${h === selectedPairHost ? ' selected' : ''}>${esc(h)}</option>`),
-    ].join('');
     bar.innerHTML = `
-      <div class="meta">
-        <label>Pair URL host:
-          <select id="pairHostSelect" class="inline-select">${options}</select>
+      <div class="meta" style="justify-content:space-between;width:100%">
+        <label style="flex:1;min-width:240px">Public Hub URL (Tailscale Serve, used by default for QR):
+          <input id="pairPublicUrlInput" class="inline-input" style="width:100%;margin-top:4px" placeholder="https://hub.tail0000.ts.net:7902" value="${esc(knownPublicURL)}">
         </label>
-        <input id="pairHostCustom" class="inline-input" style="min-width:220px" placeholder="Or custom proxy/Tailscale URL (optional)" value="${esc(list.includes(selectedPairHost) ? '' : selectedPairHost)}">
+        <label style="flex:1;min-width:240px">Phone App CORS Origin(s) (comma-separated, optional):
+          <input id="clientOriginsInput" class="inline-input" style="width:100%;margin-top:4px" placeholder="https://example.github.io" value="${esc(knownClientOrigins)}">
+        </label>
+        <button class="btn" id="savePublicCfgBtn" style="align-self:flex-end">Save</button>
       </div>
     `;
+    document.getElementById('savePublicCfgBtn').addEventListener('click', savePublicConfig);
   }
 
-  function renderDevices(data, isBackground = false) {
+  function renderDevices(data, settings = {}, isBackground = false) {
     const devs = (data && data.devices) || [];
-    const hosts = (data && data.reachable_hosts) || knownReachableHosts;
-    if (Array.isArray(hosts) && hosts.length) knownReachableHosts = hosts;
+    if (settings && typeof settings.pair_base_url === 'string') knownPublicURL = settings.pair_base_url;
+    if (settings && typeof settings.client_origins === 'string') knownClientOrigins = settings.client_origins;
 
     const active = devs.filter((d) => !d.revoked_at);
     const revoked = devs.filter((d) => !!d.revoked_at);
     const badge = document.getElementById('navDeviceCount');
     if (badge) badge.textContent = String(active.length);
 
-    renderHostBar(knownReachableHosts, isBackground);
+    renderHostBar(isBackground);
 
     const root = document.getElementById('deviceList');
     if (!root) return;
