@@ -50,11 +50,11 @@ Every gap from [CUTOVER-BRIEF.md](CUTOVER-BRIEF.md) and Peers Morgan's Round 1 r
   - **Phase A (During Batches 1–3 — Dual-Link, Server-Side Adapter):**
     - `phone-companion/server` stays the **sole Web Push sender** during dual-link, adding a `kind: "crewbell"` adapter alongside `server/peerclient.js`. **Hub-side VAPID Web Push is NOT a prerequisite for Batch 2.**
     - **Crewbell hub exposes `/v1/client/*`:**
-      - Pairing & auth: hub displays a QR/code; during dual-link `phone-companion/server` pairs as the client and holds the bearer token + device-key refresh (`register`, `refresh`, `me`).
-      - Single SSE stream emitting `message`, `update`, and `inbox` events, each carrying a stable per-hub ID (`phone-companion` keys by `(link, id)`).
-      - Inbox items carrying `options`, `default`, and `default_after` so buttons and countdowns render identically.
+      - Pairing & auth: hub displays a QR/code (`http://<host>:<port>/pair?code=XXXXXXXX`); during dual-link `phone-companion/server` pairs as the client and holds the bearer token + device-key refresh (`register`, `refresh`, `me`). Note: `public_key` is stored for Phase B direct pairing; Phase A authenticates by bearer token only.
+      - Single SSE stream emitting `message`, `update`, and `inbox` events with monotonic numeric `seq` SSE IDs (and stable per-hub item IDs in the payload); slow consumers are closed cleanly to reconnect & resync.
+      - Inbox items carrying `options`, `default`, and `default_after` so buttons and countdowns render identically; resolving an already-resolved item returns `409 Conflict` (first answer wins across Web UI & phone).
       - Session & permission-prompt endpoints per `phone-companion/docs/peerlink-app-api.md` step 2: list sessions, read transcript, answer a prompt.
-      - Terminal `read`, `input`, and `keys` gated behind `drive` capability with windowed step-up.
+      - Terminal `read`, `input`, and `keys` gated behind `drive` capability with windowed step-up (**requires real WebAuthn assertion verification against the device's registered credential before granting `drive` to any remote device**).
       - CORS configured for the PWA origin (for direct calls once the server retires).
     - **Parallelism:** Peers Morgan's adapter work (1–2 days) can begin as soon as a stub `/v1/client/*` with SSE is up.
   - **Phase B (At Batch 4 / `phone-companion/server` Retirement):**

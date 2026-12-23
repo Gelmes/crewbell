@@ -15,6 +15,24 @@ import (
 type Store struct {
 	db      *sql.DB
 	writeMu sync.Mutex // serializes write transactions cleanly on SQLite
+	hookMu  sync.RWMutex
+	onInbox func(InboxItem)
+}
+
+// OnInboxChanged registers a callback invoked whenever an InboxItem is created or resolved.
+func (s *Store) OnInboxChanged(fn func(InboxItem)) {
+	s.hookMu.Lock()
+	s.onInbox = fn
+	s.hookMu.Unlock()
+}
+
+func (s *Store) notifyInbox(it InboxItem) {
+	s.hookMu.RLock()
+	fn := s.onInbox
+	s.hookMu.RUnlock()
+	if fn != nil {
+		fn(it)
+	}
 }
 
 // Open opens (or creates) peerlink-next's SQLite database in WAL mode.

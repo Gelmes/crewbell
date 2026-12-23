@@ -21,26 +21,52 @@ import (
 )
 
 type clientEvent struct {
+	Seq     int64  `json:"seq"`
 	ID      string `json:"id"`
 	Event   string `json:"event"` // message | update | inbox
 	Ts      int64  `json:"ts"`
 	Payload any    `json:"payload"`
 }
 
+type clientSub struct {
+	ch       chan clientEvent
+	deviceID string
+	isOwner  bool
+	caps     map[string]bool
+}
+
+func (sub *clientSub) allows(eventType string) bool {
+	if sub.isOwner || sub.caps["full_owner"] {
+		return true
+	}
+	switch eventType {
+	case "inbox", "message":
+		return sub.caps["inbox:read"]
+	case "update":
+		return sub.caps["agents:read"] || sub.caps["tasks:read"]
+	default:
+		return sub.caps["inbox:read"]
+	}
+}
+
 type clientEventBus struct {
 	mu   sync.Mutex
 	seq  atomic.Int64
-	subs map[chan clientEvent]string // chan -> deviceID (empty for owner)
+	subs map[chan clientEvent]*clientSub
 }
 
 func newClientEventBus() *clientEventBus {
-	return &clientEventBus{subs: make(map[chan clientEvent]string)}
+	return &clientEventBus{subs: make(map[chan clientEvent]*clientSub)}
 }
 
-func (b *clientEventBus) Subscribe(deviceID string) chan clientEvent {
+func (b *clientEventBus) Subscribe(dev store.Device, isOwner bool) chan clientEvent {
 	ch := make(chan clientEvent, 32)
+	caps := make(map[string]bool, len(dev.Capabilities))
+	for _, c := range dev.Capabilities {
+		caps[c] = true
+	}
 	b.mu.Lock()
-	b.subs[ch] = deviceID
+	b.subs[ch] = &clientSub{ch: ch, deviceID: dev.ID, isOwner: isOwner, caps: caps}
 	b.mu.Unlock()
 	return ch
 }
@@ -56,8 +82,8 @@ func (b *clientEventBus) Unsubscribe(ch chan clientEvent) {
 
 func (b *clientEventBus) DisconnectDevice(deviceID string) {
 	b.mu.Lock()
-	for ch, did := range b.subs {
-		if did == deviceID {
+	for ch, sub := range b.subs {
+		if sub.deviceID == deviceID {
 			delete(b.subs, ch)
 			close(ch)
 		}
@@ -65,21 +91,30 @@ func (b *clientEventBus) DisconnectDevice(deviceID string) {
 	b.mu.Unlock()
 }
 
+// Publish fans out an event with a monotonic seq ID to matching subscribers.
+// If a subscriber's buffer is full, its stream is closed so the client reconnects and resyncs
+// instead of silently missing events.
 func (b *clientEventBus) Publish(eventType, itemID string, payload any) {
 	if b == nil {
 		return
 	}
-	n := b.seq.Add(1)
+	seq := b.seq.Add(1)
 	id := itemID
 	if id == "" {
-		id = fmt.Sprintf("ev%d", n)
+		id = fmt.Sprintf("ev%d", seq)
 	}
-	ev := clientEvent{ID: id, Event: eventType, Ts: time.Now().Unix(), Payload: payload}
+	ev := clientEvent{Seq: seq, ID: id, Event: eventType, Ts: time.Now().Unix(), Payload: payload}
 	b.mu.Lock()
-	for ch := range b.subs {
+	for ch, sub := range b.subs {
+		if !sub.allows(eventType) {
+			continue
+		}
 		select {
 		case ch <- ev:
 		default:
+			// Slow consumer: close stream to force clean reconnect & resync.
+			delete(b.subs, ch)
+			close(ch)
 		}
 	}
 	b.mu.Unlock()
@@ -184,6 +219,7 @@ func (s *Server) handleMintPairCode(w http.ResponseWriter, r *http.Request) {
 	s.pairMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"code":         code,
+		"pair_url":     fmt.Sprintf("http://%s/pair?code=%s", r.Host, code),
 		"capabilities": caps,
 		"expires_at":   exp.Unix(),
 	})
@@ -335,7 +371,7 @@ func (s *Server) handleClientMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClientEvents(w http.ResponseWriter, r *http.Request) {
-	dev, _, ok := s.requireClient(w, r, "inbox:read")
+	dev, isOwner, ok := s.requireClient(w, r, "inbox:read")
 	if !ok {
 		return
 	}
@@ -348,7 +384,7 @@ func (s *Server) handleClientEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	ch := s.clientBus.Subscribe(dev.ID)
+	ch := s.clientBus.Subscribe(dev, isOwner)
 	defer s.clientBus.Unsubscribe(ch)
 
 	ready, _ := json.Marshal(map[string]any{"device_id": dev.ID, "hub_version": version.Version, "ts": time.Now().Unix()})
@@ -369,7 +405,7 @@ func (s *Server) handleClientEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			b, _ := json.Marshal(ev)
-			fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.ID, ev.Event, b)
+			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Event, b)
 			flusher.Flush()
 		}
 	}
@@ -440,12 +476,15 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusNotFound, "inbox item not found")
 		return
 	}
+	if errors.Is(err, store.ErrAlreadyResolved) {
+		writeErr(w, http.StatusConflict, "inbox item already resolved")
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.log.Info("inbox.resolve", "item", item.ID, "kind", item.Kind, "resolution", item.Resolution, "via", "client")
-	s.clientBus.Publish("inbox", item.ID, formatClientInboxItem(item))
 	writeJSON(w, http.StatusOK, map[string]any{"item": formatClientInboxItem(item)})
 }
 
@@ -519,10 +558,6 @@ func (s *Server) handleClientSendMessage(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	payload := map[string]any{
-		"id": res.ID, "from": "user", "to": toRef, "text": res.Text, "ts": res.Ts,
-	}
-	s.clientBus.Publish("message", res.ID, payload)
 	writeJSON(w, http.StatusCreated, res)
 }
 
@@ -628,21 +663,28 @@ func (s *Server) handleClientAnswerPrompt(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusNotFound, "prompt not found")
 		return
 	}
+	if errors.Is(err, store.ErrAlreadyResolved) {
+		writeErr(w, http.StatusConflict, "prompt already resolved")
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.clientBus.Publish("inbox", item.ID, formatClientInboxItem(item))
 	writeJSON(w, http.StatusOK, map[string]any{"prompt": formatClientInboxItem(item)})
 }
 
+// handleClientDriveUnlock opens a sliding drive window (30-60m, default 45m).
+// NOTE: Phase A stub; before granting 'drive' to any remote device, verify webauthn_assertion
+// against the device's registered WebAuthn credential (relayed by phone-companion server in Phase A).
 func (s *Server) handleClientDriveUnlock(w http.ResponseWriter, r *http.Request) {
 	dev, isOwner, ok := s.requireClient(w, r, "drive")
 	if !ok {
 		return
 	}
 	var body struct {
-		Minutes int `json:"minutes"`
+		Minutes           int            `json:"minutes"`
+		WebAuthnAssertion map[string]any `json:"webauthn_assertion,omitempty"`
 	}
 	_ = readJSON(r, &body)
 	mins := body.Minutes

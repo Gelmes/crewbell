@@ -10,7 +10,9 @@ import (
 	"time"
 )
 
-const MinDefaultDelaySeconds = 24 * 3600 // Inbox-safety policy: >= 24h (1 day) minimum default delay
+const MinDefaultDelaySeconds = 24 * 3600
+
+var ErrAlreadyResolved = errors.New("inbox item already resolved") // Inbox-safety policy: >= 24h (1 day) minimum default delay
 
 type TaskNote struct {
 	By      string `json:"by"`
@@ -280,6 +282,9 @@ func (s *Store) CreateInboxItem(ctx context.Context, item InboxItem) (InboxItem,
 			item.CreatedAt, item.ResolvedAt)
 		return err
 	})
+	if err == nil {
+		s.notifyInbox(item)
+	}
 	return item, err
 }
 
@@ -316,11 +321,15 @@ func (s *Store) ResolveInboxItem(ctx context.Context, id, resolution string) (In
 	var out InboxItem
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
 		now := time.Now().Unix()
-		res, err := tx.Exec(`UPDATE inbox_items SET status='resolved', resolution=?, resolved_at=? WHERE id=?`, resolution, now, id)
+		res, err := tx.Exec(`UPDATE inbox_items SET status='resolved', resolution=?, resolved_at=? WHERE id=? AND status='open'`, resolution, now, id)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
+			var curStatus string
+			if qErr := tx.QueryRow(`SELECT status FROM inbox_items WHERE id=?`, id).Scan(&curStatus); qErr == nil {
+				return ErrAlreadyResolved
+			}
 			return ErrNotFound
 		}
 		var optsRaw string
@@ -332,5 +341,8 @@ func (s *Store) ResolveInboxItem(ctx context.Context, id, resolution string) (In
 		_ = json.Unmarshal([]byte(optsRaw), &out.Options)
 		return err
 	})
+	if err == nil {
+		s.notifyInbox(out)
+	}
 	return out, err
 }

@@ -72,6 +72,15 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		startedAt:     time.Now(),
 		mux:           http.NewServeMux(),
 	}
+	// Single choke-point hooks: every InboxItem create/resolve and every Broker message
+	// (including agent-created questions, spawns, workflows, schedules, and messages to user)
+	// immediately fans out to /v1/client/events SSE subscribers.
+	st.OnInboxChanged(func(it store.InboxItem) {
+		s.clientBus.Publish("inbox", it.ID, formatClientInboxItem(it))
+	})
+	broker.OnMessage(func(m delivery.Message) {
+		s.clientBus.Publish("message", m.ID, m)
+	})
 	s.pipelines = pipelines.NewRunner(st, broker, log, pipelines.Hooks{
 		EnsureRunning: func(ctx context.Context, agentID string) error {
 			_, err := s.StartAgent(ctx, agentID, false, false)
@@ -408,6 +417,10 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "inbox item not found")
 		return
 	}
+	if errors.Is(err, store.ErrAlreadyResolved) {
+		writeErr(w, http.StatusConflict, "inbox item already resolved")
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -437,7 +450,6 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 			sc.Enabled = true
 		})
 	}
-	s.clientBus.Publish("inbox", resolved.ID, formatClientInboxItem(resolved))
 	extra, launchErr := s.maybeLaunchApprovedSpawn(r.Context(), resolved)
 	if launchErr != nil {
 		writeErr(w, http.StatusConflict, launchErr.Error())

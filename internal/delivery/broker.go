@@ -59,6 +59,7 @@ type Broker struct {
 	mu        sync.Mutex
 	streams   map[string]*activeStream // agent_id -> single active stream
 	onDeliver func(agentID string, msg Message)
+	onMessage func(msg Message)
 }
 
 func NewBroker(st *store.Store, log *events.Logger) *Broker {
@@ -73,6 +74,13 @@ func NewBroker(st *store.Store, log *events.Logger) *Broker {
 func (b *Broker) OnDeliver(fn func(agentID string, msg Message)) {
 	b.mu.Lock()
 	b.onDeliver = fn
+	b.mu.Unlock()
+}
+
+// OnMessage registers an optional callback invoked whenever any message is persisted by Send.
+func (b *Broker) OnMessage(fn func(msg Message)) {
+	b.mu.Lock()
+	b.onMessage = fn
 	b.mu.Unlock()
 }
 
@@ -206,6 +214,13 @@ func (b *Broker) Send(ctx context.Context, msg Message) (Message, error) {
 	})
 	if err != nil {
 		return Message{}, err
+	}
+
+	b.mu.Lock()
+	msgCB := b.onMessage
+	b.mu.Unlock()
+	if msgCB != nil {
+		msgCB(msg)
 	}
 
 	if msg.ToKind == "user" {

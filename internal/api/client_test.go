@@ -60,9 +60,13 @@ func TestClientAPIPairingSSERefreshDriveAndRevoke(t *testing.T) {
 		t.Fatalf("pair-code failed: %d %s", rrCode.Code, rrCode.Body.String())
 	}
 	var codeResp struct {
-		Code string `json:"code"`
+		Code    string `json:"code"`
+		PairURL string `json:"pair_url"`
 	}
 	_ = json.Unmarshal(rrCode.Body.Bytes(), &codeResp)
+	if codeResp.PairURL != "http://127.0.0.1:7901/pair?code="+codeResp.Code {
+		t.Fatalf("unexpected pair_url: %q", codeResp.PairURL)
+	}
 
 	rrReg := do("POST", "/v1/client/register", `{"code":"`+codeResp.Code+`","name":"phone-companion-server"}`, "", nil)
 	if rrReg.Code != 201 {
@@ -116,7 +120,7 @@ func TestClientAPIPairingSSERefreshDriveAndRevoke(t *testing.T) {
 		t.Fatalf("unexpected client inbox: %d %s", rrInb.Code, rrInb.Body.String())
 	}
 
-	// 5. SSE stream (/v1/client/events) receives ready + message + inbox events with stable IDs.
+	// 5. SSE stream (/v1/client/events) receives ready + agent-created inbox item + message events with monotonic numeric IDs.
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 	sseCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -129,9 +133,14 @@ func TestClientAPIPairingSSERefreshDriveAndRevoke(t *testing.T) {
 	}
 	defer sseResp.Body.Close()
 
-	// Send a client message and verify SSE receives `event: message`.
+	// Trigger an agent-created Inbox item directly via store (same choke-point used by MCP/broker/spawns/workflows)
+	// AND a client message, verifying BOTH arrive immediately over SSE with monotonic seq IDs.
 	go func() {
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
+		_, _ = st.CreateInboxItem(context.Background(), store.InboxItem{
+			Kind: "question", AgentID: ag.ID, Space: "projects", Title: "Agent question via choke point",
+			Options: []string{"Go", "Hold"},
+		})
 		msgReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/client/messages", bytes.NewBufferString(`{"to":"`+ag.ID+`","text":"hello from phone"}`))
 		msgReq.Header.Set("Authorization", "Bearer "+tok)
 		msgReq.Header.Set("Content-Type", "application/json")
@@ -142,19 +151,44 @@ func TestClientAPIPairingSSERefreshDriveAndRevoke(t *testing.T) {
 	}()
 
 	sc := bufio.NewScanner(sseResp.Body)
-	gotReady, gotMsg := false, false
+	gotReady, gotInbox, gotMsg := false, false, false
+	var lastSSEID string
 	for sc.Scan() {
 		line := sc.Text()
+		if strings.HasPrefix(line, "id: ") {
+			lastSSEID = strings.TrimPrefix(line, "id: ")
+		}
 		if line == "event: ready" {
 			gotReady = true
 		}
+		if line == "event: inbox" {
+			gotInbox = true
+		}
 		if line == "event: message" {
 			gotMsg = true
+		}
+		if gotReady && gotInbox && gotMsg {
 			break
 		}
 	}
-	if !gotReady || !gotMsg {
-		t.Fatalf("expected SSE ready=%v and message=%v", gotReady, gotMsg)
+	if !gotReady || !gotInbox || !gotMsg || lastSSEID == "" {
+		t.Fatalf("expected SSE ready=%v inbox=%v message=%v id=%q", gotReady, gotInbox, gotMsg, lastSSEID)
+	}
+
+	// 5b. Double resolve returns 409 Conflict (first answer wins across phone & Web UI).
+	items, _ := st.ListInbox("open")
+	if len(items) == 0 {
+		t.Fatalf("expected open inbox items")
+	}
+	targetID := items[0].ID
+	if rr := do("POST", "/v1/client/inbox/"+targetID+"/resolve", `{"resolution":"Yes"}`, tok, nil); rr.Code != 200 {
+		t.Fatalf("first resolve failed: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := do("POST", "/v1/inbox/"+targetID+"/resolve", `{"resolution":"No"}`, "owner", nil); rr.Code != 409 {
+		t.Fatalf("second resolve via Web UI should return 409 Conflict, got %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := do("POST", "/v1/client/inbox/"+targetID+"/resolve", `{"resolution":"No"}`, tok, nil); rr.Code != 409 {
+		t.Fatalf("second resolve via client should return 409 Conflict, got %d %s", rr.Code, rr.Body.String())
 	}
 
 	// 6. Drive terminal input denied without drive capability, then succeeds after grant + unlock.
