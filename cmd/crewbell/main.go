@@ -49,6 +49,8 @@ func main() {
 		runStatus(args)
 	case "open", "web":
 		runOpen(args)
+	case "pair":
+		runPair(args)
 	case "stop":
 		runStop(args)
 	case "restart":
@@ -68,7 +70,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|open|web|stop|restart|autostart|import|mcp|exec|hook|status|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|open|web|pair|stop|restart|autostart|import|mcp|exec|hook|status|version> [flags]")
 }
 
 func defaultHome() string {

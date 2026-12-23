@@ -16,6 +16,7 @@
     <button class="nav-btn" data-view="tasks"><span>Tasks</span><span class="chip neutral" id="navTaskCount">0</span></button>
     <button class="nav-btn" data-view="workflows"><span>Workflows &amp; Org</span><span class="chip neutral" id="navPipeCount">0</span></button>
     <button class="nav-btn" data-view="cost"><span>Cost &amp; RAM</span><span class="chip neutral" id="navCostRam">0 MB</span></button>
+    <button class="nav-btn" data-view="devices"><span>Devices</span><span class="chip neutral" id="navDeviceCount">0</span></button>
     <button class="nav-btn" data-view="setup"><span>Setup</span></button>
     <div class="sidebar-footer">
       <button class="btn" id="toggleTermPanelBtn">Terminals Panel</button>
@@ -105,6 +106,16 @@
       <div id="costTable" class="card" style="margin-top:14px;overflow-x:auto"></div>
     </section>
 
+    <section id="view-devices" class="view">
+      <header>
+        <div><h1>Devices</h1><div class="subtitle">Pair a phone via QR code or one-time code, review permissions, and revoke access.</div></div>
+        <button class="btn primary" id="pairPhoneBtn">Pair a phone</button>
+      </header>
+      <div id="pairHostBar" class="card" style="margin-bottom:12px"></div>
+      <div id="pairBox" style="display:none;margin-bottom:14px"></div>
+      <div id="deviceList" class="stack"></div>
+    </section>
+
     <section id="view-setup" class="view">
       <header><div><h1>Setup</h1><div class="subtitle">Workday cutoff, live agent cap, Inbox-safety policy, and standing rules.</div></div></header>
       <div id="setupBody" class="stack"></div>
@@ -140,6 +151,8 @@
   </aside>
 
   <div class="toast" id="toast"></div>
+  <script src="/qr.js"></script>
+  <script src="/devices.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

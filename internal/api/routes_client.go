@@ -230,11 +230,13 @@ func (s *Server) handleMintPairCode(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Capabilities []string `json:"capabilities"`
+		Host         string   `json:"host"`
 	}
 	_ = readJSON(r, &body)
-	caps := body.Capabilities
-	if len(caps) == 0 {
-		caps = append([]string(nil), defaultClientCapabilities...)
+	caps, err := validatePairCapabilities(body.Capabilities)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	code := strings.ToUpper(randomHex(4))
 	exp := time.Now().Add(10 * time.Minute)
@@ -244,11 +246,14 @@ func (s *Server) handleMintPairCode(w http.ResponseWriter, r *http.Request) {
 	}
 	s.pairCodes[code] = pairCodeEntry{Capabilities: caps, ExpiresAt: exp}
 	s.pairMu.Unlock()
+	pairURL, isLoopback, candidates := resolvePairURL(r.Host, body.Host, s.configuredPairBaseURL(), code, detectReachableIPs())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"code":         code,
-		"pair_url":     fmt.Sprintf("http://%s/pair?code=%s", r.Host, code),
-		"capabilities": caps,
-		"expires_at":   exp.Unix(),
+		"code":            code,
+		"pair_url":        pairURL,
+		"capabilities":    caps,
+		"expires_at":      exp.Unix(),
+		"is_loopback":     isLoopback,
+		"reachable_hosts": nonNil(candidates),
 	})
 }
 
@@ -261,7 +266,11 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"devices": nonNil(devs)})
+	candidates := buildCandidateBases(detectReachableIPs(), hostPortOf(r.Host))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"devices":         nonNil(devs),
+		"reachable_hosts": nonNil(candidates),
+	})
 }
 
 func (s *Server) handlePatchDevice(w http.ResponseWriter, r *http.Request) {

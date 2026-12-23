@@ -16,6 +16,8 @@ func TestEmbeddedWebUIAssets(t *testing.T) {
 		{"/", "Crewbell"},
 		{"/logo.svg", "<svg"},
 		{"/app.css", "--copper"},
+		{"/qr.js", "CrewbellQR"},
+		{"/devices.js", "CrewbellDevices"},
 		{"/app.js", "/v1/inbox"},
 	} {
 		rec := httptest.NewRecorder()
