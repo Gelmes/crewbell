@@ -82,11 +82,12 @@ func (a *AuthGuard) HubKey() string { return a.hubKey }
 // CheckTransport enforces Host allowlist, Origin match, and Content-Type: application/json on POST/PUT /v1/*.
 // For /v1/client/*, supports CORS headers and OPTIONS preflight for localhost and configured origins.
 func (a *AuthGuard) CheckTransport(w http.ResponseWriter, r *http.Request) bool {
-	if !isLocalHost(r.Host) {
+	isClientAPI := strings.HasPrefix(r.URL.Path, "/v1/client/")
+	isProxyablePath := isClientAPI || r.URL.Path == "/v1/health"
+	if !isLocalHost(r.Host) && !(isProxyablePath && a.isAllowedProxyHost(r.Host)) {
 		writeErr(w, http.StatusForbidden, "host not allowed")
 		return false
 	}
-	isClientAPI := strings.HasPrefix(r.URL.Path, "/v1/client/")
 	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
 		u, err := url.Parse(orig)
 		allowed := err == nil && (isLocalHost(u.Host) || (isClientAPI && isAllowedClientOrigin(orig)))
@@ -218,6 +219,48 @@ func isLocalHost(hostport string) bool {
 	}
 	h = strings.Trim(strings.ToLower(h), "[]")
 	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+func (a *AuthGuard) isAllowedProxyHost(hostport string) bool {
+	h := strings.TrimSpace(hostport)
+	if h == "" {
+		return false
+	}
+	hostname := h
+	if parsed, _, err := net.SplitHostPort(h); err == nil {
+		hostname = parsed
+	}
+	hostname = strings.Trim(strings.ToLower(hostname), "[]")
+	// Tailscale Serve forwards the MagicDNS Host header (*.ts.net) over loopback to 127.0.0.1.
+	if strings.HasSuffix(hostname, ".ts.net") && len(hostname) > len(".ts.net") {
+		return true
+	}
+	if raw := strings.TrimSpace(os.Getenv("CREWBELL_ALLOWED_HOSTS")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.ToLower(strings.TrimSpace(part))
+			if p != "" && (p == strings.ToLower(h) || p == hostname) {
+				return true
+			}
+		}
+	}
+	for _, candidate := range []string{os.Getenv("CREWBELL_PUBLIC_URL"), a.configuredPairBaseURL()} {
+		if u, err := url.Parse(strings.TrimSpace(candidate)); err == nil && u.Host != "" {
+			if strings.EqualFold(u.Host, h) || strings.EqualFold(u.Hostname(), hostname) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *AuthGuard) configuredPairBaseURL() string {
+	a.mu.Lock()
+	st := a.store
+	a.mu.Unlock()
+	if st == nil {
+		return ""
+	}
+	return strings.TrimSpace(st.GetConfig("pair_base_url", ""))
 }
 
 func randomHex(n int) string {

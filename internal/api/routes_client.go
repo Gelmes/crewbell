@@ -246,7 +246,7 @@ func (s *Server) handleMintPairCode(w http.ResponseWriter, r *http.Request) {
 	}
 	s.pairCodes[code] = pairCodeEntry{Capabilities: caps, ExpiresAt: exp}
 	s.pairMu.Unlock()
-	pairURL, isLoopback, candidates := resolvePairURL(r.Host, body.Host, s.configuredPairBaseURL(), code, detectReachableIPs())
+	pairURL, isLoopback, candidates := resolvePairURL(r.Host, body.Host, s.configuredPairBaseURL(), code)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"code":            code,
 		"pair_url":        pairURL,
@@ -266,7 +266,10 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	candidates := buildCandidateBases(detectReachableIPs(), hostPortOf(r.Host))
+	var candidates []string
+	if cfg := normalizePairBase(s.configuredPairBaseURL(), hostPortOf(r.Host)); cfg != "" {
+		candidates = []string{cfg}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"devices":         nonNil(devs),
 		"reachable_hosts": nonNil(candidates),

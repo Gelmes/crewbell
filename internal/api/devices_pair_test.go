@@ -3,7 +3,6 @@ package api
 import (
 	"bytes"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,28 +13,28 @@ import (
 )
 
 func TestResolvePairURLDefaultsToLoopbackAndSupportsOverrides(t *testing.T) {
-	lan := net.ParseIP("192.168.1.42")
-	ts := net.ParseIP("100.80.12.34")
-
-	// Default uses r.Host (loopback for phone-companion) and returns ordered candidate hosts (Tailscale then LAN).
-	u, isLoop, cands := resolvePairURL("127.0.0.1:7901", "", "", "ABCD1234", []net.IP{lan, ts})
+	// Default uses r.Host (loopback) and does not advertise unbound LAN/Tailscale IPs.
+	u, isLoop, cands := resolvePairURL("127.0.0.1:7901", "", "", "ABCD1234")
 	if u != "http://127.0.0.1:7901/pair?code=ABCD1234" || !isLoop {
 		t.Fatalf("expected loopback default pair_url, got %q isLoop=%v", u, isLoop)
 	}
-	if len(cands) != 2 || cands[0] != "http://100.80.12.34:7901" || cands[1] != "http://192.168.1.42:7901" {
-		t.Fatalf("unexpected candidates: %v", cands)
+	if len(cands) != 0 {
+		t.Fatalf("expected no unbound reachable_hosts by default, got: %v", cands)
 	}
 
-	// Explicit override wins and inherits port when omitted.
-	u, isLoop, _ = resolvePairURL("127.0.0.1:7901", "mybox.tailnet.ts.net", "", "ABCD1234", []net.IP{lan})
-	if u != "http://mybox.tailnet.ts.net:7901/pair?code=ABCD1234" || isLoop {
-		t.Fatalf("expected override host, got %q isLoop=%v", u, isLoop)
+	// Explicit override with port preserved (Tailscale Serve).
+	u, isLoop, _ = resolvePairURL("127.0.0.1:7901", "https://hub.tail0000.ts.net:7902", "", "ABCD1234")
+	if u != "https://hub.tail0000.ts.net:7902/pair?code=ABCD1234" || isLoop {
+		t.Fatalf("expected Tailscale Serve override, got %q isLoop=%v", u, isLoop)
 	}
 
-	// Configured base URL (e.g. CREWBELL_PUBLIC_URL) used when no per-request override is given.
-	u, isLoop, _ = resolvePairURL("127.0.0.1:7901", "", "https://hub.example.ts.net", "ABCD1234", []net.IP{lan})
-	if u != "https://hub.example.ts.net:7901/pair?code=ABCD1234" || isLoop {
-		t.Fatalf("expected configured https base, got %q isLoop=%v", u, isLoop)
+	// Explicit HTTPS without port keeps default 443 (does not append :7901).
+	u, isLoop, cands = resolvePairURL("127.0.0.1:7901", "", "https://hub.example.ts.net", "ABCD1234")
+	if u != "https://hub.example.ts.net/pair?code=ABCD1234" || isLoop {
+		t.Fatalf("expected configured https base without :7901, got %q isLoop=%v", u, isLoop)
+	}
+	if len(cands) != 1 || cands[0] != "https://hub.example.ts.net" {
+		t.Fatalf("expected configured base in candidates, got: %v", cands)
 	}
 }
 

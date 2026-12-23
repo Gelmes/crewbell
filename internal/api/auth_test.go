@@ -177,3 +177,41 @@ func TestOwnerSessionSurvivesHubRestart(t *testing.T) {
 		t.Fatalf("expected 200 after hub restart with persisted session cookie, got %d (%s)", inboxRec.Code, inboxRec.Body.String())
 	}
 }
+
+func TestTailscaleProxyHostAllowedOnClientRoutesOnly(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := NewWithKey(st, log, "proxy-secret")
+
+	// Tailscale Serve Host header allowed on /v1/health and /v1/client/*
+	for _, tc := range []struct {
+		method   string
+		path     string
+		wantCode int
+	}{
+		{http.MethodGet, "/v1/health", http.StatusOK},
+		{http.MethodGet, "/v1/client/me", http.StatusUnauthorized}, // passes Host check, hits bearer auth
+		{http.MethodGet, "/v1/inbox", http.StatusForbidden},        // owner route stays localhost-only
+	} {
+		req := httptest.NewRequest(tc.method, "https://hub.tail0000.ts.net:7902"+tc.path, nil)
+		req.Host = "hub.tail0000.ts.net:7902"
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != tc.wantCode {
+			t.Fatalf("%s %s with ts.net Host: expected %d, got %d (%s)", tc.method, tc.path, tc.wantCode, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Untrusted external Host still rejected on /v1/client/*
+	req := httptest.NewRequest(http.MethodGet, "https://evil.example:7902/v1/client/me", nil)
+	req.Host = "evil.example:7902"
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for evil.example on /v1/client/me, got %d", rec.Code)
+	}
+}
