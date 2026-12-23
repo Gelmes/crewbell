@@ -338,6 +338,20 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		}
 	}
 
+	// Preload existing online Crewbell agents so live pilots (e.g. linc-neon) are never duplicated or turned into held.
+	onlineByName := map[string]bool{}
+	onlineBySID := map[string]bool{}
+	if existingAgents, err := st.ListAgents(""); err == nil {
+		for _, ea := range existingAgents {
+			if ea.Status == "online" {
+				onlineByName[strings.ToLower(strings.TrimSpace(ea.CanonicalName))] = true
+				if ea.LastConversationID != "" {
+					onlineBySID[ea.LastConversationID] = true
+				}
+			}
+		}
+	}
+
 	for _, a := range agentsList {
 		sp := resolveAgentSpace(a)
 		role := a.Role
@@ -355,6 +369,11 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		cli := "claude"
 		if strings.HasPrefix(a.SID, "agy-") {
 			cli = "agy"
+		}
+		// Never duplicate or hold an agent that is already live/online on Crewbell (by ID, name, or SID).
+		if !retiredDup[a.ID] && (onlineByName[strings.ToLower(strings.TrimSpace(nm))] || (a.SID != "" && onlineBySID[a.SID])) {
+			rep.SkippedOnline++
+			continue
 		}
 		// Idempotent re-import: never clobber an already-online Crewbell agent.
 		if existing, err := st.GetAgent(a.ID); err == nil {

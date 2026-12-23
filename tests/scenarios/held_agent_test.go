@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -75,6 +77,16 @@ func TestHeldAgentNeverAutoStartsUntilReleased(t *testing.T) {
 	if len(rec.Launched) != 0 {
 		t.Fatalf("held agent MUST NOT be launched by auto-start; launched=%d", len(rec.Launched))
 	}
+
+	// 3b. Release refuses (409) while peerlink running.json still lists ken, unless force=true.
+	runningFile := filepath.Join(t.TempDir(), "running.json")
+	_ = os.WriteFile(runningFile, []byte(`{"sessions":[{"sid":"sid-ken-live-on-peerlink","name":"ken"}]}`), 0o600)
+	t.Setenv("CREWBELL_PEERLINK_RUNNING_JSON", runningFile)
+	if rr := do("POST", "/v1/agents/release-batch", `{"ids":["`+ken.ID+`"]}`, "owner"); rr.Code != 409 {
+		t.Fatalf("expected 409 when ken is still in peerlink running.json, got %d %s", rr.Code, rr.Body.String())
+	}
+	// Clear running.json (peerlink stopped ken) -> release succeeds cleanly.
+	_ = os.WriteFile(runningFile, []byte(`{}`), 0o600)
 
 	// 4. Owner releases batch -> ken transitions from held to offline, then owner Start launches cleanly.
 	rrRel := do("POST", "/v1/agents/release-batch", `{"ids":["`+ken.ID+`"]}`, "owner")

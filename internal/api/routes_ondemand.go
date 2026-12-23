@@ -357,16 +357,44 @@ func (s *Server) handleStartAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// isRunningInPeerlink checks ~/.peerlink/running.json strictly read-only to prevent
+// releasing a held agent while peerlink still has a live process for it.
+func isRunningInPeerlink(a store.Agent) bool {
+	p := strings.TrimSpace(os.Getenv("CREWBELL_PEERLINK_RUNNING_JSON"))
+	if p == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return false
+		}
+		p = home + string(os.PathSeparator) + ".peerlink" + string(os.PathSeparator) + "running.json"
+	}
+	b, err := os.ReadFile(p)
+	if err != nil || len(b) == 0 {
+		return false
+	}
+	raw := strings.ToLower(string(b))
+	if a.LastConversationID != "" && strings.Contains(raw, strings.ToLower(a.LastConversationID)) {
+		return true
+	}
+	if a.ID != "" && strings.Contains(raw, `"`+strings.ToLower(a.ID)+`"`) {
+		return true
+	}
+	if a.CanonicalName != "" && strings.Contains(raw, `"`+strings.ToLower(a.CanonicalName)+`"`) {
+		return true
+	}
+	return false
+}
+
 func (s *Server) handleReleaseAgent(w http.ResponseWriter, r *http.Request) {
 	if !s.requireOwner(w, r) {
 		return
 	}
+	var body struct {
+		Force bool `json:"force"`
+	}
+	_ = readJSON(r, &body)
 	id := r.PathValue("id")
-	updated, err := s.store.UpdateAgentFields(r.Context(), id, func(a *store.Agent) {
-		if a.Status == "held" {
-			a.Status = "offline"
-		}
-	})
+	cur, err := s.store.GetAgent(id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "agent not found")
 		return
@@ -375,7 +403,20 @@ func (s *Server) handleReleaseAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.log.Info("agent.release", "agent", updated.ID, "name", updated.CanonicalName)
+	if !body.Force && isRunningInPeerlink(cur) {
+		writeErr(w, http.StatusConflict, fmt.Sprintf("agent %s (%s) is still running in peerlink (~/.peerlink/running.json); stop it in peerlink first or pass force=true", cur.CanonicalName, cur.ID))
+		return
+	}
+	updated, err := s.store.UpdateAgentFields(r.Context(), id, func(a *store.Agent) {
+		if a.Status == "held" {
+			a.Status = "offline"
+		}
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.log.Info("agent.release", "agent", updated.ID, "name", updated.CanonicalName, "force", body.Force)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent": updated})
 }
 
@@ -384,16 +425,26 @@ func (s *Server) handleReleaseBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		IDs []string `json:"ids"`
+		IDs   []string `json:"ids"`
+		Force bool     `json:"force"`
 	}
 	if err := readJSON(r, &body); err != nil || len(body.IDs) == 0 {
 		writeErr(w, http.StatusBadRequest, "ids array is required")
 		return
 	}
 	var released []string
+	var blocked []string
 	for _, id := range body.IDs {
 		id = strings.TrimSpace(id)
 		if id == "" {
+			continue
+		}
+		cur, err := s.store.GetAgent(id)
+		if err != nil {
+			continue
+		}
+		if !body.Force && isRunningInPeerlink(cur) {
+			blocked = append(blocked, fmt.Sprintf("%s (%s)", cur.CanonicalName, cur.ID))
 			continue
 		}
 		if _, err := s.store.UpdateAgentFields(r.Context(), id, func(a *store.Agent) {
@@ -404,8 +455,12 @@ func (s *Server) handleReleaseBatch(w http.ResponseWriter, r *http.Request) {
 			released = append(released, id)
 		}
 	}
-	s.log.Info("agent.release_batch", "count", len(released), "ids", strings.Join(released, ","))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "released": nonNil(released)})
+	if len(blocked) > 0 && len(released) == 0 {
+		writeErr(w, http.StatusConflict, "still running in peerlink (~/.peerlink/running.json): "+strings.Join(blocked, ", "))
+		return
+	}
+	s.log.Info("agent.release_batch", "count", len(released), "ids", strings.Join(released, ","), "blocked", strings.Join(blocked, ","))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "released": nonNil(released), "blocked": nonNil(blocked)})
 }
 
 // SleepAgent puts a live agent to sleep temporarily (preserving agent_id, name, session, and handoff),
