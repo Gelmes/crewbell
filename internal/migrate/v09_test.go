@@ -30,8 +30,8 @@ func TestImportV09RealPeerlink09170Shapes(t *testing.T) {
 	}`)
 	write("agents.json", `{
 		"agents": [
-			{"id":"a5","name":"insta-graham","cwd":"/proj/ig","sid":"sid-ig-1","summary":"Posts daily","active":true},
-			{"id":"a12","name":"builder","cwd":"/proj/api","sid":"agy-9999","summary":"Builds","active":true}
+			{"id":"a5","name":"insta-graham","cwd":"/proj/ig","sid":"sid-ig-1","summary":"Posts daily","active":1798000000.5},
+			{"id":"a12","name":"builder","cwd":"/proj/api","sid":"agy-9999","summary":"Builds","active":1798000010.2}
 		],
 		"sessions": {},
 		"seq": 54,
@@ -52,8 +52,10 @@ func TestImportV09RealPeerlink09170Shapes(t *testing.T) {
 		{"id":"c3","folder":"/proj/ig","agent":"insta-graham","at":1796869800.0,"prompt":"Old one-off","status":"done","runs":1,"last_run":1796869804.1},
 		{"id":"c28","folder":"/proj/ig","agent":"insta-graham","cron":"0 10 * * 1","prompt":"Monday summary","status":"active"}
 	]`)
-	// Append-only messages.jsonl with patch lines: m1639 is patched to handled/inbox_done; m1640 stays open with default timer.
+	// Append-only messages.jsonl with patch lines & reply_to: m1638 answered via reply_to, m1639 patched handled, m1640 stays open with default timer.
 	write("messages.jsonl", strings.Join([]string{
+		`{"id":"m1638","ts":1797999900,"from":"a5","to":"user","from_space":"content","text":"Replied question?","expects_reply":true}`,
+		`{"id":"m1638r","ts":1797999950,"from":"user","to":"a5","reply_to":"m1638","text":"Yes"}`,
 		`{"id":"m1639","ts":1798000000,"from":"a5","to":"user","from_space":"content","text":"Old question?","expects_reply":true}`,
 		`{"id":"m1639","handled":true,"inbox_done":true}`,
 		`{"id":"m1640","ts":1798000100,"from":"a5","to":"user","from_space":"content","task_id":"t95","text":"Approve reel?","options":["Yes","No"],"expects_reply":true}`,

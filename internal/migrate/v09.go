@@ -46,7 +46,7 @@ type legacyAgent struct {
 	HiredBy  string  `json:"hired_by"`
 	Seen     float64 `json:"seen"`
 	Created  float64 `json:"created"`
-	Active   *bool   `json:"active"`
+	Active   any     `json:"active"`
 }
 
 type legacyTaskNote struct {
@@ -136,8 +136,10 @@ type legacyMessage struct {
 	DefaultValue string   `json:"default_value"`
 	DefaultAt    float64  `json:"default_at"`
 	ExpectsReply bool     `json:"expects_reply"`
+	ReplyTo      string   `json:"reply_to"`
 	Handled      bool     `json:"handled"`
 	InboxDone    bool     `json:"inbox_done"`
+	DefaultDone  bool     `json:"default_done"`
 }
 
 // ImportV09 reads legacy peerlink v0.9 JSON/JSONL state files strictly read-only from srcDir
@@ -172,10 +174,16 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 	schedulesList := readLegacySchedules(filepath.Join(srcDir, "schedules.json"))
 	mergedMsgs, maxMsgNum := readLegacyMessages(srcDir)
 
+	repliedTo := map[string]bool{}
+	for _, m := range mergedMsgs {
+		if strings.TrimSpace(m.ReplyTo) != "" {
+			repliedTo[strings.TrimSpace(m.ReplyTo)] = true
+		}
+	}
 	var openInboxMsgs []legacyMessage
 	for _, m := range mergedMsgs {
 		isUser := strings.EqualFold(m.To, "user") || strings.EqualFold(m.ToKind, "user")
-		closed := m.Handled || m.InboxDone ||
+		closed := m.Handled || m.InboxDone || m.DefaultDone || repliedTo[m.ID] ||
 			strings.EqualFold(m.Status, "closed") ||
 			strings.EqualFold(m.Status, "handled") ||
 			strings.EqualFold(m.Status, "resolved")
