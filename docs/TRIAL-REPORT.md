@@ -102,3 +102,7 @@ Running against real `hc`, `claude`, and `agy` immediately surfaced and resolved
 - During a gradual migration where 1–2 pilot agents run on Crewbell while the rest of the team (including leads like Ken Johnson and Peers Morgan) stays on legacy `peerlink`, there is **no direct message bus link between Crewbell and `peerlink`**:
   - Peer leads on `peerlink` must reach the Crewbell pilot agent via `hc send <terminal_id>` (and the owner via the Crewbell Inbox), rather than `peerlink`'s `send_message`.
   - **Takeaway for cutover planning:** Either (1) build a thin optional `peerlink ↔ Crewbell` bridge extension (using `/v1/events` + `/v1/messages`) for mixed-fleet transitions, or (2) migrate an entire space/team together (starting with the space lead) once the single-agent pilot is validated.
+
+### Pilot Findings — Home Lock File & Port/Dashboard Alignment
+1. **Home directory lock file (`hub.lock`):** Starting a second `crewbell serve` on a different port (`7901`) while an older hub (`7900`) still held the same `--home` (`~/.crewbell`) allowed two hubs to open the same SQLite DB. The hub should acquire an exclusive lock file (`<home>/hub.lock` with PID + port) on startup and refuse to start if another live hub already holds that `--home`.
+2. **Tailscale & Dashboard port alignment:** Tailscale serves `:7900` on the tailnet IP, while this pilot ran on `:7901`. Before full cutover, align the hub port, Tailscale serve target, Project Dashboard tile (notify Peter Makena via Ken), and docs.
