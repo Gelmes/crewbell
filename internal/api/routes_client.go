@@ -18,6 +18,7 @@ import (
 	"github.com/crewbell/crewbell/internal/launcher"
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
+	"github.com/crewbell/crewbell/internal/webauthn"
 )
 
 type clientEvent struct {
@@ -726,19 +727,50 @@ func (s *Server) handleClientAnswerPrompt(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"prompt": formatClientInboxItem(item)})
 }
 
-// handleClientDriveUnlock opens a sliding drive window (30-60m, default 45m).
-// NOTE: Phase A stub; before granting 'drive' to any remote device, verify webauthn_assertion
-// against the device's registered WebAuthn credential (relayed by phone-companion server in Phase A).
+// handleClientDriveUnlock opens a sliding drive window (30-60m, default 45m)
+// after verifying a WebAuthn assertion against the device's registered credential.
 func (s *Server) handleClientDriveUnlock(w http.ResponseWriter, r *http.Request) {
 	dev, isOwner, ok := s.requireClient(w, r, "drive")
 	if !ok {
 		return
 	}
 	var body struct {
-		Minutes           int            `json:"minutes"`
-		WebAuthnAssertion map[string]any `json:"webauthn_assertion,omitempty"`
+		Minutes           int                 `json:"minutes"`
+		WebAuthnAssertion *webauthn.Assertion `json:"webauthn_assertion,omitempty"`
 	}
 	_ = readJSON(r, &body)
+	if !isOwner {
+		cred, hasCred := parseDeviceCredential(dev)
+		if !hasCred {
+			writeErr(w, http.StatusForbidden, "WebAuthn credential registration required before drive unlock")
+			return
+		}
+		if body.WebAuthnAssertion == nil {
+			writeErr(w, http.StatusForbidden, "webauthn_assertion required (request POST /v1/client/drive/challenge first)")
+			return
+		}
+		challenge, entry, ok := s.consumeDriveChallenge(dev.ID)
+		if !ok {
+			writeErr(w, http.StatusForbidden, "missing or expired drive challenge (call POST /v1/client/drive/challenge)")
+			return
+		}
+		rpID, origins := s.webAuthnRPAndOrigins(r)
+		if entry.RPID != "" {
+			rpID = entry.RPID
+		}
+		newCount, err := webauthn.VerifyAssertion(cred, *body.WebAuthnAssertion, challenge, rpID, origins)
+		if err != nil {
+			s.log.Warn("device.drive_unlock_denied", "device", dev.ID, "error", err.Error())
+			writeErr(w, http.StatusForbidden, "WebAuthn verification failed: "+err.Error())
+			return
+		}
+		if newCount > cred.SignCount {
+			cred.SignCount = newCount
+			if raw, err := json.Marshal(cred); err == nil {
+				_ = s.store.UpdateDevicePublicKey(r.Context(), dev.ID, string(raw))
+			}
+		}
+	}
 	mins := body.Minutes
 	if mins < 30 || mins > 60 {
 		mins = 45

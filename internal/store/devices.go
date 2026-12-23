@@ -176,6 +176,19 @@ func (s *Store) UpdateDevicePushSub(ctx context.Context, id, pushSubJSON string)
 	})
 }
 
+func (s *Store) UpdateDevicePublicKey(ctx context.Context, id, publicKey string) error {
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE devices SET public_key = ?, last_seen_at = ? WHERE id = ? AND revoked_at = 0`, publicKey, time.Now().Unix(), id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
 func (s *Store) RevokeDevice(ctx context.Context, id string) error {
 	now := time.Now().Unix()
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {

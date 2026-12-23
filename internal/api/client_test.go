@@ -4,6 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -191,7 +198,7 @@ func TestClientAPIPairingSSERefreshDriveAndRevoke(t *testing.T) {
 		t.Fatalf("second resolve via client should return 409 Conflict, got %d %s", rr.Code, rr.Body.String())
 	}
 
-	// 6. Drive terminal input denied without drive capability, then succeeds after grant + unlock.
+	// 6. Drive terminal input denied without drive capability, then requires WebAuthn assertion for unlock.
 	if rr := do("POST", "/v1/client/agents/"+ag.ID+"/terminal/input", `{"text":"ls"}`, tok, nil); rr.Code != 403 {
 		t.Fatalf("expected 403 without drive capability, got %d", rr.Code)
 	}
@@ -201,8 +208,51 @@ func TestClientAPIPairingSSERefreshDriveAndRevoke(t *testing.T) {
 	if rr := do("POST", "/v1/client/agents/"+ag.ID+"/terminal/input", `{"text":"ls"}`, tok, nil); rr.Code != 403 {
 		t.Fatalf("expected 403 before drive unlock step-up, got %d", rr.Code)
 	}
-	if rr := do("POST", "/v1/client/drive/unlock", `{"minutes":45}`, tok, nil); rr.Code != 200 {
-		t.Fatalf("drive unlock failed: %d %s", rr.Code, rr.Body.String())
+	// Unlock without WebAuthn credential/assertion must be refused (403).
+	if rr := do("POST", "/v1/client/drive/unlock", `{"minutes":45}`, tok, nil); rr.Code != 403 {
+		t.Fatalf("expected 403 for drive unlock without WebAuthn assertion, got %d %s", rr.Code, rr.Body.String())
+	}
+	// Register a real ES256 WebAuthn credential, request challenge, sign assertion, and unlock.
+	waPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	spki, _ := x509.MarshalPKIXPublicKey(&waPriv.PublicKey)
+	regWA := `{"credential_id":"cred-phone-1","public_key":"` + base64.RawURLEncoding.EncodeToString(spki) + `"}`
+	if rr := do("POST", "/v1/client/webauthn/register", regWA, tok, nil); rr.Code != 200 {
+		t.Fatalf("webauthn register failed: %d %s", rr.Code, rr.Body.String())
+	}
+	rrCh := do("POST", "/v1/client/drive/challenge", `{}`, tok, nil)
+	if rrCh.Code != 200 {
+		t.Fatalf("drive challenge failed: %d %s", rrCh.Code, rrCh.Body.String())
+	}
+	var chResp struct {
+		Challenge string `json:"challenge"`
+		RPID      string `json:"rp_id"`
+	}
+	_ = json.Unmarshal(rrCh.Body.Bytes(), &chResp)
+	cdBytes, _ := json.Marshal(map[string]string{
+		"type":      "webauthn.get",
+		"challenge": chResp.Challenge,
+		"origin":    "http://127.0.0.1:7901",
+	})
+	rpHash := sha256.Sum256([]byte(chResp.RPID))
+	authData := make([]byte, 37)
+	copy(authData[:32], rpHash[:])
+	authData[32] = 0x05
+	binary.BigEndian.PutUint32(authData[33:37], 1)
+	cdHash := sha256.Sum256(cdBytes)
+	signed := append(append([]byte(nil), authData...), cdHash[:]...)
+	digest := sha256.Sum256(signed)
+	sig, _ := ecdsa.SignASN1(rand.Reader, waPriv, digest[:])
+	unlockBody, _ := json.Marshal(map[string]any{
+		"minutes": 45,
+		"webauthn_assertion": map[string]string{
+			"credential_id":     "cred-phone-1",
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(cdBytes),
+			"authenticatorData": base64.RawURLEncoding.EncodeToString(authData),
+			"signature":         base64.RawURLEncoding.EncodeToString(sig),
+		},
+	})
+	if rr := do("POST", "/v1/client/drive/unlock", string(unlockBody), tok, nil); rr.Code != 200 {
+		t.Fatalf("drive unlock with valid WebAuthn assertion failed: %d %s", rr.Code, rr.Body.String())
 	}
 
 	// 7. Revoking device immediately invalidates its bearer token.
