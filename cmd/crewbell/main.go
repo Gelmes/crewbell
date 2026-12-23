@@ -40,7 +40,7 @@ func main() {
 	args := os.Args[2:]
 	switch sub {
 	case "version":
-		fmt.Printf("crewbell %s (protocol v%d)\n", version.Version, version.ProtocolVersion)
+		fmt.Printf("crewbell %s (protocol v%d)\n", version.BuildID(), version.ProtocolVersion)
 	case "serve":
 		runServe(args)
 	case "mcp":
@@ -287,6 +287,7 @@ func runOpen(args []string) {
 	res, err := openui.Open(context.Background(), openui.Options{
 		BaseURL:         baseURL,
 		ExpectedVersion: version.Version,
+		ExpectedBuild:   version.BuildID(),
 		StopOldHub: func() error {
 			k, err := api.LoadOrCreateHubKey(*home)
 			if err != nil {

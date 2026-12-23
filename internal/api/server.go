@@ -219,6 +219,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"ok":       true,
 		"name":     "crewbell",
 		"version":  version.Version,
+		"build":    version.BuildID(),
 		"protocol": version.ProtocolVersion,
 	})
 }

@@ -14,6 +14,7 @@ import (
 type Options struct {
 	BaseURL         string
 	ExpectedVersion string
+	ExpectedBuild   string
 	StopOldHub      func() error
 	StartHub        func() error
 	MintLoginURL    func() (string, error)
@@ -48,8 +49,10 @@ func Open(ctx context.Context, o Options) (Result, error) {
 		return o.BaseURL + "/"
 	}
 
-	ok, ver := healthVersion(ctx, o.BaseURL)
-	if ok && (o.ExpectedVersion == "" || ver == "" || ver == o.ExpectedVersion) {
+	ok, ver, build := healthInfo(ctx, o.BaseURL)
+	versionMatches := o.ExpectedVersion == "" || ver == "" || ver == o.ExpectedVersion
+	buildMatches := o.ExpectedBuild == "" || build == o.ExpectedBuild
+	if ok && versionMatches && buildMatches {
 		u := targetURL()
 		return Result{StartedHub: false, URL: u}, o.OpenBrowser(u)
 	}
@@ -67,7 +70,7 @@ func Open(ctx context.Context, o Options) (Result, error) {
 	}
 	deadline := time.Now().Add(o.WaitTimeout)
 	for time.Now().Before(deadline) {
-		if ok, _ := healthVersion(ctx, o.BaseURL); ok {
+		if ok, _, _ := healthInfo(ctx, o.BaseURL); ok {
 			u := targetURL()
 			return Result{StartedHub: true, Replaced: replaced, URL: u}, o.OpenBrowser(u)
 		}
@@ -80,25 +83,26 @@ func Open(ctx context.Context, o Options) (Result, error) {
 	return Result{}, fmt.Errorf("hub did not become healthy at %s within %s", o.BaseURL, o.WaitTimeout)
 }
 
-func healthVersion(ctx context.Context, baseURL string) (bool, string) {
+func healthInfo(ctx context.Context, baseURL string) (bool, string, string) {
 	c := &http.Client{Timeout: 800 * time.Millisecond}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/health", nil)
 	if err != nil {
-		return false, ""
+		return false, "", ""
 	}
 	resp, err := c.Do(req)
 	if err != nil {
-		return false, ""
+		return false, "", ""
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return false, ""
+		return false, "", ""
 	}
 	var body struct {
 		Version string `json:"version"`
+		Build   string `json:"build"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&body)
-	return true, body.Version
+	return true, body.Version, body.Build
 }
 
 // DefaultOpenBrowser launches url in the OS default browser.
