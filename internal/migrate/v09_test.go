@@ -4,127 +4,135 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/crewbell/crewbell/internal/store"
 )
 
-func TestImportV09ReadOnlyPreservesConversationIDsAndCounters(t *testing.T) {
+func TestImportV09RealPeerlink09170Shapes(t *testing.T) {
 	src := t.TempDir()
 	write := func(name, content string) {
 		if err := os.WriteFile(filepath.Join(src, name), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write("config.json", `{"folder_spaces":{"/projects/acme/api":"acme"},"space_leads":{"acme":"a1"}}`)
-	write("agents.json", `{
-		"a1": {"id":"a1","name":"api","cwd":"/projects/acme/api","sid":"11111111-2222-3333-4444-555555555555","summary":"Orders API"},
-		"a2": {"id":"a2","name":"docs","cwd":"/projects/acme/api","sid":"agy-99999999-aaaa-bbbb-cccc-dddddddddddd","summary":"Docs"}
-	}`)
-	write("tasks.json", `[{"id":"t60","owner_agent":"a1","space":"acme","status":"in_progress","title":"Ship pagination","notes":[{"by":"a1","text":"WIP"}]}]`)
-	write("rules.json", `[{"id":"r1","space":"","text":"Keep replies concise","status":"active"}]`)
-	write("counters.json", `{"msg":1250,"task":71,"rule":5,"agent":12}`)
 
-	// Dry-run reads without needing a store.
-	dry, err := ImportV09(context.Background(), src, nil, true)
-	if err != nil || dry.Agents != 2 || dry.ResumableID != 2 || dry.Tasks != 1 || dry.Rules != 1 {
-		t.Fatalf("unexpected dry-run report: %+v err=%v", dry, err)
-	}
-
-	// Real import into in-memory SQLite.
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	defer st.Close()
-
-	rep, err := ImportV09(context.Background(), src, st, false)
-	if err != nil || rep.Agents != 2 {
-		t.Fatalf("import failed: %+v err=%v", rep, err)
-	}
-	a1, err := st.GetAgent("a1")
-	if err != nil || a1.LastConversationID != "11111111-2222-3333-4444-555555555555" || a1.CLIKind != "claude" {
-		t.Fatalf("a1 not preserved cleanly: %+v err=%v", a1, err)
-	}
-	a2, err := st.GetAgent("a2")
-	if err != nil || a2.LastConversationID != "agy-99999999-aaaa-bbbb-cccc-dddddddddddd" || a2.CLIKind != "agy" {
-		t.Fatalf("a2 agy sid not preserved: %+v err=%v", a2, err)
-	}
-	// Next agent allocated must not collide with imported counter (12 -> a13).
-	aNext, err := st.CreateAgent(context.Background(), store.Agent{CanonicalName: "web", Space: "acme"})
-	if err != nil || aNext.ID != "a13" {
-		t.Fatalf("expected counter preserved (a13), got %+v err=%v", aNext, err)
-	}
-}
-
-func TestImportV09SchedulesInboxTimersAndIdempotency(t *testing.T) {
-	src := t.TempDir()
-	write := func(name, content string) {
-		if err := os.WriteFile(filepath.Join(src, name), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
+	// Real peerlink 0.9.170 file shapes (sanitized fixture).
+	write("config.json", `{
+		"folder_spaces": {"/proj/ig": "content", "/proj/api": "projects"},
+		"agent_spaces": {"a5": "content"},
+		"space_leads": {"content": "insta-graham"},
+		"sessions": {
+			"sid-ig-1": {"nickname": "insta-graham", "role": "IG Poster"},
+			"agy-9999": {"nickname": "builder", "role": "Builder"}
 		}
-	}
-	write("config.json", `{"folder_spaces":{"/ig":"content"},"space_leads":{"content":"insta-graham"}}`)
-	write("agents.json", `{
-		"a5": {"id":"a5","name":"insta-graham","cwd":"/ig","sid":"sid-ig-1","role":"IG Poster","summary":"Posts daily"}
 	}`)
+	write("agents.json", `{
+		"agents": [
+			{"id":"a5","name":"insta-graham","cwd":"/proj/ig","sid":"sid-ig-1","summary":"Posts daily","active":true},
+			{"id":"a12","name":"builder","cwd":"/proj/api","sid":"agy-9999","summary":"Builds","active":true}
+		],
+		"sessions": {},
+		"seq": 54,
+		"succeeded_by": {}
+	}`)
+	write("tasks.json", `[
+		{
+			"id":"t95","title":"Ship reel","owner":"insta-graham","space":"content","status":"in_progress",
+			"requester":{"id":"a1","name":"lead"},"jira":"IG-42",
+			"log":[{"ts":1798000010,"by":"a5","text":"Drafted script"}]
+		}
+	]`)
+	write("rules.json", `[
+		{"id":"r5","space":"","text":"Never push","status":"active","requester":{"id":"a1","name":"lead"}}
+	]`)
 	write("schedules.json", `[
-		{"id":"c6","name":"Daily Post","space":"content","target":"insta-graham","cron":"0 9 * * *","gate":"check.ps1","prompt":"Post today","start_if_offline":true},
-		{"id":"c7","name":"Monday Summary","space":"content","target":"insta-graham","cron":"0 10 * * 1","prompt":"Summarize week"}
+		{"id":"c6","folder":"/proj/ig","agent":"insta-graham","cron":"0 9 * * *","gate":"powershell -NoProfile -Command \"exit 0\"","prompt":"Post today","start":true,"status":"active","runs":14,"last_run":1797990000},
+		{"id":"c3","folder":"/proj/ig","agent":"insta-graham","at":1796869800.0,"prompt":"Old one-off","status":"done","runs":1,"last_run":1796869804.1},
+		{"id":"c28","folder":"/proj/ig","agent":"insta-graham","cron":"0 10 * * 1","prompt":"Monday summary","status":"active"}
 	]`)
-	write("messages.json", `[
-		{"id":"m500","ts":1798000000,"from_agent":"a5","to":"user","space":"content","task_id":"t60","text":"Approve reel?","options":["Yes","No"],"default":"Yes","default_at":1798099999,"expects_reply":true,"handled":false,"inbox_done":false}
-	]`)
-	write("rules.json", `[{"id":"r1","space":"","text":"Never push","status":"active"}]`)
-	write("counters.json", `{"schedule":21,"msg":500}`)
+	// Append-only messages.jsonl with patch lines: m1639 is patched to handled/inbox_done; m1640 stays open with default timer.
+	write("messages.jsonl", strings.Join([]string{
+		`{"id":"m1639","ts":1798000000,"from":"a5","to":"user","from_space":"content","text":"Old question?","expects_reply":true}`,
+		`{"id":"m1639","handled":true,"inbox_done":true}`,
+		`{"id":"m1640","ts":1798000100,"from":"a5","to":"user","from_space":"content","task_id":"t95","text":"Approve reel?","options":["Yes","No"],"expects_reply":true}`,
+		`{"id":"m1640","default":"Yes","default_at":1798099999}`,
+	}, "\n")+"\n")
 
-	// 1. Dry-run reports schedules & open inbox items without writing.
+	// 1. Dry-run matches exact source counts & derives counters above max IDs.
 	dry, err := ImportV09(context.Background(), src, nil, true)
-	if err != nil || dry.Schedules != 2 || dry.OpenInboxItems != 1 {
-		t.Fatalf("unexpected dry-run: %+v err=%v", dry, err)
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+	if dry.Agents != 2 || dry.Tasks != 1 || dry.Rules != 1 || dry.Schedules != 3 || dry.SchedulesActive != 2 || dry.SchedulesDone != 1 || dry.OpenInboxItems != 1 {
+		t.Fatalf("unexpected dry-run counts: %+v", dry)
+	}
+	if dry.Counters["agent"] != 54 || dry.Counters["task"] != 95 || dry.Counters["rule"] != 5 || dry.Counters["schedule"] != 28 || dry.Counters["msg"] != 1640 {
+		t.Fatalf("unexpected derived counters: %+v", dry.Counters)
 	}
 
+	// 2. Real import into SQLite.
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 
-	// 2. Real import: schedules are paused, gated schedule queues approval, inbox timer preserved, lead mapped to a5.
 	rep, err := ImportV09(context.Background(), src, st, false)
-	if err != nil || rep.Schedules != 2 || rep.OpenInboxItems != 1 {
-		t.Fatalf("import failed: %+v err=%v", rep, err)
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
 	}
-	sp, _ := st.GetSpace("content")
-	if sp.LeadAgent != "a5" {
-		t.Fatalf("expected space lead mapped to a5, got %q", sp.LeadAgent)
+	a5, _ := st.GetAgent("a5")
+	if a5.Role != "IG Poster" || a5.LastConversationID != "sid-ig-1" || a5.CLIKind != "claude" {
+		t.Fatalf("a5 role/sid not imported from config.sessions: %+v", a5)
 	}
-	c6, err := st.GetSchedule("c6")
-	if err != nil || c6.Enabled || c6.ApprovalStatus != "pending_approval" || c6.TargetAgentID != "a5" {
-		t.Fatalf("expected c6 paused & pending_approval targeting a5, got %+v err=%v", c6, err)
+	a12, _ := st.GetAgent("a12")
+	if a12.CLIKind != "agy" || a12.Role != "Builder" {
+		t.Fatalf("a12 agy/role mismatch: %+v", a12)
 	}
-	c7, err := st.GetSchedule("c7")
-	if err != nil || c7.Enabled || c7.ApprovalStatus != "approved" {
-		t.Fatalf("expected c7 paused & approved, got %+v err=%v", c7, err)
+	tk, _ := st.GetTask("t95")
+	if tk.OwnerAgentID != "a5" || len(tk.Notes) != 1 || tk.Notes[0].Text != "Drafted script" || !strings.Contains(tk.Title, "IG-42") {
+		t.Fatalf("task log/owner/jira not preserved: %+v", tk)
 	}
+	// Done one-off schedule c3 MUST stay done and never queue approval.
+	c3, _ := st.GetSchedule("c3")
+	if c3.Enabled || c3.LastStatus != "done" || c3.LastRunAt == 0 || c3.ApprovalStatus != "done" {
+		t.Fatalf("done one-off c3 would re-fire if unpaused: %+v", c3)
+	}
+	// Active gated+start schedule c6 imported paused with folder, start, gate, last_run, and pending_approval.
+	c6, _ := st.GetSchedule("c6")
+	if c6.Enabled || c6.Cwd != "/proj/ig" || !c6.StartIfOffline || c6.ApprovalStatus != "pending_approval" || c6.LastRunAt != 1797990000 {
+		t.Fatalf("active schedule c6 mismatch: %+v", c6)
+	}
+	// Only m1640 (not patched-closed m1639) is open in Inbox, with its timer intact.
 	inbox, _ := st.ListInbox("open")
-	foundQ, foundSchedApp := false, false
+	foundQ, foundC6 := false, false
 	for _, it := range inbox {
-		if it.Kind == "question" && it.DefaultValue == "Yes" && it.DefaultAt == 1798099999 {
-			foundQ = true
+		if it.Kind == "question" {
+			if it.RefID == "m1639" {
+				t.Fatalf("patched-closed m1639 should not be imported as open inbox item")
+			}
+			if it.RefID == "m1640" && it.DefaultValue == "Yes" && it.DefaultAt == 1798099999 {
+				foundQ = true
+			}
 		}
 		if it.Kind == "schedule_approval" && it.RefID == "c6" {
-			foundSchedApp = true
+			foundC6 = true
 		}
 	}
-	if !foundQ || !foundSchedApp {
-		t.Fatalf("expected open question with timer AND c6 schedule approval, got %+v", inbox)
+	if !foundQ || !foundC6 {
+		t.Fatalf("expected open m1640 with timer and c6 approval, got %+v", inbox)
 	}
-
-	// 3. Mark a5 online, then re-run import idempotently -> a5 is NOT clobbered and no duplicates created.
+	// Next created task must be t96 (no collision with t1..t95).
+	nextT, _ := st.CreateTask(context.Background(), store.Task{Title: "New task", Space: "content"})
+	if nextT.ID != "t96" {
+		t.Fatalf("expected next task t96, got %s", nextT.ID)
+	}
+	// Idempotent re-run skips online agents.
 	_, _ = st.UpdateAgentFields(context.Background(), "a5", func(a *store.Agent) { a.Status = "online" })
 	rep2, err := ImportV09(context.Background(), src, st, false)
-	if err != nil || rep2.SkippedOnline != 1 {
-		t.Fatalf("expected idempotent re-run to skip online a5, got %+v err=%v", rep2, err)
+	if err != nil || rep2.SkippedOnline != 1 || rep.Agents != 2 {
+		t.Fatalf("unexpected idempotent re-run: %+v err=%v", rep2, err)
 	}
 }

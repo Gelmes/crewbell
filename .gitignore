@@ -21,6 +21,8 @@ hub.key
 secrets.json
 events.log*
 trial/real/home/
+trial/peerlink-copy/
+trial/import-check/
 .agents/
 
 # OS & editor junk

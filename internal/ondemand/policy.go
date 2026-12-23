@@ -157,10 +157,18 @@ func BuildContextPack(st *store.Store, a store.Agent) string {
 	}
 
 	out := strings.TrimSpace(b.String())
-	if len(out) > MaxContextPackChars {
-		out = out[:MaxContextPackChars-1] + "…"
+	return trimRunes(out, MaxContextPackChars)
+}
+
+func trimRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
 	}
-	return out
+	if maxRunes <= 1 {
+		return "…"
+	}
+	return string(r[:maxRunes-1]) + "…"
 }
 
 const MaxTurnContextChars = 1800
@@ -187,13 +195,13 @@ func BuildTurnContext(st *store.Store, a store.Agent) string {
 		if len(owed) > 0 {
 			b.WriteString("You owe a reply:\n")
 			for _, th := range owed {
-				fmt.Fprintf(&b, "- cb:%s from %s: %s\n", th.ID, th.FromName, th.Text)
+				fmt.Fprintf(&b, "- cb:%s from %s: %s\n", th.ID, th.FromName, trimRunes(th.Text, 120))
 			}
 		}
 		if len(waiting) > 0 {
 			b.WriteString("Waiting on:\n")
 			for _, th := range waiting {
-				fmt.Fprintf(&b, "- cb:%s to %s: %s\n", th.ID, th.ToRef, th.Text)
+				fmt.Fprintf(&b, "- cb:%s to %s: %s\n", th.ID, th.ToRef, trimRunes(th.Text, 120))
 			}
 		}
 	}
@@ -224,10 +232,7 @@ func BuildTurnContext(st *store.Store, a store.Agent) string {
 	}
 
 	out := strings.TrimSpace(b.String())
-	if len(out) > MaxTurnContextChars {
-		out = out[:MaxTurnContextChars-1] + "…"
-	}
-	return out
+	return trimRunes(out, MaxTurnContextChars)
 }
 
 // ParseClaudeTranscriptUsage reads a Claude Code JSONL transcript and returns:

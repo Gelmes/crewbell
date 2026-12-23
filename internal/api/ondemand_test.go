@@ -113,17 +113,30 @@ func TestOnDemandLifecycleCapAndTerminalSecurity(t *testing.T) {
 		t.Fatalf("expected launcher Spec.PermissionMode=full_auto, got %q", lastSpec.PermissionMode)
 	}
 
-	// 9. Always-on per-session / per-turn context injection (rules, space/role, open threads, peers)
-	// works on BOTH resumed /v1/agents/context-pack and /v1/agents/turn-context.
+	// 9. Always-on per-session / delta-only per-turn context injection.
 	if rr := do("POST", "/v1/rules", `{"space":"demo","text":"Never push to remote repos","status":"active"}`, "owner"); rr.Code != 201 {
 		t.Fatalf("create rule failed: %d %s", rr.Code, rr.Body.String())
 	}
 	tokLatest := lastSpec.Token
+	// First turn-context returns rules & peers.
 	rrTurn := do("GET", "/v1/agents/turn-context", "", tokLatest)
 	if rrTurn.Code != 200 || !bytes.Contains(rrTurn.Body.Bytes(), []byte("Never push to remote repos")) || !bytes.Contains(rrTurn.Body.Bytes(), []byte("a-two")) {
 		t.Fatalf("expected rules and peer roster in turn-context, got %d %s", rrTurn.Code, rrTurn.Body.String())
 	}
-	// Second call to /v1/agents/context-pack (resumed / non-fresh) still returns compact turn context!
+	// Second turn-context with no changes returns empty string (unchanged: true) to save tokens.
+	rrSame := do("GET", "/v1/agents/turn-context", "", tokLatest)
+	if rrSame.Code != 200 || !bytes.Contains(rrSame.Body.Bytes(), []byte(`"unchanged":true`)) || !bytes.Contains(rrSame.Body.Bytes(), []byte(`"turn_context":""`)) {
+		t.Fatalf("expected unchanged empty turn-context on repeat turn, got %d %s", rrSame.Code, rrSame.Body.String())
+	}
+	// Adding a new rule triggers a delta on the next turn-context!
+	if rr := do("POST", "/v1/rules", `{"space":"demo","text":"Keep commits local","status":"active"}`, "owner"); rr.Code != 201 {
+		t.Fatalf("create rule 2 failed: %d", rr.Code)
+	}
+	rrDelta := do("GET", "/v1/agents/turn-context", "", tokLatest)
+	if rrDelta.Code != 200 || !bytes.Contains(rrDelta.Body.Bytes(), []byte("Keep commits local")) {
+		t.Fatalf("expected updated delta turn-context after new rule, got %d %s", rrDelta.Code, rrDelta.Body.String())
+	}
+	// SessionStart (/v1/agents/context-pack) on resumed/compacted session still returns full compact block.
 	_ = do("GET", "/v1/agents/context-pack", "", tokLatest)
 	rrResumed := do("GET", "/v1/agents/context-pack", "", tokLatest)
 	if rrResumed.Code != 200 || !bytes.Contains(rrResumed.Body.Bytes(), []byte("Never push to remote repos")) {

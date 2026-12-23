@@ -2,6 +2,7 @@ package schedules
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,17 +17,22 @@ import (
 	"github.com/crewbell/crewbell/internal/store"
 )
 
+const DefaultGraceWindow = time.Hour
+
 type Hooks struct {
 	EnsureRunning func(ctx context.Context, agentID string) error
-	RunGate       func(ctx context.Context, cwd, cmd string) (bool, string)
+	// RunGate returns (skip=true, output) ONLY when the gate exited cleanly with a non-zero exit code.
+	// Errors or timeouts return skip=false so the scheduled prompt still sends (matching peerlink).
+	RunGate func(ctx context.Context, cwd, cmd string) (shouldSkip bool, output string)
 }
 
 type Runner struct {
-	store  *store.Store
-	broker *delivery.Broker
-	log    *events.Logger
-	hooks  Hooks
-	nowFn  func() time.Time
+	store       *store.Store
+	broker      *delivery.Broker
+	log         *events.Logger
+	hooks       Hooks
+	graceWindow time.Duration
+	nowFn       func() time.Time
 
 	mu          sync.Mutex
 	lastFiredAt map[string]string // scheduleID -> "YYYY-MM-DD HH:MM"
@@ -41,19 +47,23 @@ func NewRunner(st *store.Store, broker *delivery.Broker, log *events.Logger, hoo
 		broker:      broker,
 		log:         log,
 		hooks:       hooks,
+		graceWindow: DefaultGraceWindow,
 		nowFn:       time.Now,
 		lastFiredAt: make(map[string]string),
 	}
 }
 
 func (r *Runner) SetNowFunc(fn func() time.Time) { r.nowFn = fn }
+func (r *Runner) SetGraceWindow(d time.Duration) { r.graceWindow = d }
 
+// defaultRunGate executes gate_cmd through cmd /C on Windows (sh -c elsewhere), matching peerlink.
+// Only a clean non-zero exit skips; a timeout or exec error returns shouldSkip=false so the prompt still sends.
 func defaultRunGate(ctx context.Context, cwd, cmdStr string) (bool, string) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var c *exec.Cmd
 	if runtime.GOOS == "windows" {
-		c = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", cmdStr)
+		c = exec.CommandContext(ctx, "cmd", "/C", cmdStr)
 	} else {
 		c = exec.CommandContext(ctx, "sh", "-c", cmdStr)
 	}
@@ -61,16 +71,28 @@ func defaultRunGate(ctx context.Context, cwd, cmdStr string) (bool, string) {
 		c.Dir = cwd
 	}
 	out, err := c.CombinedOutput()
-	if err != nil {
-		return false, strings.TrimSpace(string(out))
+	outStr := strings.TrimSpace(string(out))
+	if err == nil {
+		return false, outStr // exit 0 -> proceed
 	}
-	return true, strings.TrimSpace(string(out))
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return false, "gate timeout (proceeding anyway): " + outStr
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() != 0 {
+		return true, outStr // clean non-zero exit -> skip
+	}
+	return false, "gate exec error (proceeding anyway): " + err.Error()
 }
 
-// Tick checks all enabled & approved schedules due at now and executes them.
+// Tick checks all enabled & approved schedules due at now (or within the catch-up grace window).
 func (r *Runner) Tick(ctx context.Context) {
 	now := r.nowFn()
 	minKey := now.Format("2006-01-02 15:04")
+	grace := r.graceWindow
+	if grace <= 0 {
+		grace = DefaultGraceWindow
+	}
 	list, err := r.store.ListSchedules("")
 	if err != nil {
 		return
@@ -79,11 +101,38 @@ func (r *Runner) Tick(ctx context.Context) {
 		if !sc.Enabled || sc.ApprovalStatus != "approved" {
 			continue
 		}
+		// Persisted same-minute dedup survives hub restarts.
+		if sc.LastRunAt > 0 && time.Unix(sc.LastRunAt, 0).In(now.Location()).Format("2006-01-02 15:04") == minKey {
+			continue
+		}
+
 		due := false
 		if sc.Kind == "at" {
-			due = sc.AtUnix > 0 && now.Unix() >= sc.AtUnix && sc.LastRunAt == 0
+			if sc.AtUnix > 0 && sc.LastRunAt == 0 && now.Unix() >= sc.AtUnix {
+				late := time.Duration(now.Unix()-sc.AtUnix) * time.Second
+				if late > grace {
+					r.markMissed(ctx, sc, now.Unix(), fmt.Sprintf("missed by %s (beyond %s grace window)", late.Round(time.Minute), grace))
+					continue
+				}
+				due = true
+			}
 		} else {
-			due = MatchCron(sc.CronExpr, now)
+			if MatchCron(sc.CronExpr, now) {
+				due = true
+			} else if sc.LastRunAt > 0 {
+				// Catch-up: check if a cron minute fired within the grace window strictly after LastRunAt.
+				graceMins := int(grace / time.Minute)
+				for back := 1; back <= graceMins; back++ {
+					cand := now.Add(-time.Duration(back) * time.Minute)
+					if cand.Unix() <= sc.LastRunAt {
+						break
+					}
+					if MatchCron(sc.CronExpr, cand) {
+						due = true
+						break
+					}
+				}
+			}
 		}
 		if !due {
 			continue
@@ -100,6 +149,28 @@ func (r *Runner) Tick(ctx context.Context) {
 	}
 }
 
+func (r *Runner) markMissed(ctx context.Context, sc store.Schedule, nowUnix int64, note string) {
+	_, _ = r.store.UpdateSchedule(ctx, sc.ID, func(s *store.Schedule) {
+		s.LastRunAt = nowUnix
+		s.LastStatus = "missed"
+		s.LastNote = note
+		if s.Kind == "at" {
+			s.Enabled = false
+		}
+	})
+	_, _ = r.store.CreateInboxItem(ctx, store.InboxItem{
+		Kind:    "fyi",
+		Space:   sc.Space,
+		RefID:   sc.ID,
+		Title:   fmt.Sprintf("Missed schedule %s (%s)", sc.ID, sc.Name),
+		Body:    note,
+		Options: []string{"Dismiss"},
+	})
+	if r.log != nil {
+		r.log.Info("schedule.missed", "schedule", sc.ID, "note", note)
+	}
+}
+
 // Fire executes one schedule immediately (honoring gate_cmd, prompt_file, start_if_offline, and one-off auto-disable).
 func (r *Runner) Fire(ctx context.Context, id string) (store.Schedule, error) {
 	sc, err := r.store.GetSchedule(id)
@@ -112,8 +183,8 @@ func (r *Runner) Fire(ctx context.Context, id string) (store.Schedule, error) {
 	now := r.nowFn().Unix()
 
 	if strings.TrimSpace(sc.GateCmd) != "" {
-		ok, out := r.hooks.RunGate(ctx, sc.Cwd, sc.GateCmd)
-		if !ok {
+		shouldSkip, out := r.hooks.RunGate(ctx, sc.Cwd, sc.GateCmd)
+		if shouldSkip {
 			if r.log != nil {
 				r.log.Info("schedule.gate_skip", "schedule", sc.ID, "name", sc.Name)
 			}
@@ -232,7 +303,6 @@ func matchField(spec string, val, minV, maxV int) bool {
 		if err != nil {
 			return false
 		}
-		// Allow 7 as Sunday in dow field.
 		if maxV == 7 && n == 7 {
 			n = 0
 		}

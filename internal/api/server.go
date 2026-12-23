@@ -40,6 +40,7 @@ type Server struct {
 	termMu        sync.Mutex
 	terminals     map[string]string // agent_id -> terminal_ref
 	freshLaunches map[string]bool   // agent_id -> inject Start Context Pack on next SessionStart
+	turnCtxHash   map[string]string // "agent_id:gen" -> sha256 of last injected turn context
 	wakeQueue     []string          // FIFO wake queue when max_live_agents cap is reached
 	pairMu        sync.Mutex
 	pairCodes     map[string]pairCodeEntry
@@ -66,6 +67,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		auth:          NewAuthGuard(hubKey),
 		terminals:     make(map[string]string),
 		freshLaunches: make(map[string]bool),
+		turnCtxHash:   make(map[string]string),
 		pairCodes:     make(map[string]pairCodeEntry),
 		clientBus:     newClientEventBus(),
 		log:           log,

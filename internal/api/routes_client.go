@@ -50,13 +50,36 @@ func (sub *clientSub) allows(eventType string) bool {
 }
 
 type clientEventBus struct {
-	mu   sync.Mutex
-	seq  atomic.Int64
-	subs map[chan clientEvent]*clientSub
+	mu      sync.Mutex
+	seq     atomic.Int64
+	subs    map[chan clientEvent]*clientSub
+	history []clientEvent // bounded ring of recent events for Last-Event-ID replay
 }
+
+const maxClientEventHistory = 256
 
 func newClientEventBus() *clientEventBus {
 	return &clientEventBus{subs: make(map[chan clientEvent]*clientSub)}
+}
+
+func (b *clientEventBus) ReplayAfter(lastSeq int64, dev store.Device, isOwner bool) []clientEvent {
+	if lastSeq <= 0 {
+		return nil
+	}
+	caps := make(map[string]bool, len(dev.Capabilities))
+	for _, c := range dev.Capabilities {
+		caps[c] = true
+	}
+	sub := &clientSub{deviceID: dev.ID, isOwner: isOwner, caps: caps}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []clientEvent
+	for _, ev := range b.history {
+		if ev.Seq > lastSeq && sub.allows(ev.Event) {
+			out = append(out, ev)
+		}
+	}
+	return out
 }
 
 func (b *clientEventBus) Subscribe(dev store.Device, isOwner bool) chan clientEvent {
@@ -105,6 +128,10 @@ func (b *clientEventBus) Publish(eventType, itemID string, payload any) {
 	}
 	ev := clientEvent{Seq: seq, ID: id, Event: eventType, Ts: time.Now().Unix(), Payload: payload}
 	b.mu.Lock()
+	b.history = append(b.history, ev)
+	if len(b.history) > maxClientEventHistory {
+		b.history = b.history[len(b.history)-maxClientEventHistory:]
+	}
 	for ch, sub := range b.subs {
 		if !sub.allows(eventType) {
 			continue
@@ -390,6 +417,19 @@ func (s *Server) handleClientEvents(w http.ResponseWriter, r *http.Request) {
 	ready, _ := json.Marshal(map[string]any{"device_id": dev.ID, "hub_version": version.Version, "ts": time.Now().Unix()})
 	fmt.Fprintf(w, "event: ready\ndata: %s\n\n", ready)
 	flusher.Flush()
+
+	// Replay any missed buffered events when client reconnects with Last-Event-ID.
+	lastIDRaw := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if lastIDRaw == "" {
+		lastIDRaw = strings.TrimSpace(r.URL.Query().Get("last_event_id"))
+	}
+	if lastSeq, err := strconv.ParseInt(lastIDRaw, 10, 64); err == nil && lastSeq > 0 {
+		for _, ev := range s.clientBus.ReplayAfter(lastSeq, dev, isOwner) {
+			b, _ := json.Marshal(ev)
+			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Event, b)
+		}
+		flusher.Flush()
+	}
 
 	keepalive := time.NewTicker(25 * time.Second)
 	defer keepalive.Stop()

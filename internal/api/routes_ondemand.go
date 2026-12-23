@@ -428,6 +428,21 @@ func (s *Server) handleSleepAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "sleeping"})
 }
 
+func (s *Server) recordTurnContextHash(agentID string, gen int64, ctxText string) (changed bool) {
+	key := fmt.Sprintf("%s:%d", agentID, gen)
+	h := hashClientToken(ctxText)
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	if s.turnCtxHash == nil {
+		s.turnCtxHash = make(map[string]string)
+	}
+	if s.turnCtxHash[key] == h {
+		return false
+	}
+	s.turnCtxHash[key] = h
+	return true
+}
+
 func (s *Server) handleAgentContextPack(w http.ResponseWriter, r *http.Request) {
 	l, ok := s.authLaunch(w, r)
 	if !ok {
@@ -439,6 +454,9 @@ func (s *Server) handleAgentContextPack(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	turnCtx := ondemand.BuildTurnContext(s.store, a)
+	// Always record the hash at SessionStart (startup/resume/clear/compact) so subsequent
+	// turns stay quiet until rules, threads, tasks, or roster actually change.
+	s.recordTurnContextHash(l.AgentID, l.Generation, turnCtx)
 	if s.consumeFreshLaunch(l.AgentID) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"context_pack": ondemand.BuildContextPack(s.store, a),
@@ -447,7 +465,7 @@ func (s *Server) handleAgentContextPack(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
-	// Resumed sessions still receive compact always-on context (rules, space/role, open threads, roster).
+	// Resumed/compacted sessions receive the full compact context block at SessionStart.
 	writeJSON(w, http.StatusOK, map[string]any{
 		"context_pack": turnCtx,
 		"turn_context": turnCtx,
@@ -465,7 +483,13 @@ func (s *Server) handleAgentTurnContext(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "agent not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"turn_context": ondemand.BuildTurnContext(s.store, a)})
+	turnCtx := ondemand.BuildTurnContext(s.store, a)
+	if !s.recordTurnContextHash(l.AgentID, l.Generation, turnCtx) {
+		// Unchanged since SessionStart or previous turn: emit nothing to save tokens.
+		writeJSON(w, http.StatusOK, map[string]any{"turn_context": "", "unchanged": true})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"turn_context": turnCtx, "unchanged": false})
 }
 
 func (s *Server) handleOwnerContextPack(w http.ResponseWriter, r *http.Request) {

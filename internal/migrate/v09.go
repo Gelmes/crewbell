@@ -1,12 +1,14 @@
 package migrate
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,18 +17,73 @@ import (
 
 // Report summarizes what a read-only v0.9 import found (and wrote, unless DryRun is true).
 type Report struct {
-	SourceDir       string   `json:"source_dir"`
-	DryRun          bool     `json:"dry_run"`
-	Spaces          int      `json:"spaces"`
-	Agents          int      `json:"agents"`
-	Tasks           int      `json:"tasks"`
-	Rules           int      `json:"rules"`
-	Schedules       int      `json:"schedules"`
-	OpenInboxItems  int      `json:"open_inbox_items"`
-	Counters        int      `json:"counters"`
-	ResumableID     int      `json:"resumable_conversation_ids"`
-	SkippedOnline   int      `json:"skipped_online_agents,omitempty"`
-	Collisions      []string `json:"collisions,omitempty"`
+	SourceDir       string           `json:"source_dir"`
+	DryRun          bool             `json:"dry_run"`
+	Spaces          int              `json:"spaces"`
+	Agents          int              `json:"agents"`
+	Tasks           int              `json:"tasks"`
+	Rules           int              `json:"rules"`
+	Schedules       int              `json:"schedules"`
+	SchedulesActive int              `json:"schedules_active"`
+	SchedulesDone   int              `json:"schedules_done"`
+	OpenInboxItems  int              `json:"open_inbox_items"`
+	Counters        map[string]int64 `json:"counters,omitempty"`
+	ResumableID     int              `json:"resumable_conversation_ids"`
+	SkippedOnline   int              `json:"skipped_online_agents,omitempty"`
+	Collisions      []string         `json:"collisions,omitempty"`
+}
+
+type legacyAgent struct {
+	ID       string  `json:"id"`
+	Name     string  `json:"name"`
+	Cwd      string  `json:"cwd"`
+	SID      string  `json:"sid"`
+	Role     string  `json:"role"`
+	Summary  string  `json:"summary"`
+	Headline string  `json:"headline"`
+	Terminal string  `json:"terminal"`
+	IsWorker bool    `json:"is_worker"`
+	HiredBy  string  `json:"hired_by"`
+	Seen     float64 `json:"seen"`
+	Created  float64 `json:"created"`
+	Active   *bool   `json:"active"`
+}
+
+type legacyTaskNote struct {
+	By      string  `json:"by"`
+	Text    string  `json:"text"`
+	Blocked bool    `json:"blocked"`
+	Ts      float64 `json:"ts"`
+}
+
+type legacyTask struct {
+	ID         string           `json:"id"`
+	Parent     string           `json:"parent"`
+	Owner      string           `json:"owner"`
+	OwnerID    string           `json:"owner_id"`
+	OwnerAgent string           `json:"owner_agent"`
+	OwnerCwd   string           `json:"owner_cwd"`
+	Space      string           `json:"space"`
+	Status     string           `json:"status"`
+	Title      string           `json:"title"`
+	Text       string           `json:"text"`
+	Note       string           `json:"note"`
+	Jira       string           `json:"jira"`
+	Msg        string           `json:"msg"`
+	Log        []legacyTaskNote `json:"log"`
+	Notes      []legacyTaskNote `json:"notes"`
+	Created    float64          `json:"created"`
+	Updated    float64          `json:"updated"`
+}
+
+type legacyRule struct {
+	ID         string          `json:"id"`
+	Space      string          `json:"space"`
+	Text       string          `json:"text"`
+	Status     string          `json:"status"`
+	ProposedBy string          `json:"proposed_by"`
+	Requester  json.RawMessage `json:"requester"`
+	Created    float64         `json:"created"`
 }
 
 type legacySchedule struct {
@@ -36,6 +93,7 @@ type legacySchedule struct {
 	Target           string  `json:"target"`
 	Agent            string  `json:"agent"`
 	AgentID          string  `json:"agent_id"`
+	Folder           string  `json:"folder"`
 	Cwd              string  `json:"cwd"`
 	Kind             string  `json:"kind"`
 	Cron             string  `json:"cron"`
@@ -46,8 +104,14 @@ type legacySchedule struct {
 	PromptFile       string  `json:"prompt_file"`
 	Gate             string  `json:"gate"`
 	GateCmd          string  `json:"gate_cmd"`
+	Start            bool    `json:"start"`
 	StartIfOffline   bool    `json:"start_if_offline"`
 	StartAgentIfNone bool    `json:"start_agent_if_none"`
+	Status           string  `json:"status"`
+	LastRun          float64 `json:"last_run"`
+	NextRun          float64 `json:"next_run"`
+	Runs             int     `json:"runs"`
+	Note             string  `json:"note"`
 	Created          float64 `json:"created"`
 }
 
@@ -60,8 +124,11 @@ type legacyMessage struct {
 	To           string   `json:"to"`
 	ToKind       string   `json:"to_kind"`
 	Kind         string   `json:"kind"`
+	Status       string   `json:"status"`
 	Text         string   `json:"text"`
 	Space        string   `json:"space"`
+	FromSpace    string   `json:"from_space"`
+	ToSpace      string   `json:"to_space"`
 	TaskID       string   `json:"task_id"`
 	Task         string   `json:"task"`
 	Options      []string `json:"options"`
@@ -73,117 +140,141 @@ type legacyMessage struct {
 	InboxDone    bool     `json:"inbox_done"`
 }
 
-// ImportV09 reads legacy peerlink v0.9 JSON state files strictly read-only from srcDir
-// and imports them idempotently into st (preserving IDs, counters, conversation IDs,
-// paused schedules, open Inbox items with timers, and never clobbering already-online agents).
+// ImportV09 reads legacy peerlink v0.9 JSON/JSONL state files strictly read-only from srcDir
+// and imports them idempotently into st (preserving IDs, derived counters, conversation IDs,
+// roles, task logs, paused/done schedules, open Inbox items with timers, and never clobbering online agents).
 func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool) (Report, error) {
-	rep := Report{SourceDir: srcDir, DryRun: dryRun}
+	rep := Report{SourceDir: srcDir, DryRun: dryRun, Counters: map[string]int64{}}
 
-	// 1. Read legacy files (strictly read-only; missing files are tolerated cleanly).
+	// 1. Read config.json (folder_spaces, agent_spaces, space_parents, space_leads, sessions[<sid>]).
 	var cfg struct {
 		FolderSpaces map[string]string `json:"folder_spaces"`
+		AgentSpaces  map[string]string `json:"agent_spaces"`
 		SpaceParents map[string]string `json:"space_parents"`
 		SpaceLeads   map[string]string `json:"space_leads"`
+		Sessions     map[string]struct {
+			Nickname string `json:"nickname"`
+			Role     string `json:"role"`
+		} `json:"sessions"`
 	}
 	readJSONFile(filepath.Join(srcDir, "config.json"), &cfg)
 
-	var agentsMap map[string]struct {
-		ID       string  `json:"id"`
-		Name     string  `json:"name"`
-		Cwd      string  `json:"cwd"`
-		SID      string  `json:"sid"`
-		Role     string  `json:"role"`
-		Summary  string  `json:"summary"`
-		Headline string  `json:"headline"`
-		IsWorker bool    `json:"is_worker"`
-		HiredBy  string  `json:"hired_by"`
-		Seen     float64 `json:"seen"`
-		Created  float64 `json:"created"`
-	}
-	readJSONFile(filepath.Join(srcDir, "agents.json"), &agentsMap)
+	// 2. Read agents.json: supports real peerlink 0.9.170 {"agents":[...],"seq":N} AND legacy map format.
+	agentsList, agentSeq := readLegacyAgents(filepath.Join(srcDir, "agents.json"))
 
-	var tasksList []struct {
-		ID         string `json:"id"`
-		Parent     string `json:"parent"`
-		OwnerAgent string `json:"owner_agent"`
-		OwnerCwd   string `json:"owner_cwd"`
-		Space      string `json:"space"`
-		Status     string `json:"status"`
-		Title      string `json:"title"`
-		Notes      []struct {
-			By      string  `json:"by"`
-			Text    string  `json:"text"`
-			Blocked bool    `json:"blocked"`
-			Ts      float64 `json:"ts"`
-		} `json:"notes"`
-		Created float64 `json:"created"`
-		Updated float64 `json:"updated"`
-	}
+	// 3. Read tasks.json, rules.json, schedules.json, and messages.jsonl (+ .1 / messages.json).
+	var tasksList []legacyTask
 	readJSONFile(filepath.Join(srcDir, "tasks.json"), &tasksList)
 
-	var rulesList []struct {
-		ID         string  `json:"id"`
-		Space      string  `json:"space"`
-		Text       string  `json:"text"`
-		Status     string  `json:"status"`
-		ProposedBy string  `json:"proposed_by"`
-		Created    float64 `json:"created"`
-	}
+	var rulesList []legacyRule
 	readJSONFile(filepath.Join(srcDir, "rules.json"), &rulesList)
 
 	schedulesList := readLegacySchedules(filepath.Join(srcDir, "schedules.json"))
-
-	var msgsList []legacyMessage
-	readJSONFile(filepath.Join(srcDir, "messages.json"), &msgsList)
+	mergedMsgs, maxMsgNum := readLegacyMessages(srcDir)
 
 	var openInboxMsgs []legacyMessage
-	for _, m := range msgsList {
+	for _, m := range mergedMsgs {
 		isUser := strings.EqualFold(m.To, "user") || strings.EqualFold(m.ToKind, "user")
-		if isUser && !m.Handled && !m.InboxDone && strings.TrimSpace(m.Text) != "" {
+		closed := m.Handled || m.InboxDone ||
+			strings.EqualFold(m.Status, "closed") ||
+			strings.EqualFold(m.Status, "handled") ||
+			strings.EqualFold(m.Status, "resolved")
+		if isUser && !closed && strings.TrimSpace(m.Text) != "" {
 			openInboxMsgs = append(openInboxMsgs, m)
 		}
 	}
 
-	var counters map[string]int64
+	// Derive counters from legacy counters.json (if any) + max numeric IDs seen + agents.seq.
+	counters := map[string]int64{}
 	readJSONFile(filepath.Join(srcDir, "counters.json"), &counters)
+	bumpCounter := func(name string, n int64) {
+		if n > counters[name] {
+			counters[name] = n
+		}
+	}
+	bumpCounter("agent", agentSeq)
+	bumpCounter("msg", maxMsgNum)
+	for _, a := range agentsList {
+		bumpCounter("agent", trailingNumber(a.ID))
+	}
+	for _, t := range tasksList {
+		bumpCounter("task", trailingNumber(t.ID))
+	}
+	for _, r := range rulesList {
+		bumpCounter("rule", trailingNumber(r.ID))
+	}
+	for _, sc := range schedulesList {
+		bumpCounter("schedule", trailingNumber(sc.ID))
+		stLower := strings.ToLower(strings.TrimSpace(sc.Status))
+		if stLower == "done" || stLower == "cancelled" {
+			rep.SchedulesDone++
+		} else {
+			rep.SchedulesActive++
+		}
+	}
 
 	// Collect unique spaces.
 	spaceNames := map[string]struct{}{}
-	for _, sp := range cfg.FolderSpaces {
+	addSpace := func(sp string) {
+		sp = strings.ToLower(strings.TrimSpace(sp))
 		if sp != "" {
-			spaceNames[strings.ToLower(sp)] = struct{}{}
+			spaceNames[sp] = struct{}{}
 		}
 	}
+	for _, sp := range cfg.FolderSpaces {
+		addSpace(sp)
+	}
+	for _, sp := range cfg.AgentSpaces {
+		addSpace(sp)
+	}
 	for sp := range cfg.SpaceParents {
-		spaceNames[strings.ToLower(sp)] = struct{}{}
+		addSpace(sp)
 	}
 	for sp := range cfg.SpaceLeads {
-		spaceNames[strings.ToLower(sp)] = struct{}{}
+		addSpace(sp)
+	}
+	for _, t := range tasksList {
+		addSpace(t.Space)
+	}
+
+	resolveAgentSpace := func(a legacyAgent) string {
+		if sp := cfg.AgentSpaces[a.ID]; sp != "" {
+			return sp
+		}
+		if sp := cfg.AgentSpaces[a.Name]; sp != "" {
+			return sp
+		}
+		if sp := cfg.FolderSpaces[a.Cwd]; sp != "" {
+			return sp
+		}
+		return "default"
 	}
 
 	rep.Spaces = len(spaceNames)
-	rep.Agents = len(agentsMap)
+	rep.Agents = len(agentsList)
 	rep.Tasks = len(tasksList)
 	rep.Rules = len(rulesList)
 	rep.Schedules = len(schedulesList)
 	rep.OpenInboxItems = len(openInboxMsgs)
-	rep.Counters = len(counters)
+	rep.Counters = counters
 
 	seenName := map[string]string{}
 	nameToID := map[string]string{}
-	for id, a := range agentsMap {
-		if a.ID == "" {
-			a.ID = id
-		}
+	for _, a := range agentsList {
 		if strings.TrimSpace(a.SID) != "" {
 			rep.ResumableID++
 		}
-		sp := strings.ToLower(nonEmpty(cfg.FolderSpaces[a.Cwd], "default"))
+		sp := strings.ToLower(resolveAgentSpace(a))
 		nm := nonEmpty(a.Name, a.ID)
+		if a.SID != "" {
+			if sess, ok := cfg.Sessions[a.SID]; ok && sess.Nickname != "" && a.Name == "" {
+				nm = sess.Nickname
+			}
+		}
 		nameToID[strings.ToLower(nm)] = a.ID
 		key := sp + "\x00" + strings.ToLower(nm)
 		if prev, dup := seenName[key]; dup {
-			rep.Collisions = append(rep.Collisions, fmt.Sprintf("agent %s collides with %s on name %q in space %s", a.ID, prev, a.Name, sp))
+			rep.Collisions = append(rep.Collisions, fmt.Sprintf("agent %s collides with %s on name %q in space %s", a.ID, prev, nm, sp))
 		} else {
 			seenName[key] = a.ID
 		}
@@ -211,11 +302,20 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		}
 	}
 
-	for id, a := range agentsMap {
-		if a.ID == "" {
-			a.ID = id
+	for _, a := range agentsList {
+		sp := resolveAgentSpace(a)
+		role := a.Role
+		nm := nonEmpty(a.Name, a.ID)
+		if a.SID != "" {
+			if sess, ok := cfg.Sessions[a.SID]; ok {
+				if role == "" {
+					role = sess.Role
+				}
+				if a.Name == "" && sess.Nickname != "" {
+					nm = sess.Nickname
+				}
+			}
 		}
-		sp := nonEmpty(cfg.FolderSpaces[a.Cwd], "default")
 		cli := "claude"
 		if strings.HasPrefix(a.SID, "agy-") {
 			cli = "agy"
@@ -230,8 +330,8 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 				if a.SID != "" {
 					ag.LastConversationID = a.SID
 				}
-				if a.Role != "" {
-					ag.Role = a.Role
+				if role != "" {
+					ag.Role = role
 				}
 				if a.Summary != "" {
 					ag.Summary = a.Summary
@@ -244,10 +344,10 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		}
 		if _, err := st.CreateAgent(ctx, store.Agent{
 			ID:                 a.ID,
-			CanonicalName:      nonEmpty(a.Name, a.ID),
+			CanonicalName:      nm,
 			Space:              sp,
 			Cwd:                a.Cwd,
-			Role:               a.Role,
+			Role:               role,
 			Summary:            a.Summary,
 			Headline:           a.Headline,
 			CLIKind:            cli,
@@ -260,7 +360,7 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 			LastSeenAt:         tsOr(a.Seen, now),
 		}); err != nil {
 			if err == store.ErrNameTaken {
-				rep.Collisions = append(rep.Collisions, fmt.Sprintf("agent %s (%s in space %s): name collision", a.ID, a.Name, sp))
+				rep.Collisions = append(rep.Collisions, fmt.Sprintf("agent %s (%s in space %s): name collision", a.ID, nm, sp))
 				continue
 			}
 			return rep, err
@@ -274,17 +374,32 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		if _, err := st.GetTask(t.ID); err == nil {
 			continue // idempotent
 		}
-		notes := make([]store.TaskNote, 0, len(t.Notes))
-		for _, n := range t.Notes {
+		rawNotes := t.Log
+		if len(rawNotes) == 0 {
+			rawNotes = t.Notes
+		}
+		notes := make([]store.TaskNote, 0, len(rawNotes)+1)
+		for _, n := range rawNotes {
 			notes = append(notes, store.TaskNote{By: n.By, Text: n.Text, Blocked: n.Blocked, Ts: tsOr(n.Ts, now)})
+		}
+		if strings.TrimSpace(t.Note) != "" && len(notes) == 0 {
+			notes = append(notes, store.TaskNote{By: "import", Text: strings.TrimSpace(t.Note), Ts: tsOr(t.Updated, now)})
+		}
+		owner := nonEmpty(t.OwnerAgent, nonEmpty(t.OwnerID, t.Owner))
+		if mapped, ok := nameToID[strings.ToLower(owner)]; ok {
+			owner = mapped
+		}
+		title := nonEmpty(t.Title, firstLine(t.Text, 120))
+		if strings.TrimSpace(t.Jira) != "" && !strings.Contains(title, t.Jira) {
+			title = fmt.Sprintf("[%s] %s", strings.TrimSpace(t.Jira), title)
 		}
 		if _, err := st.CreateTask(ctx, store.Task{
 			ID:           t.ID,
 			ParentID:     t.Parent,
-			OwnerAgentID: t.OwnerAgent,
+			OwnerAgentID: owner,
 			Space:        nonEmpty(t.Space, "default"),
 			Status:       nonEmpty(t.Status, "open"),
-			Title:        t.Title,
+			Title:        title,
 			Notes:        notes,
 			CreatedAt:    tsOr(t.Created, now),
 		}); err != nil {
@@ -299,12 +414,27 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		if r.ID == "" || strings.TrimSpace(r.Text) == "" {
 			continue
 		}
+		propBy := r.ProposedBy
+		if propBy == "" && len(r.Requester) > 0 {
+			var s string
+			if json.Unmarshal(r.Requester, &s) == nil {
+				propBy = s
+			} else {
+				var obj struct {
+					Name string `json:"name"`
+					ID   string `json:"id"`
+				}
+				if json.Unmarshal(r.Requester, &obj) == nil {
+					propBy = nonEmpty(obj.ID, obj.Name)
+				}
+			}
+		}
 		if _, err := st.CreateRule(ctx, store.Rule{
 			ID:         r.ID,
 			Space:      r.Space,
 			Text:       r.Text,
 			Status:     nonEmpty(r.Status, "active"),
-			ProposedBy: r.ProposedBy,
+			ProposedBy: propBy,
 			CreatedAt:  tsOr(r.Created, now),
 		}); err != nil {
 			if strings.Contains(err.Error(), "UNIQUE constraint failed: rules.id") {
@@ -314,8 +444,10 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		}
 	}
 
-	// Schedules: ALWAYS imported paused (Enabled: false) so nothing double-fires.
-	// Gated or spawning schedules require the owner's Inbox approval before activating.
+	// Schedules:
+	// - "done" / "cancelled" schedules are imported as finished (LastStatus=status, LastRunAt preserved, Enabled=false)
+	//   so unpausing active schedules NEVER re-fires completed one-offs!
+	// - "active" schedules are imported PAUSED (Enabled: false); gated/start schedules queue owner Inbox approval.
 	for _, sc := range schedulesList {
 		if sc.ID != "" {
 			if _, err := st.GetSchedule(sc.ID); err == nil {
@@ -332,23 +464,40 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 			kind = "at"
 		}
 		gate := nonEmpty(sc.GateCmd, sc.Gate)
-		startOff := sc.StartIfOffline || sc.StartAgentIfNone
+		startOff := sc.Start || sc.StartIfOffline || sc.StartAgentIfNone
+		cwd := nonEmpty(sc.Folder, sc.Cwd)
 		target := nonEmpty(sc.AgentID, nonEmpty(sc.Target, sc.Agent))
 		if mapped, ok := nameToID[strings.ToLower(target)]; ok {
 			target = mapped
 		}
-		needsApproval := gate != "" || startOff
+		stLower := strings.ToLower(strings.TrimSpace(sc.Status))
+		isFinished := stLower == "done" || stLower == "cancelled"
+		lastRunAt := int64(sc.LastRun)
+		if isFinished && lastRunAt == 0 {
+			lastRunAt = now // guarantee done one-offs never look unfired
+		}
+		lastStatus := ""
+		if isFinished {
+			lastStatus = stLower
+		}
+		lastNote := strings.TrimSpace(sc.Note)
+		if sc.Runs > 0 {
+			lastNote = strings.TrimSpace(fmt.Sprintf("runs=%d %s", sc.Runs, lastNote))
+		}
+		needsApproval := !isFinished && (gate != "" || startOff)
 		approval := "approved"
-		if needsApproval {
+		if isFinished {
+			approval = stLower
+		} else if needsApproval {
 			approval = "pending_approval"
 		}
 		created, err := st.CreateSchedule(ctx, store.Schedule{
 			ID:             sc.ID,
 			Name:           nonEmpty(sc.Name, sc.ID),
-			Space:          nonEmpty(sc.Space, "default"),
+			Space:          nonEmpty(sc.Space, nonEmpty(cfg.FolderSpaces[cwd], "default")),
 			TargetAgentID:  target,
-			TargetName:     nonEmpty(sc.Target, sc.Agent),
-			Cwd:            sc.Cwd,
+			TargetName:     nonEmpty(sc.Agent, sc.Target),
+			Cwd:            cwd,
 			Kind:           kind,
 			CronExpr:       cronExpr,
 			AtUnix:         atUnix,
@@ -359,6 +508,9 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 			Enabled:        false, // Always paused on import
 			ApprovalStatus: approval,
 			CreatedBy:      "import",
+			LastRunAt:      lastRunAt,
+			LastStatus:     lastStatus,
+			LastNote:       lastNote,
 			CreatedAt:      tsOr(sc.Created, now),
 		})
 		if err != nil {
@@ -389,16 +541,13 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		if ref != "" && seenRef[ref] {
 			continue // idempotent
 		}
-		title := strings.TrimSpace(strings.SplitN(m.Text, "\n", 2)[0])
-		if len(title) > 120 {
-			title = title[:119] + "…"
-		}
+		title := firstLine(m.Text, 120)
 		taskRef := nonEmpty(m.TaskID, m.Task)
 		payload, _ := json.Marshal(map[string]any{"legacy_msg_id": m.ID, "task_id": taskRef})
 		_, err := st.CreateInboxItem(ctx, store.InboxItem{
 			Kind:         "question",
 			AgentID:      nonEmpty(m.FromAgent, m.From),
-			Space:        nonEmpty(m.Space, "default"),
+			Space:        nonEmpty(m.Space, nonEmpty(m.FromSpace, "default")),
 			RefID:        ref,
 			Title:        title,
 			Body:         m.Text,
@@ -419,6 +568,9 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 	if len(counters) > 0 {
 		if err := st.WriteTx(ctx, func(tx *sql.Tx) error {
 			for k, v := range counters {
+				if v <= 0 {
+					continue
+				}
 				if _, err := tx.Exec(`
 					INSERT INTO counters(name, val) VALUES(?, ?)
 					ON CONFLICT(name) DO UPDATE SET val = MAX(counters.val, excluded.val)`, k, v); err != nil {
@@ -431,6 +583,105 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		}
 	}
 	return rep, nil
+}
+
+func readLegacyAgents(path string) ([]legacyAgent, int64) {
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) == 0 {
+		return nil, 0
+	}
+	// Real peerlink 0.9.170 shape: {"agents": [...], "sessions": {...}, "seq": 54, "succeeded_by": {...}}
+	var wrapped struct {
+		Agents []legacyAgent `json:"agents"`
+		Seq    int64         `json:"seq"`
+	}
+	if json.Unmarshal(b, &wrapped) == nil && len(wrapped.Agents) > 0 {
+		return wrapped.Agents, wrapped.Seq
+	}
+	// Fallback: legacy map[id]agent shape
+	var byID map[string]legacyAgent
+	if json.Unmarshal(b, &byID) == nil && len(byID) > 0 {
+		out := make([]legacyAgent, 0, len(byID))
+		for id, a := range byID {
+			if a.ID == "" {
+				a.ID = id
+			}
+			out = append(out, a)
+		}
+		return out, 0
+	}
+	return nil, 0
+}
+
+// readLegacyMessages merges append-only messages.jsonl.1 + messages.jsonl by id in order
+// (falling back to messages.json for legacy fixtures).
+func readLegacyMessages(srcDir string) ([]legacyMessage, int64) {
+	merged := map[string]map[string]any{}
+	var order []string
+	var maxNum int64
+
+	ingestJSONL := func(path string) {
+		f, err := os.Open(path)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			var raw map[string]any
+			if json.Unmarshal([]byte(line), &raw) != nil {
+				continue
+			}
+			id, _ := raw["id"].(string)
+			if id == "" {
+				continue
+			}
+			if n := trailingNumber(id); n > maxNum {
+				maxNum = n
+			}
+			cur, exists := merged[id]
+			if !exists {
+				cur = make(map[string]any, len(raw))
+				merged[id] = cur
+				order = append(order, id)
+			}
+			for k, v := range raw {
+				cur[k] = v
+			}
+		}
+	}
+
+	ingestJSONL(filepath.Join(srcDir, "messages.jsonl.1"))
+	ingestJSONL(filepath.Join(srcDir, "messages.jsonl"))
+
+	if len(order) > 0 {
+		out := make([]legacyMessage, 0, len(order))
+		for _, id := range order {
+			b, err := json.Marshal(merged[id])
+			if err != nil {
+				continue
+			}
+			var m legacyMessage
+			if json.Unmarshal(b, &m) == nil {
+				out = append(out, m)
+			}
+		}
+		return out, maxNum
+	}
+
+	var fallback []legacyMessage
+	readJSONFile(filepath.Join(srcDir, "messages.json"), &fallback)
+	for _, m := range fallback {
+		if n := trailingNumber(m.ID); n > maxNum {
+			maxNum = n
+		}
+	}
+	return fallback, maxNum
 }
 
 func readLegacySchedules(path string) []legacySchedule {
@@ -462,6 +713,26 @@ func readJSONFile(path string, dst any) {
 		return
 	}
 	_ = json.Unmarshal(b, dst)
+}
+
+func trailingNumber(id string) int64 {
+	i := len(id)
+	for i > 0 && id[i-1] >= '0' && id[i-1] <= '9' {
+		i--
+	}
+	if i == len(id) {
+		return 0
+	}
+	n, _ := strconv.ParseInt(id[i:], 10, 64)
+	return n
+}
+
+func firstLine(s string, max int) string {
+	s = strings.TrimSpace(strings.SplitN(s, "\n", 2)[0])
+	if len(s) > max {
+		return s[:max-1] + "…"
+	}
+	return s
 }
 
 func tsOr(f float64, fallback int64) int64 {
