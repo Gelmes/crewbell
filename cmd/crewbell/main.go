@@ -111,6 +111,24 @@ func runServe(args []string) {
 	}
 	defer log.Close()
 
+	if hubLock.Reclaimed != nil {
+		log.Warn("hub.stale_lock_reclaimed",
+			"dead_pid", hubLock.Reclaimed.PID,
+			"dead_port", hubLock.Reclaimed.Port,
+			"dead_started_at", hubLock.Reclaimed.StartedAt,
+			"new_pid", os.Getpid())
+	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("hub.fatal", "reason", "panic", "error", fmt.Sprint(r), "pid", os.Getpid())
+			_ = log.Close()
+			_ = hubLock.Release()
+			fmt.Fprintf(os.Stderr, "crewbell: fatal panic: %v\n", r)
+			os.Exit(1)
+		}
+	}()
+
 	hubKey, err := api.LoadOrCreateHubKey(*home)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crewbell: hub key: %v\n", err)
@@ -150,13 +168,16 @@ func runServe(args []string) {
 		_ = srv.Shutdown(shCtx)
 	}()
 
-	log.Info("hub.start", "addr", addr, "version", version.Version)
-	fmt.Printf("crewbell %s listening on http://%s (home: %s)\n", version.Version, addr, *home)
+	log.Info("hub.start", "addr", addr, "version", version.Version, "build", version.BuildID(), "pid", os.Getpid())
+	fmt.Printf("crewbell %s listening on http://%s (home: %s)\n", version.BuildID(), addr, *home)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Error("hub.fatal", "reason", "listen_error", "addr", addr, "error", err.Error(), "pid", os.Getpid())
 		fmt.Fprintf(os.Stderr, "crewbell: listen: %v\n", err)
+		_ = log.Close()
+		_ = hubLock.Release()
 		os.Exit(1)
 	}
-	log.Info("hub.stop")
+	log.Info("hub.stop", "reason", "shutdown", "pid", os.Getpid())
 }
 
 func crewbellPID() string {
@@ -257,12 +278,28 @@ func writeRPCProxyError(w io.Writer, reqLine string, code int, msg string) {
 func runStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	port := fs.Int("port", version.DefaultPort, "hub port")
+	home := fs.String("home", defaultHome(), "data directory")
 	_ = fs.Parse(args)
 
+	hubKey, _ := api.LoadOrCreateHubKey(*home)
+	req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/v1/status", *port), nil)
+	if hubKey != "" {
+		req.Header.Set("X-Crewbell-Key", hubKey)
+	}
 	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/v1/status", *port))
+	resp, err := client.Do(req)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "crewbell: hub not reachable on 127.0.0.1:%d (%v)\n", *port, err)
+		lockSt, _ := lifecycle.InspectHubLock(*home)
+		switch {
+		case lockSt.Stale:
+			fmt.Fprintf(os.Stderr, "crewbell: hub not reachable on 127.0.0.1:%d — STALE hub.lock found for dead pid=%d (port=%d, started=%s); previous hub exited uncleanly\n",
+				*port, lockSt.Info.PID, lockSt.Info.Port, lockSt.Info.StartedAt)
+		case lockSt.Present && lockSt.Alive:
+			fmt.Fprintf(os.Stderr, "crewbell: hub not reachable on 127.0.0.1:%d, but hub.lock points to live pid=%d (port=%d)\n",
+				*port, lockSt.Info.PID, lockSt.Info.Port)
+		default:
+			fmt.Fprintf(os.Stderr, "crewbell: hub not reachable on 127.0.0.1:%d (%v)\n", *port, err)
+		}
 		os.Exit(1)
 	}
 	defer resp.Body.Close()
@@ -303,9 +340,7 @@ func runOpen(args []string) {
 			return err
 		},
 		StartHub: func() error {
-			cmd := exec.Command(exe, "serve", "--port", fmt.Sprint(*port), "--home", *home)
-			detachCmd(cmd)
-			return cmd.Start()
+			return startDetached(exe, "serve", "--port", fmt.Sprint(*port), "--home", *home)
 		},
 		MintLoginURL: func() (string, error) {
 			k, err := api.LoadOrCreateHubKey(*home)
@@ -378,9 +413,7 @@ func runRestart(args []string) {
 		BaseURL: fmt.Sprintf("http://127.0.0.1:%d", *port),
 		HubKey:  hubKey,
 		StartHub: func() error {
-			cmd := exec.Command(exe, "serve", "--port", fmt.Sprint(*port), "--home", *home)
-			detachCmd(cmd)
-			return cmd.Start()
+			return startDetached(exe, "serve", "--port", fmt.Sprint(*port), "--home", *home)
 		},
 	})
 	if err != nil {

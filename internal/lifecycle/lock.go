@@ -18,10 +18,37 @@ type HubLockInfo struct {
 	StartedAt string `json:"started_at"`
 }
 
+// HubLockStatus summarizes whether hub.lock exists and whether its PID is still alive.
+type HubLockStatus struct {
+	Present bool        `json:"present"`
+	Alive   bool        `json:"alive"`
+	Stale   bool        `json:"stale"`
+	Info    HubLockInfo `json:"info"`
+}
+
 // HubLock represents an exclusive lock on a Crewbell --home directory.
 type HubLock struct {
-	path string
-	info HubLockInfo
+	path      string
+	info      HubLockInfo
+	Reclaimed *HubLockInfo // non-nil when AcquireHubLock removed a stale lock from a dead PID
+}
+
+// InspectHubLock checks hub.lock in home and reports whether it is absent, alive, or stale.
+func InspectHubLock(home string) (HubLockStatus, error) {
+	info, err := ReadHubLock(home)
+	if errors.Is(err, os.ErrNotExist) {
+		return HubLockStatus{}, nil
+	}
+	if err != nil {
+		return HubLockStatus{Present: true, Stale: true}, err
+	}
+	alive := info.PID > 0 && isProcessAlive(info.PID)
+	return HubLockStatus{
+		Present: true,
+		Alive:   alive,
+		Stale:   !alive,
+		Info:    info,
+	}, nil
 }
 
 // ReadHubLock reads the current hub.lock metadata from home, if present.
@@ -55,6 +82,7 @@ func AcquireHubLock(home string, port int) (*HubLock, error) {
 	}
 	payload = append(payload, '\n')
 
+	var reclaimed *HubLockInfo
 	for attempt := 0; attempt < 2; attempt++ {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
@@ -68,7 +96,7 @@ func AcquireHubLock(home string, port int) (*HubLock, error) {
 				_ = os.Remove(path)
 				return nil, cerr
 			}
-			return &HubLock{path: path, info: info}, nil
+			return &HubLock{path: path, info: info, Reclaimed: reclaimed}, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("create hub lock: %w", err)
@@ -79,7 +107,11 @@ func AcquireHubLock(home string, port int) (*HubLock, error) {
 		if rerr == nil && existing.PID > 0 && isProcessAlive(existing.PID) {
 			return nil, fmt.Errorf("another Crewbell hub is already running for %s (pid=%d, port=%d)", home, existing.PID, existing.Port)
 		}
-		// Stale or corrupt lock from a dead process: remove and retry once.
+		// Stale or corrupt lock from a dead process: record it, remove, and retry once.
+		if rerr == nil {
+			cp := existing
+			reclaimed = &cp
+		}
 		_ = os.Remove(path)
 	}
 	return nil, fmt.Errorf("failed to acquire hub lock at %s", path)

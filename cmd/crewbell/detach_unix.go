@@ -8,5 +8,14 @@ import (
 )
 
 func detachCmd(cmd *exec.Cmd) {
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+}
+
+func startDetached(exe string, args ...string) error {
+	cmd := exec.Command(exe, args...)
+	detachCmd(cmd)
+	return cmd.Start()
 }

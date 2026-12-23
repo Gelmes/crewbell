@@ -54,11 +54,24 @@ func TestAcquireHubLockReclaimsStaleLock(t *testing.T) {
 		t.Fatalf("write stale lock: %v", err)
 	}
 
+	st, err := InspectHubLock(home)
+	if err != nil || !st.Present || !st.Stale || st.Alive || st.Info.PID != 99999999 {
+		t.Fatalf("expected InspectHubLock to report stale lock, got %+v err=%v", st, err)
+	}
+
 	lk, err := AcquireHubLock(home, 7901)
 	if err != nil {
 		t.Fatalf("expected stale lock to be reclaimed, got: %v", err)
 	}
 	defer lk.Release()
+	if lk.Reclaimed == nil || lk.Reclaimed.PID != 99999999 {
+		t.Fatalf("expected Reclaimed to record dead pid 99999999, got %+v", lk.Reclaimed)
+	}
+
+	liveSt, err := InspectHubLock(home)
+	if err != nil || !liveSt.Present || !liveSt.Alive || liveSt.Stale {
+		t.Fatalf("expected InspectHubLock to report live lock after acquire, got %+v err=%v", liveSt, err)
+	}
 
 	info, err := ReadHubLock(home)
 	if err != nil {
