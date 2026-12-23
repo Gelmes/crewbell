@@ -298,7 +298,13 @@ A new open-source user on Windows, macOS, or Linux goes from zero to a working m
 
 ## 13. Multi-Machine Server Mode & Phone / Client Pairing
 
-> **Status:** Design Round 2 (incorporating Peers Morgan's Round 1 review + the owner's 12-22 decisions). **Design-first; implementation follows the local pilot.**
+> **Status:** Approved by Peers Morgan (Round 2, with 4 implementation-time notes added below). **Design-first; implementation follows the local pilot.**
+
+**Implementation notes (from Round 2 approval):**
+1. **Node outbox idempotency:** Every queued outbound call carries a node-minted idempotency key (`op_id`), deduped at the hub, so reconnect drains never duplicate messages or acks.
+2. **Offline node revocation:** If a node is offline when revoked, its local agents continue until it reconnects; on reconnect, the hub responds `409 Device Revoked` and the node immediately stops all its local agents and wipes its device key.
+3. **Pairing code hardening:** Pairing codes are single-use, short-lived (~10 minutes), and rate-limited per source to prevent brute-force guessing.
+4. **Per-machine timezones:** Each node reports its local IANA timezone; `WorkdayKey` and `day_end_cutoff` evaluate in each machine's local time rather than the hub's timezone.
 
 Crewbell scales across multiple developer machines and mobile devices using a **single-hub + lightweight-nodes + paired-clients** architecture—replacing ad-hoc per-machine daemons with one unified coordination hub and one Inbox.
 

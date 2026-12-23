@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Crewbell — Visual Workflow Chart &amp; Org Chart Mockup</title>
+<style>
+  :root {
+    --bg: #f9f9f8; --surface: #ffffff; --surface-2: #f2f1ee; --border: #e5e4df; --border-strong: #d4d3cc;
+    --text: #141413; --muted: #5c5b57; --cta-bg: #141413; --cta-text: #ffffff;
+    --copper: #c84b24; --copper-soft: rgba(200,75,36,.10);
+    --green: #15803d; --green-soft: rgba(21,128,61,.10);
+    --amber: #b45309; --amber-soft: rgba(180,83,9,.11);
+    --blue: #0369a1; --blue-soft: rgba(3,105,161,.10);
+    --plum: #6d28d9; --plum-soft: rgba(109,40,217,.09);
+    --red: #b91c1c; --red-soft: rgba(185,28,28,.10);
+    --shadow: 0 1px 2px rgba(20,20,19,.04), 0 4px 12px rgba(20,20,19,.025);
+    --radius: 12px;
+  }
+  [data-theme="dark"] {
+    --bg: #111110; --surface: #191918; --surface-2: #232321; --border: #2c2c29; --border-strong: #3d3d38;
+    --text: #f5f5f3; --muted: #a1a09a; --cta-bg: #f5f5f3; --cta-text: #141413;
+    --copper: #ff8a63; --copper-soft: rgba(234,103,59,.18);
+    --green: #4ade80; --green-soft: rgba(74,222,128,.14);
+    --amber: #fbbf24; --amber-soft: rgba(251,191,36,.15);
+    --blue: #38bdf8; --blue-soft: rgba(56,189,248,.14);
+    --plum: #c4b5fd; --plum-soft: rgba(196,181,253,.14);
+    --red: #f87171; --red-soft: rgba(248,113,113,.15);
+    --shadow: 0 1px 2px rgba(0,0,0,.35);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; background: var(--bg); color: var(--text); display: flex; min-height: 100vh; font-size: 13.5px; line-height: 1.48; }
+  aside.nav { width: 224px; background: var(--surface); border-right: 1px solid var(--border); padding: 18px 12px; display: flex; flex-direction: column; gap: 4px; flex-shrink: 0; }
+  .brand { display: flex; align-items: center; gap: 9px; padding: 4px 10px 18px; font-weight: 800; font-size: 17px; letter-spacing: -.03em; }
+  .brand img { width: 26px; height: 26px; border-radius: 7px; }
+  .nav-btn { display: flex; align-items: center; justify-content: space-between; width: 100%; background: none; border: none; color: var(--muted); padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500; text-align: left; }
+  .nav-btn.active, .nav-btn:hover { background: var(--surface-2); color: var(--text); }
+  .nav-btn.active { font-weight: 650; }
+  .badge { background: var(--copper); color: #fff; font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; }
+  [data-theme="dark"] .badge { color: #141413; }
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--surface); flex-wrap: wrap; }
+  .seg { display: inline-flex; background: var(--surface-2); padding: 3px; border-radius: 9px; border: 1px solid var(--border); }
+  .seg button { border: none; background: transparent; color: var(--muted); padding: 5px 12px; border-radius: 7px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+  .seg button.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+  .btn { border: 1px solid var(--border); background: var(--surface); color: var(--text); padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 12.5px; font-weight: 500; }
+  .btn.primary { background: var(--cta-bg); border-color: var(--cta-bg); color: var(--cta-text); font-weight: 600; }
+  .workspace { flex: 1; display: flex; min-height: 0; }
+  .canvas { flex: 1; padding: 24px; overflow: auto; }
+  .run-banner { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 16px; margin-bottom: 18px; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 6px; font-weight: 600; font-size: 11px; }
+  .chip.done { background: var(--green-soft); color: var(--green); }
+  .chip.running { background: var(--copper-soft); color: var(--copper); }
+  .chip.waiting_human { background: var(--blue-soft); color: var(--blue); }
+  .chip.waiting_slot { background: var(--amber-soft); color: var(--amber); }
+  .chip.neutral { background: var(--surface-2); color: var(--muted); }
+  .chip.plum { background: var(--plum-soft); color: var(--plum); }
+  .id-tag { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted); }
+
+  /* Auto-laid-out DAG columns (GitHub Actions inspired) */
+  .dag { display: flex; align-items: center; gap: 18px; padding: 16px 4px; overflow-x: auto; }
+  .stage { display: flex; flex-direction: column; gap: 12px; position: relative; }
+  .stage-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); font-weight: 700; text-align: center; }
+  .arrow { color: var(--border-strong); font-size: 18px; font-weight: 700; user-select: none; }
+  .node { width: 196px; background: var(--surface); border: 1.5px solid var(--border); border-radius: var(--radius); padding: 12px 13px; box-shadow: var(--shadow); cursor: pointer; transition: border-color .15s, transform .12s; }
+  .node:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+  .node.selected { border-color: var(--copper); box-shadow: 0 0 0 3px var(--copper-soft); }
+  .node.gate { border-style: dashed; border-color: var(--blue); }
+  .node-title { font-weight: 700; font-size: 13px; margin: 5px 0 3px; }
+  .node-meta { font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; margin-top: 6px; }
+  .parallel-box { border: 1px dashed var(--border-strong); border-radius: 14px; padding: 10px; background: var(--surface-2); display: flex; flex-direction: column; gap: 10px; }
+
+  /* Org Chart view */
+  .org-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; }
+  .org-space { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow); }
+  .org-lead { background: var(--copper-soft); border: 1px solid var(--copper); border-radius: 10px; padding: 10px 12px; margin: 10px 0; cursor: pointer; }
+  .org-members { display: flex; flex-direction: column; gap: 8px; padding-left: 16px; border-left: 2px solid var(--border); margin-left: 10px; }
+  .org-member { background: var(--surface-2); border-radius: 9px; padding: 9px 11px; cursor: pointer; border: 1px solid transparent; }
+  .org-member:hover { border-color: var(--border-strong); }
+
+  /* Right-hand Transparency & Prompt Inspector */
+  .inspector { width: 410px; max-width: 92vw; background: var(--surface); border-left: 1px solid var(--border); display: flex; flex-direction: column; flex-shrink: 0; }
+  .insp-head { padding: 14px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+  .insp-tabs { display: flex; gap: 6px; padding: 8px 16px; border-bottom: 1px solid var(--border); }
+  .insp-tabs button { border: none; background: none; padding: 5px 10px; border-radius: 7px; font-size: 12.5px; font-weight: 600; color: var(--muted); cursor: pointer; }
+  .insp-tabs button.active { background: var(--surface-2); color: var(--text); }
+  .insp-body { padding: 14px 16px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 12px; }
+  .field-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin-bottom: 4px; }
+  .box { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; font-size: 12.5px; }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; white-space: pre-wrap; }
+  textarea.prompt-ed { width: 100%; min-height: 92px; border: 1px solid var(--border-strong); background: var(--bg); color: var(--text); border-radius: 8px; padding: 9px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; resize: vertical; }
+  .diff-del { color: var(--red); background: var(--red-soft); display: block; padding: 1px 4px; }
+  .diff-add { color: var(--green); background: var(--green-soft); display: block; padding: 1px 4px; }
+  .ctx-bar { height: 6px; background: var(--border); border-radius: 999px; overflow: hidden; margin-top: 5px; }
+  .ctx-fill { height: 100%; background: var(--green); border-radius: 999px; }
+  .hidden { display: none !important; }
+  @media (max-width: 1020px) { aside.nav { display: none; } .workspace { flex-direction: column; } .inspector { width: 100%; border-left: none; border-top: 1px solid var(--border); } }
+</style>
+</head>
+<body>
+  <aside class="nav">
+    <div class="brand"><img src="logo.svg" alt="Crewbell"> Crewbell</div>
+    <button class="nav-btn"><span>Inbox</span><span class="badge">2</span></button>
+    <button class="nav-btn"><span>Where Things Stand</span></button>
+    <button class="nav-btn active"><span>Workflows &amp; Org</span></button>
+    <button class="nav-btn"><span>Agents &amp; Spaces</span></button>
+    <button class="nav-btn"><span>Cost &amp; RAM</span><span class="chip neutral">1.1 GB</span></button>
+    <button class="nav-btn"><span>Machines</span></button>
+  </aside>
+
+  <div class="main">
+    <div class="topbar">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <div class="seg">
+          <button id="btnHow" class="active">Workflow Chart (How)</button>
+          <button id="btnWho">Org Chart (Who)</button>
+        </div>
+        <span class="chip neutral">.crewbell/workflows/content-pipeline.yaml · v4</span>
+        <span class="chip plum">Known Template</span>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="btn" id="themeBtn">Dark Mode</button>
+        <button class="btn primary">Run Workflow</button>
+      </div>
+    </div>
+
+    <div class="workspace">
+      <div class="canvas">
+        <!-- WORKFLOW CHART ("HOW") -->
+        <div id="viewHow">
+          <div class="run-banner">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong>Run #wr-18 · Content Pipeline</strong>
+              <span class="chip running">Running · Step 4 (Parallel)</span>
+              <span class="chip neutral">Live slots: 5 / 12</span>
+            </div>
+            <span class="id-tag">Pinned to v4 · Serial queue: 0 waiting</span>
+          </div>
+
+          <div class="dag" id="dagRoot">
+            <div class="stage">
+              <div class="stage-label">1 · Ingest</div>
+              <div class="node" data-node="ingest">
+                <div style="display:flex;justify-content:space-between"><span class="chip done">done</span><span class="id-tag">t61</span></div>
+                <div class="node-title">Telegram Ingest</div>
+                <div class="node-meta"><span>telegram-watcher</span><span>1m 12s</span></div>
+              </div>
+            </div>
+            <div class="arrow">→</div>
+
+            <div class="stage">
+              <div class="stage-label">2 · Script</div>
+              <div class="node" data-node="script">
+                <div style="display:flex;justify-content:space-between"><span class="chip done">done</span><span class="id-tag">t62</span></div>
+                <div class="node-title">Write Script</div>
+                <div class="node-meta"><span>script-writer</span><span>2m 05s</span></div>
+              </div>
+            </div>
+            <div class="arrow">→</div>
+
+            <div class="stage">
+              <div class="stage-label">3 · Edit</div>
+              <div class="node" data-node="edit">
+                <div style="display:flex;justify-content:space-between"><span class="chip done">done</span><span class="id-tag">t63</span></div>
+                <div class="node-title">Edit &amp; Cut</div>
+                <div class="node-meta"><span>kevin-adobe</span><span>4m 40s</span></div>
+              </div>
+            </div>
+            <div class="arrow">⇉</div>
+
+            <div class="stage">
+              <div class="stage-label">4 · Parallel Fan-Out</div>
+              <div class="parallel-box">
+                <div class="node selected" data-node="covers">
+                  <div style="display:flex;justify-content:space-between"><span class="chip running">running</span><span class="id-tag">t64</span></div>
+                  <div class="node-title">Design Covers</div>
+                  <div class="node-meta"><span>gemma-thumbs (agy)</span><span>64k ctx</span></div>
+                </div>
+                <div class="node" data-node="captions">
+                  <div style="display:flex;justify-content:space-between"><span class="chip waiting_slot">waiting_slot</span><span class="id-tag">t65</span></div>
+                  <div class="node-title">Write Captions</div>
+                  <div class="node-meta"><span>insta-graham</span><span>queued FIFO</span></div>
+                </div>
+              </div>
+            </div>
+            <div class="arrow">⇉</div>
+
+            <div class="stage">
+              <div class="stage-label">5 · Fan-In Gate</div>
+              <div class="node gate" data-node="approve_post">
+                <div style="display:flex;justify-content:space-between"><span class="chip waiting_human">approval</span><span class="id-tag">join: all</span></div>
+                <div class="node-title">Owner Publish Gate</div>
+                <div class="node-meta"><span>the owner (Inbox)</span><span>3 options</span></div>
+              </div>
+            </div>
+            <div class="arrow">→</div>
+
+            <div class="stage">
+              <div class="stage-label">6 · Publish</div>
+              <div class="node" data-node="post">
+                <div style="display:flex;justify-content:space-between"><span class="chip neutral">pending</span><span class="id-tag">when: Publish</span></div>
+                <div class="node-title">Publish</div>
+                <div class="node-meta"><span>insta-graham</span><span>retries: 1</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ORG CHART ("WHO") -->
+        <div id="viewWho" class="hidden">
+          <div class="org-grid">
+            <div class="org-space">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <strong>Space: content</strong><span class="chip neutral">4 agents · 1 workflow</span>
+              </div>
+              <div class="org-lead" data-node="ingest">
+                <div style="display:flex;justify-content:space-between"><strong>Ken Johnson (Lead)</strong><span class="chip done">always-on · local</span></div>
+                <div class="id-tag">Coordinates content &amp; projects spaces</div>
+              </div>
+              <div class="org-members">
+                <div class="org-member" data-node="edit"><strong>kevin-adobe</strong> · <span class="chip done">online · workday</span> · <span class="id-tag">Step 3: Edit &amp; Cut</span></div>
+                <div class="org-member" data-node="covers"><strong>gemma-thumbs (agy)</strong> · <span class="chip running">running · workday</span> · <span class="id-tag">Step 4a: Design Covers</span></div>
+                <div class="org-member" data-node="captions"><strong>insta-graham</strong> · <span class="chip waiting_slot">sleeping · workday</span> · <span class="id-tag">Steps 4b, 6</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- RIGHT-HAND TRANSPARENCY & PROMPT INSPECTOR -->
+      <aside class="inspector">
+        <div class="insp-head">
+          <div>
+            <strong id="inspTitle">Design Covers</strong>
+            <div class="id-tag" id="inspSub">gemma-thumbs · agy · local · task t64</div>
+          </div>
+          <span class="chip running" id="inspStatus">running</span>
+        </div>
+        <div class="insp-tabs">
+          <button id="tabTrans" class="active">Transparency</button>
+          <button id="tabEdit">Edit Prompt &amp; Diff</button>
+        </div>
+
+        <div id="bodyTrans" class="insp-body">
+          <div>
+            <div class="field-label">Role, Standing Rules &amp; Project Notes</div>
+            <div class="box" id="inspContext">
+              <strong>Role:</strong> Thumbnail &amp; visual cover designer<br>
+              <strong>Rules:</strong> r2 (Brand palette: alabaster/copper), r5 (No clickbait text &gt; 4 words)<br>
+              <strong>Notes:</strong> Export 1280×720 PNGs to <code>covers/</code>.
+            </div>
+          </div>
+          <div>
+            <div class="field-label">Exact Prompt Sent to Agent</div>
+            <div class="box mono" id="inspPrompt">[Task t64] Generate 3 thumbnail options matching script.md (60s hook: "Why 42 idle agents eat 11 GB RAM"). Save to covers/ and mark t64 done.</div>
+          </div>
+          <div>
+            <div class="field-label">Context Size, RAM &amp; Continuity</div>
+            <div class="box">
+              <div style="display:flex;justify-content:space-between"><span>64.2k est. / 120k tokens (54%)</span><span class="chip done">Resume</span></div>
+              <div class="ctx-bar"><div class="ctx-fill" style="width:54%"></div></div>
+              <div class="id-tag" style="margin-top:6px">RAM: 245 MB · Machine: local · Run style: workday</div>
+            </div>
+          </div>
+          <div>
+            <div class="field-label">Task Record &amp; Outputs</div>
+            <div class="box mono" id="inspOutputs">t64 [in_progress] · owner: gemma-thumbs
+Inputs: preview.mp4, script.md
+Outputs: covers/option-1.png (generating 2/3…)</div>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button class="btn primary" style="flex:1">Open Live Terminal</button>
+            <button class="btn">Retry Step</button>
+          </div>
+        </div>
+
+        <div id="bodyEdit" class="insp-body hidden">
+          <div>
+            <div class="field-label">Editable Prompt (writes to content-pipeline.yaml)</div>
+            <textarea class="prompt-ed" id="promptEditor">Generate 3 thumbnail options matching {{script.outputs.script}}. Keep overlay text under 4 words and export 1280x720 PNGs to covers/.</textarea>
+          </div>
+          <div>
+            <div class="field-label">Version Diff (v3 → v4)</div>
+            <div class="box mono">
+<span class="diff-del">- Generate 2 thumbnail options from {{script.outputs.script}}.</span>
+<span class="diff-add">+ Generate 3 thumbnail options matching {{script.outputs.script}}. Keep overlay text under 4 words and export 1280x720 PNGs to covers/.</span>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button class="btn primary" style="flex:1">Save v5 to YAML</button>
+            <button class="btn">Revert to v3</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+<script>
+  const NODES = {
+    ingest: { title: 'Telegram Ingest', sub: 'telegram-watcher · claude · local · t61', status: 'done', prompt: '[Task t61] Pull today\'s approved raw ideas from Telegram and output brief.md.', out: 't61 [done] · Outputs: brief.md (1.2 KB)' },
+    script: { title: 'Write Script', sub: 'script-writer · claude · local · t62', status: 'done', prompt: '[Task t62] Turn brief.md into a tight 60s script following brand tone rules.', out: 't62 [done] · Outputs: script.md (60s cut)' },
+    edit: { title: 'Edit & Cut', sub: 'kevin-adobe · claude · local · t63', status: 'done', prompt: '[Task t63] Assemble rough cut from script.md and export preview.mp4.', out: 't63 [done] · Outputs: preview.mp4 (58s)' },
+    covers: { title: 'Design Covers', sub: 'gemma-thumbs · agy · local · t64', status: 'running', prompt: '[Task t64] Generate 3 thumbnail options matching script.md. Save to covers/ and mark t64 done.', out: 't64 [in_progress] · Outputs: covers/option-1.png (2/3…)' },
+    captions: { title: 'Write Captions', sub: 'insta-graham · claude · local · t65', status: 'waiting_slot', prompt: '[Task t65] Write platform captions and hashtags from script.md.', out: 't65 [open] · Waiting on max_live_agents slot (FIFO #1)' },
+    approve_post: { title: 'Owner Publish Gate', sub: 'Human Approval · Inbox · join: all', status: 'waiting_human', prompt: 'Review preview.mp4, covers/, and captions.md before publishing.', out: 'Options: [Publish Now] [Request Revisions] [Cancel]' },
+    post: { title: 'Publish', sub: 'insta-graham · claude · local · pending', status: 'neutral', prompt: '[Condition] approve_post.decision == "Publish Now" -> Publish preview.mp4 with chosen cover.', out: 'Waiting on Owner Publish Gate' }
+  };
+
+  document.querySelectorAll('[data-node]').forEach((el) => {
+    el.addEventListener('click', () => {
+      document.querySelectorAll('.node').forEach((n) => n.classList.remove('selected'));
+      if (el.classList.contains('node')) el.classList.add('selected');
+      const d = NODES[el.dataset.node];
+      if (!d) return;
+      document.getElementById('inspTitle').textContent = d.title;
+      document.getElementById('inspSub').textContent = d.sub;
+      const st = document.getElementById('inspStatus');
+      st.textContent = d.status;
+      st.className = 'chip ' + d.status;
+      document.getElementById('inspPrompt').textContent = d.prompt;
+      document.getElementById('inspOutputs').textContent = d.out;
+    });
+  });
+
+  document.getElementById('btnHow').onclick = () => {
+    document.getElementById('btnHow').classList.add('active');
+    document.getElementById('btnWho').classList.remove('active');
+    document.getElementById('viewHow').classList.remove('hidden');
+    document.getElementById('viewWho').classList.add('hidden');
+  };
+  document.getElementById('btnWho').onclick = () => {
+    document.getElementById('btnWho').classList.add('active');
+    document.getElementById('btnHow').classList.remove('active');
+    document.getElementById('viewWho').classList.remove('hidden');
+    document.getElementById('viewHow').classList.add('hidden');
+  };
+  document.getElementById('tabTrans').onclick = () => {
+    document.getElementById('tabTrans').classList.add('active');
+    document.getElementById('tabEdit').classList.remove('active');
+    document.getElementById('bodyTrans').classList.remove('hidden');
+    document.getElementById('bodyEdit').classList.add('hidden');
+  };
+  document.getElementById('tabEdit').onclick = () => {
+    document.getElementById('tabEdit').classList.add('active');
+    document.getElementById('tabTrans').classList.remove('active');
+    document.getElementById('bodyEdit').classList.remove('hidden');
+    document.getElementById('bodyTrans').classList.add('hidden');
+  };
+  document.getElementById('themeBtn').onclick = () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    document.getElementById('themeBtn').textContent = next === 'dark' ? 'Light Mode' : 'Dark Mode';
+  };
+</script>
+</body>
+</html>

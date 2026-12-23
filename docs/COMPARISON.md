@@ -47,3 +47,21 @@ None of the tools above solve the full problem of running a **persistent, mixed-
 **Deferred to Post-v1 Extensions:**
 - **Advisory file locks** (from MCP Agent Mail) to coordinate concurrent edits in shared repos.
 - **Visual diff viewer & git worktree automation** (from Vibe Kanban / Conductor) behind the extension boundary.
+
+---
+
+## 4. Visual Workflow Chart & Run-Graph Comparison
+
+To design Crewbell's visual workflow chart (while keeping subscription/OAuth CLI agents with zero API keys), we evaluated seven leading workflow/run-graph UIs:
+
+| Tool | What It Does Best | What We Drop / Avoid | What Crewbell Adopts |
+|---|---|---|---|
+| **LangGraph Studio** | Clean stateful graph visualization, human-in-the-loop interrupt/resume checkpoints, time-travel inspection of exact state entering and leaving each node. | Python SDK lock-in, API-key billing model, developer-centric raw JSON state dumps. | **Durable node checkpoints, explicit human-approval gates, and per-node "what the agent actually saw" state inspection**—adapted for local subscription CLI agents. |
+| **n8n** | Approachable left-to-right node canvas, instant click-to-inspect input/output panels beside each step, expressive branching and error paths. | Spaghetti free-form wiring, hundreds of SaaS connector nodes, JSON blobs that don't diff cleanly in Git. | **Side-by-side step inspector** (inputs, editable prompt, outputs) and clear conditional/branch connectors—constrained to a clean auto-laid-out DAG. |
+| **Temporal UI** | Rock-solid execution history: retries, backoff timers, timeouts, stuck-step visibility, and clear separation between workflow definition and live run state. | Enterprise boilerplate, dense event-history tables that overwhelm non-infra users. | **First-class retry/timeout semantics and unambiguous live run statuses** (`queued`, `waiting_slot`, `running`, `waiting_human`, `done`, `failed`, `stuck`). |
+| **Dify / Flowise** | Friendly prompt-centric node cards where humans can read and edit instructions directly on the graph without opening code. | API-key LLM wrappers, brittle prompt-chaining widgets, no persistent team/org model or local coding CLI sessions. | **Editable prompt cards with version history & diff view** right inside the step inspector. |
+| **CrewAI Flows** | Bridges **who** (role-based agents) with **how** (structured event-driven steps, fan-out/fan-in listeners, `and_`/`or_` joins). | Python decorator code-only definitions; weak live visual transparency into standing rules and context window size. | **Dual Org Chart ("who") ↔ Workflow Chart ("how") views** over the same underlying spaces, leads, and agents. |
+| **GitHub Actions Run Graph** | Best-in-class **read-only auto-laid-out DAG**: parallel fan-out columns, clean fan-in connectors, scannable status pills, duration/status at a glance without manual node dragging. | Rigid CI YAML (not meant for conversational agent handoffs or dynamic agent-planned graphs). | **Auto-laid-out left-to-right DAG rendering** (parallel stages stacked cleanly, fan-in joins obvious at a glance) backed by **plain git-diffable YAML/JSON files**. |
+
+### Bottom Line
+Crewbell takes **GitHub Actions' calm auto-laid-out DAG**, **LangGraph Studio's checkpoint & state transparency**, **n8n/Dify's click-to-edit prompt inspector**, **Temporal's honest retry/timeout/stuck states**, and **CrewAI's who-vs-how bridge**—while dropping free-form canvas spaghetti, API-key lock-in, and opaque binary storage. Every workflow is a plain YAML/JSON file that both humans (via the UI) and agents (via Git) can read, diff, and version.
