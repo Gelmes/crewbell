@@ -132,7 +132,7 @@ func (h *HerdrBackend) BuildArgv(sp Spec) ([]string, error) {
 		cb = "crewbell"
 	}
 	argv := []string{
-		"run", "--bg", "--json", "--outlive-parent",
+		"run", "--bg", "--json", "--no-parent", "--outlive-parent", "--no-notify",
 		"--cwd", sp.Dir,
 		"--name", sanitizeHCName(sp.Name),
 		"--label", "crewbell.agent=" + sp.AgentID,

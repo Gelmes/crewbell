@@ -41,12 +41,64 @@ func (s *Server) setTerminal(agentID, ref string) {
 		s.terminals[agentID] = ref
 	}
 	s.termMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _ = s.store.UpdateAgentFields(ctx, agentID, func(a *store.Agent) {
+		a.TerminalRef = ref
+	})
 }
 
 func (s *Server) getTerminal(agentID string) string {
 	s.termMu.Lock()
-	defer s.termMu.Unlock()
-	return s.terminals[agentID]
+	ref := s.terminals[agentID]
+	s.termMu.Unlock()
+	if ref != "" {
+		return ref
+	}
+	if a, err := s.store.GetAgent(agentID); err == nil && a.TerminalRef != "" {
+		s.termMu.Lock()
+		s.terminals[agentID] = a.TerminalRef
+		s.termMu.Unlock()
+		return a.TerminalRef
+	}
+	return ""
+}
+
+func normalizeConversationID(id string) string {
+	return strings.TrimPrefix(strings.TrimSpace(id), "agy-")
+}
+
+// checkConversationAvailable refuses to run the same conversation in two live sessions simultaneously.
+func (s *Server) checkConversationAvailable(ctx context.Context, convID, excludeAgentID string) error {
+	norm := normalizeConversationID(convID)
+	if norm == "" {
+		return nil
+	}
+	agents, err := s.store.ListAgents("")
+	if err != nil {
+		return nil
+	}
+	for _, a := range agents {
+		if a.RetiredAt != 0 || a.ID == excludeAgentID || a.Status != "online" {
+			continue
+		}
+		if normalizeConversationID(a.LastConversationID) != norm {
+			continue
+		}
+		// If we have a terminal controller and a persisted terminal ref, verify the terminal isn't already dead.
+		if a.TerminalRef != "" {
+			if ctrl, ok := s.launcher.(launcher.Controller); ok {
+				cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				info, ierr := ctrl.Inspect(cctx, a.TerminalRef)
+				cancel()
+				if ierr == nil && info.State != "" && info.State != "live" {
+					continue
+				}
+			}
+		}
+		return fmt.Errorf("conversation %s is already active in live agent %s (%s)", norm, a.CanonicalName, a.ID)
+	}
+	return nil
 }
 
 // SetLauncher installs the pluggable launcher backend (e.g. HerdrBackend or RecordBackend).
@@ -115,6 +167,10 @@ func (s *Server) handleRequestSpawn(w http.ResponseWriter, r *http.Request) {
 	if req.Name == "" {
 		req.Name = "agent"
 	}
+	if err := s.checkConversationAvailable(r.Context(), req.ResumeID, ""); err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	req.By = by
 	raw, _ := json.Marshal(req)
 
@@ -148,17 +204,21 @@ func (s *Server) maybeLaunchApprovedSpawn(ctx context.Context, item store.InboxI
 	if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
 		return nil, fmt.Errorf("decode spawn payload: %w", err)
 	}
+	if err := s.checkConversationAvailable(ctx, p.ResumeID, ""); err != nil {
+		return nil, err
+	}
 	agent, err := s.store.CreateAgent(ctx, store.Agent{
-		CanonicalName:  p.Name,
-		Space:          p.Space,
-		Cwd:            p.Dir,
-		Role:           p.Role,
-		Summary:        p.Purpose,
-		CLIKind:        p.CLIKind,
-		IsWorker:       p.Worker,
-		HiredBy:        p.By,
-		LastSessionDay: ondemand.WorkdayKey(time.Now(), s.dayEndCutoff()),
-		LastActivityAt: time.Now().Unix(),
+		CanonicalName:      p.Name,
+		Space:              p.Space,
+		Cwd:                p.Dir,
+		Role:               p.Role,
+		Summary:            p.Purpose,
+		CLIKind:            p.CLIKind,
+		IsWorker:           p.Worker,
+		HiredBy:            p.By,
+		LastConversationID: normalizeConversationID(p.ResumeID),
+		LastSessionDay:     ondemand.WorkdayKey(time.Now(), s.dayEndCutoff()),
+		LastActivityAt:     time.Now().Unix(),
 	})
 	if err != nil {
 		return nil, err

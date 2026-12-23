@@ -195,6 +195,9 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 	resumeID := ""
 	if mode == "resume" {
 		resumeID = a.LastConversationID
+		if err := s.checkConversationAvailable(ctx, resumeID, ""); err != nil {
+			return nil, err
+		}
 	}
 
 	launch, err := s.identity.MintLaunch(ctx, a.ID, "start_"+mode)
@@ -400,6 +403,14 @@ func (s *Server) handleAgentTelemetry(w http.ResponseWriter, r *http.Request) {
 			body.ContextTokens = info.Size() / 6 // conservative estimate for non-Claude transcripts
 			body.ContextSource = "estimated"
 		}
+	}
+	if norm := normalizeConversationID(body.SessionID); norm != "" {
+		if err := s.checkConversationAvailable(r.Context(), norm, l.AgentID); err != nil {
+			s.log.Info("conversation.conflict", "agent", l.AgentID, "session_id", norm, "err", err.Error())
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		body.SessionID = norm
 	}
 	now := time.Now()
 	workday := ondemand.WorkdayKey(now, s.dayEndCutoff())

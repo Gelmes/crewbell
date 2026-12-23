@@ -88,6 +88,13 @@ func runServe(args []string) {
 	home := fs.String("home", defaultHome(), "data directory (default ~/.crewbell)")
 	_ = fs.Parse(args)
 
+	hubLock, err := lifecycle.AcquireHubLock(*home, *port)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell: %v\n", err)
+		os.Exit(1)
+	}
+	defer hubLock.Release()
+
 	st, err := store.Open(filepath.Join(*home, "crewbell.db"))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crewbell: open store: %v\n", err)
@@ -281,6 +288,7 @@ func runOpen(args []string) {
 		},
 		StartHub: func() error {
 			cmd := exec.Command(exe, "serve", "--port", fmt.Sprint(*port), "--home", *home)
+			detachCmd(cmd)
 			return cmd.Start()
 		},
 		MintLoginURL: func() (string, error) {
@@ -355,6 +363,7 @@ func runRestart(args []string) {
 		HubKey:  hubKey,
 		StartHub: func() error {
 			cmd := exec.Command(exe, "serve", "--port", fmt.Sprint(*port), "--home", *home)
+			detachCmd(cmd)
 			return cmd.Start()
 		},
 	})

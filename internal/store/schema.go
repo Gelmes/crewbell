@@ -190,3 +190,7 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_pipeline_runs_pipe ON pipeline_runs(pipeline_id, created_at);
 `
+
+const schemaV3 = `
+ALTER TABLE agents ADD COLUMN terminal_ref TEXT NOT NULL DEFAULT '';
+`
