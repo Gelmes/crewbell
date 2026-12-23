@@ -246,3 +246,44 @@ func (s *Store) ListRecentMessages(agentID string, limit int) ([]MessageView, er
 	}
 	return out, rows.Err()
 }
+
+// OpenThread is a compact summary of an unanswered expects_reply message.
+type OpenThread struct {
+	ID       string `json:"id"`
+	FromName string `json:"from_name"`
+	ToRef    string `json:"to_ref"`
+	Text     string `json:"text"`
+}
+
+// ListOpenThreads returns unanswered expects_reply threads owed by and awaited by agentID.
+func (s *Store) ListOpenThreads(agentID string) (owed []OpenThread, waiting []OpenThread, err error) {
+	if strings.TrimSpace(agentID) == "" {
+		return nil, nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT id, from_agent_id, from_name, to_kind, to_ref, text
+		FROM messages
+		WHERE expects_reply = 1 AND handled = 0
+		  AND (from_agent_id = ? OR (to_kind = 'agent' AND to_ref = ?))
+		ORDER BY ts DESC LIMIT 20`, agentID, agentID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, fromID, fromName, toKind, toRef, text string
+		if err := rows.Scan(&id, &fromID, &fromName, &toKind, &toRef, &text); err != nil {
+			return nil, nil, err
+		}
+		if len(text) > 100 {
+			text = text[:99] + "…"
+		}
+		th := OpenThread{ID: id, FromName: fromName, ToRef: toRef, Text: text}
+		if toKind == "agent" && toRef == agentID {
+			owed = append(owed, th)
+		} else if fromID == agentID {
+			waiting = append(waiting, th)
+		}
+	}
+	return owed, waiting, rows.Err()
+}

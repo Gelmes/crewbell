@@ -87,6 +87,16 @@ async function main() {
     if (ids.length) {
       await post('/v1/deliveries/ack', { ids, stage: 'seen_in_turn' }).catch(() => {});
     }
+    const tc = await get('/v1/agents/turn-context').catch(() => ({ ok: false, data: {} }));
+    if (tc.ok && tc.data.turn_context) {
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: 'UserPromptSubmit',
+          additionalContext: tc.data.turn_context,
+        },
+      }) + '\n');
+      return;
+    }
     process.stdout.write('{}\n');
     return;
   }

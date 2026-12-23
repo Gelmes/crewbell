@@ -112,4 +112,21 @@ func TestOnDemandLifecycleCapAndTerminalSecurity(t *testing.T) {
 	if lastSpec.PermissionMode != "full_auto" {
 		t.Fatalf("expected launcher Spec.PermissionMode=full_auto, got %q", lastSpec.PermissionMode)
 	}
+
+	// 9. Always-on per-session / per-turn context injection (rules, space/role, open threads, peers)
+	// works on BOTH resumed /v1/agents/context-pack and /v1/agents/turn-context.
+	if rr := do("POST", "/v1/rules", `{"space":"demo","text":"Never push to remote repos","status":"active"}`, "owner"); rr.Code != 201 {
+		t.Fatalf("create rule failed: %d %s", rr.Code, rr.Body.String())
+	}
+	tokLatest := lastSpec.Token
+	rrTurn := do("GET", "/v1/agents/turn-context", "", tokLatest)
+	if rrTurn.Code != 200 || !bytes.Contains(rrTurn.Body.Bytes(), []byte("Never push to remote repos")) || !bytes.Contains(rrTurn.Body.Bytes(), []byte("a-two")) {
+		t.Fatalf("expected rules and peer roster in turn-context, got %d %s", rrTurn.Code, rrTurn.Body.String())
+	}
+	// Second call to /v1/agents/context-pack (resumed / non-fresh) still returns compact turn context!
+	_ = do("GET", "/v1/agents/context-pack", "", tokLatest)
+	rrResumed := do("GET", "/v1/agents/context-pack", "", tokLatest)
+	if rrResumed.Code != 200 || !bytes.Contains(rrResumed.Body.Bytes(), []byte("Never push to remote repos")) {
+		t.Fatalf("expected resumed context-pack to still include active rules, got %d %s", rrResumed.Code, rrResumed.Body.String())
+	}
 }

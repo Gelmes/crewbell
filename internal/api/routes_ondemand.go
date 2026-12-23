@@ -23,6 +23,7 @@ func (s *Server) routesOnDemand() {
 	s.mux.HandleFunc("POST /v1/agents/{id}/start", s.handleStartAgent)
 	s.mux.HandleFunc("POST /v1/agents/{id}/sleep", s.handleSleepAgent)
 	s.mux.HandleFunc("GET /v1/agents/context-pack", s.handleAgentContextPack)
+	s.mux.HandleFunc("GET /v1/agents/turn-context", s.handleAgentTurnContext)
 	s.mux.HandleFunc("GET /v1/agents/{id}/context-pack", s.handleOwnerContextPack)
 	s.mux.HandleFunc("POST /v1/agents/telemetry", s.handleAgentTelemetry)
 	s.mux.HandleFunc("GET /v1/cost", s.handleCost)
@@ -432,8 +433,31 @@ func (s *Server) handleAgentContextPack(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if !s.consumeFreshLaunch(l.AgentID) {
-		writeJSON(w, http.StatusOK, map[string]any{"context_pack": ""})
+	a, err := s.store.GetAgent(l.AgentID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	turnCtx := ondemand.BuildTurnContext(s.store, a)
+	if s.consumeFreshLaunch(l.AgentID) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"context_pack": ondemand.BuildContextPack(s.store, a),
+			"turn_context": turnCtx,
+			"fresh":        true,
+		})
+		return
+	}
+	// Resumed sessions still receive compact always-on context (rules, space/role, open threads, roster).
+	writeJSON(w, http.StatusOK, map[string]any{
+		"context_pack": turnCtx,
+		"turn_context": turnCtx,
+		"fresh":        false,
+	})
+}
+
+func (s *Server) handleAgentTurnContext(w http.ResponseWriter, r *http.Request) {
+	l, ok := s.authLaunch(w, r)
+	if !ok {
 		return
 	}
 	a, err := s.store.GetAgent(l.AgentID)
@@ -441,7 +465,7 @@ func (s *Server) handleAgentContextPack(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "agent not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"context_pack": ondemand.BuildContextPack(s.store, a)})
+	writeJSON(w, http.StatusOK, map[string]any{"turn_context": ondemand.BuildTurnContext(s.store, a)})
 }
 
 func (s *Server) handleOwnerContextPack(w http.ResponseWriter, r *http.Request) {

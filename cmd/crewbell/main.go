@@ -574,6 +574,20 @@ func runHook(args []string) {
 				call("/v1/deliveries/ack", string(ackBody))
 			}
 		}
+		if rawTC := get("/v1/agents/turn-context"); len(rawTC) > 0 {
+			var tc struct {
+				TurnContext string `json:"turn_context"`
+			}
+			if json.Unmarshal(rawTC, &tc) == nil && strings.TrimSpace(tc.TurnContext) != "" {
+				out, _ := json.Marshal(map[string]any{
+					"injectSteps": []map[string]any{
+						{"systemMessage": map[string]any{"systemMessage": strings.TrimSpace(tc.TurnContext)}},
+					},
+				})
+				fmt.Println(string(out))
+				return
+			}
+		}
 		fmt.Println("{}")
 	case "SessionStart":
 		var sections []string

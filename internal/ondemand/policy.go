@@ -163,6 +163,73 @@ func BuildContextPack(st *store.Store, a store.Agent) string {
 	return out
 }
 
+const MaxTurnContextChars = 1800
+
+// BuildTurnContext assembles a compact per-session / per-turn context injection
+// (standing rules, space & role, open threads owed/waiting, open tasks, and live roster)
+// so resumed agents never lose sight of rules or open threads.
+func BuildTurnContext(st *store.Store, a store.Agent) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[Crewbell Context] %s (%s) | space: %s", a.CanonicalName, a.ID, a.Space)
+	if a.Role != "" {
+		fmt.Fprintf(&b, " | role: %s", a.Role)
+	}
+	b.WriteString("\n")
+
+	if rules, err := st.ListRules(a.Space, true); err == nil && len(rules) > 0 {
+		b.WriteString("Standing rules:\n")
+		for _, r := range rules {
+			fmt.Fprintf(&b, "- %s: %s\n", r.ID, r.Text)
+		}
+	}
+
+	if owed, waiting, err := st.ListOpenThreads(a.ID); err == nil {
+		if len(owed) > 0 {
+			b.WriteString("You owe a reply:\n")
+			for _, th := range owed {
+				fmt.Fprintf(&b, "- cb:%s from %s: %s\n", th.ID, th.FromName, th.Text)
+			}
+		}
+		if len(waiting) > 0 {
+			b.WriteString("Waiting on:\n")
+			for _, th := range waiting {
+				fmt.Fprintf(&b, "- cb:%s to %s: %s\n", th.ID, th.ToRef, th.Text)
+			}
+		}
+	}
+
+	if tasks, err := st.ListTasks(a.Space); err == nil {
+		var mine []string
+		for _, t := range tasks {
+			if t.OwnerAgentID == a.ID && (t.Status == "open" || t.Status == "in_progress") {
+				mine = append(mine, fmt.Sprintf("%s [%s]: %s", t.ID, t.Status, t.Title))
+			}
+		}
+		if len(mine) > 0 {
+			b.WriteString("Open tasks: " + strings.Join(mine, "; ") + "\n")
+		}
+	}
+
+	if peers, err := st.ListAgents(a.Space); err == nil {
+		var roster []string
+		for _, p := range peers {
+			if p.ID == a.ID {
+				continue
+			}
+			roster = append(roster, fmt.Sprintf("%s (%s:%s)", p.CanonicalName, p.ID, p.Status))
+		}
+		if len(roster) > 0 {
+			b.WriteString("Peers: " + strings.Join(roster, ", ") + "\n")
+		}
+	}
+
+	out := strings.TrimSpace(b.String())
+	if len(out) > MaxTurnContextChars {
+		out = out[:MaxTurnContextChars-1] + "…"
+	}
+	return out
+}
+
 // ParseClaudeTranscriptUsage reads a Claude Code JSONL transcript and returns:
 //   - contextTokens: last assistant message's input_tokens + cache_read_input_tokens + cache_creation_input_tokens (exact current context)
 //   - totalIn, totalOut: cumulative token usage across all assistant messages in the transcript
