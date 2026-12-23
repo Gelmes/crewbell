@@ -42,9 +42,12 @@ func TestServePhoneAppOnProxiedTSNetAndKeepOwnerUILocal(t *testing.T) {
 		return rec
 	}
 
-	// 1. Root serves phone app index.html with no-cache.
+	// 1. Root and /pair?code=... serve phone app index.html with no-cache.
 	if rec := proxied("/"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Phone PWA") || rec.Header().Get("Cache-Control") != "no-cache" {
 		t.Fatalf("GET / proxied: code=%d cc=%q body=%q", rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
+	}
+	if rec := proxied("/pair?code=ABCD1234"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Phone PWA") || rec.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("GET /pair proxied: code=%d cc=%q body=%q", rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
 	}
 	// 2. sw.js served with no-cache.
 	if rec := proxied("/sw.js"); rec.Code != 200 || rec.Header().Get("Cache-Control") != "no-cache" {

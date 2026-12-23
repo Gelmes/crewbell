@@ -39,7 +39,7 @@ func (s *Server) servePhoneApp(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cleanURL := path.Clean("/" + r.URL.Path)
-	if cleanURL == "/" {
+	if cleanURL == "/" || cleanURL == "/pair" {
 		cleanURL = "/index.html"
 	}
 	relPath := strings.TrimPrefix(cleanURL, "/")
