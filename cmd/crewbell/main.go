@@ -130,6 +130,18 @@ func runServe(args []string) {
 	handler.OnShutdown(stop)
 	go ondemand.NewScheduler(st, log, handler.SchedulerActions()).Run(ctx)
 	go func() {
+		t := time.NewTicker(60 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				handler.TickSchedules(ctx)
+			}
+		}
+	}()
+	go func() {
 		<-ctx.Done()
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

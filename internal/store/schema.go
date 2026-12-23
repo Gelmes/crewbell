@@ -241,3 +241,29 @@ CREATE TABLE IF NOT EXISTS devices (
 );
 CREATE INDEX IF NOT EXISTS idx_devices_token ON devices(token_hash);
 `
+
+const schemaV7 = `
+CREATE TABLE IF NOT EXISTS schedules (
+	id               TEXT PRIMARY KEY,
+	name             TEXT NOT NULL DEFAULT '',
+	space            TEXT NOT NULL DEFAULT 'default',
+	target_agent_id  TEXT NOT NULL DEFAULT '',
+	target_name      TEXT NOT NULL DEFAULT '',
+	cwd              TEXT NOT NULL DEFAULT '',
+	kind             TEXT NOT NULL DEFAULT 'cron',
+	cron_expr        TEXT NOT NULL DEFAULT '',
+	at_unix          INTEGER NOT NULL DEFAULT 0,
+	prompt           TEXT NOT NULL DEFAULT '',
+	prompt_file      TEXT NOT NULL DEFAULT '',
+	gate_cmd         TEXT NOT NULL DEFAULT '',
+	start_if_offline INTEGER NOT NULL DEFAULT 0,
+	enabled          INTEGER NOT NULL DEFAULT 0,
+	approval_status  TEXT NOT NULL DEFAULT 'approved',
+	created_by       TEXT NOT NULL DEFAULT 'owner',
+	last_run_at      INTEGER NOT NULL DEFAULT 0,
+	last_status      TEXT NOT NULL DEFAULT '',
+	last_note        TEXT NOT NULL DEFAULT '',
+	created_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_schedules_enabled ON schedules(enabled, approval_status);
+`

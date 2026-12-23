@@ -111,6 +111,15 @@ func (s *Store) migrate() error {
 		if _, err := s.db.Exec(`PRAGMA user_version = 6`); err != nil {
 			return err
 		}
+		v = 6
+	}
+	if v < 7 {
+		if _, err := s.db.Exec(schemaV7); err != nil {
+			return fmt.Errorf("apply schema v7: %w", err)
+		}
+		if _, err := s.db.Exec(`PRAGMA user_version = 7`); err != nil {
+			return err
+		}
 	}
 	return nil
 }

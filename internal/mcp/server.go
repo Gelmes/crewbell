@@ -94,6 +94,12 @@ func (s *Server) Tools() []ToolDef {
 				"dir": str, "purpose": str, "space": str, "name": str, "role": str, "worker": b,
 				"cli": map[string]any{"type": "string", "enum": []string{"claude", "agy", "mcp"}},
 			}, "dir", "purpose")},
+		{Name: "schedule", Description: "Manage cron or one-off schedules (action: list | add | pause | resume | delete). Gated or start_if_offline schedules require owner Inbox approval.",
+			InputSchema: obj(map[string]any{
+				"action": map[string]any{"type": "string", "enum": []string{"list", "add", "pause", "resume", "delete"}},
+				"id": str, "name": str, "target": str, "cron_expr": str, "at_unix": map[string]any{"type": "integer"},
+				"prompt": str, "prompt_file": str, "gate_cmd": str, "start_if_offline": b,
+			})},
 	}
 }
 
@@ -466,6 +472,94 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 			return err.Error(), true
 		}
 		return fmt.Sprintf("Spawn request %s queued in Inbox for owner approval.", it.ID), false
+
+	case "schedule":
+		act := strings.ToLower(strArg("action"))
+		if act == "" || act == "list" {
+			list, err := s.store.ListSchedules("")
+			if err != nil {
+				return err.Error(), true
+			}
+			if len(list) == 0 {
+				return "No schedules configured.", false
+			}
+			var lines []string
+			for _, sc := range list {
+				spec := sc.CronExpr
+				if sc.Kind == "at" {
+					spec = fmt.Sprintf("at:%d", sc.AtUnix)
+				}
+				lines = append(lines, fmt.Sprintf("- %s (%s): %s [%s, enabled=%v, approval=%s]", sc.ID, sc.Name, spec, sc.TargetName, sc.Enabled, sc.ApprovalStatus))
+			}
+			return strings.Join(lines, "\n"), false
+		}
+		switch act {
+		case "add":
+			target := strArg("target")
+			space := "default"
+			cwd := ""
+			if agentID != "" {
+				if me, err := s.store.GetAgent(agentID); err == nil {
+					space = me.Space
+					cwd = me.Cwd
+					if target == "" {
+						target = me.ID
+					}
+				}
+			}
+			gate := strArg("gate_cmd")
+			startOff, _ := args["start_if_offline"].(bool)
+			var atUnix int64
+			if v, ok := args["at_unix"].(float64); ok {
+				atUnix = int64(v)
+			}
+			needsApproval := gate != "" || startOff
+			approval := "approved"
+			enabled := true
+			if needsApproval {
+				approval = "pending_approval"
+				enabled = false
+			}
+			sc, err := s.store.CreateSchedule(ctx, store.Schedule{
+				Name: strArg("name"), Space: space, TargetAgentID: target, TargetName: target, Cwd: cwd,
+				CronExpr: strArg("cron_expr"), AtUnix: atUnix, Prompt: strArg("prompt"), PromptFile: strArg("prompt_file"),
+				GateCmd: gate, StartIfOffline: startOff, Enabled: enabled, ApprovalStatus: approval, CreatedBy: agentID,
+			})
+			if err != nil {
+				return err.Error(), true
+			}
+			if needsApproval {
+				it, _ := s.store.CreateInboxItem(ctx, store.InboxItem{
+					Kind: "schedule_approval", AgentID: agentID, Space: space, RefID: sc.ID,
+					Title:   fmt.Sprintf("Approve schedule %s (%s)", sc.ID, sc.Name),
+					Body:    fmt.Sprintf("gate_cmd=%q start_if_offline=%v cron=%q", gate, startOff, sc.CronExpr),
+					Options: []string{"Approve", "Deny"},
+				})
+				return fmt.Sprintf("Schedule %s created (paused) and queued in Inbox (%s) for owner approval.", sc.ID, it.ID), false
+			}
+			return fmt.Sprintf("Schedule %s created and enabled.", sc.ID), false
+		case "pause", "resume":
+			id := strArg("id")
+			if id == "" {
+				return "id is required", true
+			}
+			en := act == "resume"
+			if _, err := s.store.UpdateSchedule(ctx, id, func(sc *store.Schedule) { sc.Enabled = en }); err != nil {
+				return err.Error(), true
+			}
+			return fmt.Sprintf("Schedule %s %sd.", id, act), false
+		case "delete":
+			id := strArg("id")
+			if id == "" {
+				return "id is required", true
+			}
+			if err := s.store.DeleteSchedule(ctx, id); err != nil {
+				return err.Error(), true
+			}
+			return fmt.Sprintf("Schedule %s deleted.", id), false
+		default:
+			return "unknown schedule action (list|add|pause|resume|delete)", true
+		}
 
 	default:
 		return fmt.Sprintf("unknown tool %q", name), true

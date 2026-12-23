@@ -18,6 +18,7 @@ import (
 	"github.com/crewbell/crewbell/internal/launcher"
 	"github.com/crewbell/crewbell/internal/mcp"
 	"github.com/crewbell/crewbell/internal/pipelines"
+	"github.com/crewbell/crewbell/internal/schedules"
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
 	"github.com/crewbell/crewbell/internal/workflows"
@@ -31,6 +32,7 @@ type Server struct {
 	mcp           *mcp.Server
 	pipelines     *pipelines.Runner
 	workflows     *workflows.Manager
+	schedules     *schedules.Runner
 	auth          *AuthGuard
 	launcher      launcher.Backend
 	baseURL       string
@@ -89,6 +91,12 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 			return st, nil
 		},
 	})
+	s.schedules = schedules.NewRunner(st, broker, log, schedules.Hooks{
+		EnsureRunning: func(ctx context.Context, agentID string) error {
+			_, err := s.StartAgent(ctx, agentID, false, false)
+			return err
+		},
+	})
 	s.mcp.OnTaskUpdate(func(ctx context.Context, t store.Task) {
 		s.pipelines.OnTaskUpdated(ctx, t)
 		note := ""
@@ -109,6 +117,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routesWorkflows()
 	s.routesTerminal()
 	s.routesClient()
+	s.routesSchedules()
 	return s
 }
 
@@ -418,6 +427,13 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 	if resolved.Kind == "workflow_proposal" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(resolved.Resolution)), "approve") {
 		_, _ = s.workflows.ApproveWorkflow(r.Context(), resolved.RefID, "owner")
 	}
+	if resolved.Kind == "schedule_approval" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(resolved.Resolution)), "approve") && resolved.RefID != "" {
+		_, _ = s.store.UpdateSchedule(r.Context(), resolved.RefID, func(sc *store.Schedule) {
+			sc.ApprovalStatus = "approved"
+			sc.Enabled = true
+		})
+	}
+	s.clientBus.Publish("inbox", resolved.ID, formatClientInboxItem(resolved))
 	extra, launchErr := s.maybeLaunchApprovedSpawn(r.Context(), resolved)
 	if launchErr != nil {
 		writeErr(w, http.StatusConflict, launchErr.Error())
