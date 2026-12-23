@@ -26,8 +26,9 @@ type Server struct {
 	store        *store.Store
 	broker       *delivery.Broker
 	identity     *identity.Manager
-	onTaskUpdate func(context.Context, store.Task)
-	onAgentSleep func(context.Context, string, string)
+	onTaskUpdate   func(context.Context, store.Task)
+	onAgentSleep   func(context.Context, string, string)
+	onClearContext func(context.Context, string, string)
 }
 
 func New(st *store.Store) *Server {
@@ -41,6 +42,9 @@ func NewWithServices(st *store.Store, broker *delivery.Broker, idMgr *identity.M
 func (s *Server) OnTaskUpdate(fn func(context.Context, store.Task)) { s.onTaskUpdate = fn }
 func (s *Server) OnAgentSleep(fn func(context.Context, string, string)) {
 	s.onAgentSleep = fn
+}
+func (s *Server) OnClearContext(fn func(context.Context, string, string)) {
+	s.onClearContext = fn
 }
 
 // Tools returns the single canonical tool schema shared by Claude Code, agy, and generic MCP clients.
@@ -61,18 +65,22 @@ func (s *Server) Tools() []ToolDef {
 				"to": str, "text": str, "expects_reply": b, "reply_to": str,
 				"kind":          map[string]any{"type": "string", "enum": []string{"message", "task", "announcement"}},
 				"options":       map[string]any{"type": "array", "items": str},
+				"files":         map[string]any{"type": "array", "items": str},
+				"jira":          str,
+				"wake":          b,
 				"task":          str,
 				"parent_task":   str,
 				"default":       str,
 				"default_after": map[string]any{"type": "string", "description": "Wait before default applies (minimum 24h / 1d)"},
 			}, "text")},
-		{Name: "update_task", Description: "Update a task you own (in_progress, done, failed, cancelled) with a brief note.",
+		{Name: "update_task", Description: "Update a task you own (in_progress, done, failed, cancelled) with a brief note or structured outputs.",
 			InputSchema: obj(map[string]any{
-				"id": str, "status": map[string]any{"type": "string", "enum": []string{"in_progress", "done", "failed", "cancelled"}}, "note": str,
+				"id": str, "status": map[string]any{"type": "string", "enum": []string{"in_progress", "done", "failed", "cancelled"}},
+				"note": str, "jira": str, "outputs": map[string]any{"type": "object"},
 			}, "id")},
 		{Name: "task", Description: "Show a task record or append a note (action: show | note).",
 			InputSchema: obj(map[string]any{
-				"id": str, "action": map[string]any{"type": "string", "enum": []string{"show", "note"}}, "text": str, "blocked": b,
+				"id": str, "action": map[string]any{"type": "string", "enum": []string{"show", "note"}}, "text": str, "jira": str, "blocked": b,
 			}, "id")},
 		{Name: "close_thread", Description: "Close handled threads. Closing an unanswered user Inbox item requires a reason and notifies the user.",
 			InputSchema: obj(map[string]any{
@@ -80,8 +88,10 @@ func (s *Server) Tools() []ToolDef {
 			}, "ids")},
 		{Name: "set_summary", Description: "Set the short summary peers see for you.", InputSchema: obj(map[string]any{"summary": str}, "summary")},
 		{Name: "set_role", Description: "Set your role description.", InputSchema: obj(map[string]any{"role": str}, "role")},
+		{Name: "set_goal", Description: "Set your current goal/headline.", InputSchema: obj(map[string]any{"goal": str}, "goal")},
 		{Name: "rename", Description: "Change your display name (never mutates your immutable agent_id).", InputSchema: obj(map[string]any{"name": str}, "name")},
 		{Name: "sleep", Description: "Put yourself to sleep cleanly until needed again (saves an optional handoff note for your next fresh start).", InputSchema: obj(map[string]any{"handoff": str})},
+		{Name: "clear_context", Description: "Stop this session and immediately restart fresh with your handoff notes and Start Context Pack.", InputSchema: obj(map[string]any{"notes": str})},
 		{Name: "retire", Description: "Retire yourself (or a worker you hired) permanently once this turn ends.", InputSchema: obj(map[string]any{"agent": str, "handoff": str})},
 		{Name: "rule", Description: "List active standing rules or propose a new one for owner approval.",
 			InputSchema: obj(map[string]any{
@@ -207,7 +217,14 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 			if p.ID == agentID {
 				continue
 			}
-			lines = append(lines, fmt.Sprintf("- %s (%s): %s [%s] - %s", p.CanonicalName, p.ID, p.Cwd, p.Status, p.Summary))
+			extra := ""
+			if p.Role != "" {
+				extra += " | role: " + p.Role
+			}
+			if p.Branch != "" {
+				extra += " | branch: " + p.Branch
+			}
+			lines = append(lines, fmt.Sprintf("- %s (%s): %s [%s]%s - %s", p.CanonicalName, p.ID, p.Cwd, p.Status, extra, p.Summary))
 		}
 		if len(lines) == 0 {
 			return "No peers registered in this space.", false
@@ -232,6 +249,15 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 		}
 		return "Role updated.", false
 
+	case "set_goal":
+		if agentID == "" {
+			return "agent authentication required", true
+		}
+		if _, err := s.store.UpdateAgentFields(ctx, agentID, func(a *store.Agent) { a.Headline = strArg("goal") }); err != nil {
+			return err.Error(), true
+		}
+		return "Goal updated.", false
+
 	case "rename":
 		if agentID == "" {
 			return "agent authentication required", true
@@ -251,7 +277,15 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 			return "task id is required", true
 		}
 		var note *store.TaskNote
-		if txt := strArg("note"); txt != "" {
+		txt := strArg("note")
+		if jira := strArg("jira"); jira != "" {
+			txt = strings.TrimSpace(fmt.Sprintf("[Jira %s] %s", jira, txt))
+		}
+		if outs, ok := args["outputs"].(map[string]any); ok && len(outs) > 0 {
+			raw, _ := json.Marshal(outs)
+			txt = strings.TrimSpace(txt + " outputs=" + string(raw))
+		}
+		if txt != "" {
 			note = &store.TaskNote{By: agentID, Text: txt}
 		}
 		t, err := s.store.UpdateTaskStatus(ctx, tid, strArg("status"), note)
@@ -265,9 +299,13 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 
 	case "task":
 		tid := strArg("id")
-		if strArg("action") == "note" || (strArg("action") == "" && strArg("text") != "") {
+		if strArg("action") == "note" || (strArg("action") == "" && (strArg("text") != "" || strArg("jira") != "")) {
 			blocked, _ := args["blocked"].(bool)
-			t, err := s.store.UpdateTaskStatus(ctx, tid, "", &store.TaskNote{By: agentID, Text: strArg("text"), Blocked: blocked})
+			txt := strArg("text")
+			if jira := strArg("jira"); jira != "" {
+				txt = strings.TrimSpace(fmt.Sprintf("[Jira %s] %s", jira, txt))
+			}
+			t, err := s.store.UpdateTaskStatus(ctx, tid, "", &store.TaskNote{By: agentID, Text: txt, Blocked: blocked})
 			if err != nil {
 				return err.Error(), true
 			}
@@ -356,6 +394,19 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 				opts = append(opts, fmt.Sprint(o))
 			}
 		}
+		var files []string
+		if rawFiles, ok := args["files"].([]any); ok {
+			for _, f := range rawFiles {
+				files = append(files, fmt.Sprint(f))
+			}
+		}
+		if jira := strArg("jira"); jira != "" {
+			text = fmt.Sprintf("[Jira %s] %s", jira, text)
+		}
+		wake := true
+		if wv, ok := args["wake"].(bool); ok {
+			wake = wv
+		}
 		taskID := strArg("task")
 		kind := strArg("kind")
 		if kind == "task" && toKind == "agent" && taskID == "" {
@@ -389,7 +440,8 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 			ReplyTo:      strArg("reply_to"),
 			TaskID:       taskID,
 			Options:      opts,
-			Wake:         true,
+			Files:        files,
+			Wake:         wake,
 			DefaultValue: strArg("default"),
 		})
 		if err != nil {
@@ -428,6 +480,21 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 			return "Handoff recorded; putting session to sleep cleanly.", false
 		}
 		return "Putting session to sleep cleanly.", false
+
+	case "clear_context":
+		if agentID == "" {
+			return "agent authentication required", true
+		}
+		notes := strArg("notes")
+		if notes != "" {
+			_, _ = s.store.CreateHandoff(ctx, store.AgentHandoff{
+				AgentID: agentID, Reason: "clear_context", Source: "agent_written", Summary: notes,
+			})
+		}
+		if s.onClearContext != nil {
+			go s.onClearContext(context.Background(), agentID, notes)
+		}
+		return "Context cleared; restarting fresh immediately with your handoff notes and Start Context Pack.", false
 
 	case "retire":
 		if s.identity == nil || agentID == "" {

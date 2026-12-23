@@ -33,6 +33,7 @@ type Message struct {
 	ReplyTo      string   `json:"reply_to,omitempty"`
 	TaskID       string   `json:"task_id,omitempty"`
 	Options      []string `json:"options,omitempty"`
+	Files        []string `json:"files,omitempty"`
 	Wake         bool     `json:"wake"`
 	DefaultValue string   `json:"default_value,omitempty"`
 	DefaultAt    int64    `json:"default_at,omitempty"`
@@ -147,6 +148,10 @@ func (b *Broker) Send(ctx context.Context, msg Message) (Message, error) {
 
 	var targets []string
 	optsRaw, _ := json.Marshal(msg.Options)
+	if msg.Files == nil {
+		msg.Files = []string{}
+	}
+	filesRaw, _ := json.Marshal(msg.Files)
 
 	err := b.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		id, err := store.NextIDTx(tx, "msg", "m")
@@ -156,10 +161,10 @@ func (b *Broker) Send(ctx context.Context, msg Message) (Message, error) {
 		msg.ID = id
 		_, err = tx.Exec(`
 			INSERT INTO messages(id, ts, from_agent_id, from_name, to_kind, to_ref, kind, text, expects_reply,
-				reply_to, task_id, options_json, wake, default_value, default_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				reply_to, task_id, options_json, files_json, wake, default_value, default_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			msg.ID, msg.Ts, msg.FromAgentID, msg.FromName, msg.ToKind, msg.ToRef, msg.Kind, msg.Text,
-			boolInt(msg.ExpectsReply), msg.ReplyTo, msg.TaskID, string(optsRaw), boolInt(msg.Wake),
+			boolInt(msg.ExpectsReply), msg.ReplyTo, msg.TaskID, string(optsRaw), string(filesRaw), boolInt(msg.Wake),
 			msg.DefaultValue, msg.DefaultAt)
 		if err != nil {
 			return err
@@ -168,10 +173,23 @@ func (b *Broker) Send(ctx context.Context, msg Message) (Message, error) {
 		case "agent":
 			targets = []string{msg.ToRef}
 		case "space":
-			var lead string
-			_ = tx.QueryRow(`SELECT lead_agent FROM spaces WHERE name = ?`, strings.ToLower(msg.ToRef)).Scan(&lead)
-			if lead != "" {
-				targets = []string{lead}
+			if msg.Kind == "announcement" {
+				rows, qErr := tx.Query(`SELECT id FROM agents WHERE retired_at = 0 AND space = ?`, strings.ToLower(msg.ToRef))
+				if qErr == nil {
+					for rows.Next() {
+						var aid string
+						if rows.Scan(&aid) == nil && aid != msg.FromAgentID {
+							targets = append(targets, aid)
+						}
+					}
+					rows.Close()
+				}
+			} else {
+				var lead string
+				_ = tx.QueryRow(`SELECT lead_agent FROM spaces WHERE name = ?`, strings.ToLower(msg.ToRef)).Scan(&lead)
+				if lead != "" {
+					targets = []string{lead}
+				}
 			}
 		}
 		for _, tid := range targets {

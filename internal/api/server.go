@@ -109,6 +109,10 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.mcp.OnAgentSleep(func(ctx context.Context, agentID, handoff string) {
 		_ = s.SleepAgent(ctx, agentID, "agent_sleep", handoff)
 	})
+	s.mcp.OnClearContext(func(ctx context.Context, agentID, notes string) {
+		_ = s.SleepAgent(ctx, agentID, "clear_context", notes)
+		_, _ = s.StartAgent(ctx, agentID, true, true)
+	})
 	s.routes()
 	s.routesM2()
 	s.routesM3()
