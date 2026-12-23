@@ -1,0 +1,343 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/crewbell/crewbell/internal/store"
+	"github.com/crewbell/crewbell/internal/webpush"
+)
+
+const vapidKeyFileName = "vapid.json"
+
+type pendingVAPIDKey struct {
+	ID         string           `json:"id"`
+	DeviceID   string           `json:"device_id"`
+	DeviceName string           `json:"device_name"`
+	Key        webpush.VAPIDKey `json:"key"`
+	CreatedAt  int64            `json:"created_at"`
+}
+
+func (s *Server) routesPush() {
+	s.mux.HandleFunc("GET /v1/client/push/key", s.handleGetPushKey)
+	s.mux.HandleFunc("POST /v1/client/push/key", s.handleSetPushKey)
+}
+
+func (s *Server) SetPushSender(sender *webpush.Sender) {
+	s.pushMu.Lock()
+	s.pushSender = sender
+	s.pushMu.Unlock()
+}
+
+func (s *Server) getPushSender() *webpush.Sender {
+	s.pushMu.Lock()
+	defer s.pushMu.Unlock()
+	if s.pushSender == nil {
+		s.pushSender = webpush.NewSender()
+	}
+	return s.pushSender
+}
+
+func (s *Server) loadActiveVAPIDKey() (webpush.VAPIDKey, bool) {
+	if s.homeDir != "" {
+		p := filepath.Join(s.homeDir, vapidKeyFileName)
+		if b, err := os.ReadFile(p); err == nil {
+			var k webpush.VAPIDKey
+			if json.Unmarshal(b, &k) == nil && k.Validate() == nil {
+				return k, true
+			}
+		}
+	}
+	if s.store != nil {
+		raw := strings.TrimSpace(s.store.GetConfig("vapid_key_json", ""))
+		if raw != "" {
+			var k webpush.VAPIDKey
+			if json.Unmarshal([]byte(raw), &k) == nil && k.Validate() == nil {
+				return k, true
+			}
+		}
+	}
+	return webpush.VAPIDKey{}, false
+}
+
+func (s *Server) saveActiveVAPIDKey(ctx context.Context, k webpush.VAPIDKey) error {
+	if err := k.Validate(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(k.Subject) == "" {
+		k.Subject = webpush.DefaultSubject
+	}
+	b, err := json.Marshal(k)
+	if err != nil {
+		return err
+	}
+	if s.homeDir != "" {
+		if err := os.MkdirAll(s.homeDir, 0o700); err != nil {
+			return err
+		}
+		p := filepath.Join(s.homeDir, vapidKeyFileName)
+		if err := os.WriteFile(p, append(b, '\n'), 0o600); err != nil {
+			return err
+		}
+		return nil
+	}
+	if s.store != nil {
+		return s.store.SetConfig(ctx, "vapid_key_json", string(b))
+	}
+	return nil
+}
+
+func (s *Server) loadPendingVAPIDKey() (pendingVAPIDKey, bool) {
+	if s.store == nil {
+		return pendingVAPIDKey{}, false
+	}
+	raw := strings.TrimSpace(s.store.GetConfig("pending_vapid_key_json", ""))
+	if raw == "" {
+		return pendingVAPIDKey{}, false
+	}
+	var p pendingVAPIDKey
+	if json.Unmarshal([]byte(raw), &p) != nil || p.ID == "" {
+		return pendingVAPIDKey{}, false
+	}
+	return p, true
+}
+
+func (s *Server) handleGetPushKey(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireClient(w, r, "inbox:read"); !ok {
+		return
+	}
+	_, hasPending := s.loadPendingVAPIDKey()
+	if k, ok := s.loadActiveVAPIDKey(); ok {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"publicKey": k.PublicKey,
+			"subject":   k.Subject,
+			"status":    "active",
+			"pending":   hasPending,
+		})
+		return
+	}
+	if hasPending || r.URL.Query().Get("create") == "0" {
+		status := "none"
+		if hasPending {
+			status = "pending"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"publicKey": "",
+			"status":    status,
+			"pending":   hasPending,
+		})
+		return
+	}
+	k, err := webpush.GenerateVAPIDKey(webpush.DefaultSubject)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.saveActiveVAPIDKey(r.Context(), k); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.log.Info("push.key_generated", "subject", k.Subject)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"publicKey": k.PublicKey,
+		"subject":   k.Subject,
+		"status":    "active",
+		"source":    "hub",
+		"pending":   false,
+	})
+}
+
+func (s *Server) handleSetPushKey(w http.ResponseWriter, r *http.Request) {
+	dev, isOwner, ok := s.requireClient(w, r, "inbox:read")
+	if !ok {
+		return
+	}
+	var body webpush.VAPIDKey
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := body.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(body.Subject) == "" {
+		body.Subject = webpush.DefaultSubject
+	}
+	if isOwner {
+		if err := s.saveActiveVAPIDKey(r.Context(), body); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = s.store.SetConfig(r.Context(), "pending_vapid_key_json", "")
+		s.log.Info("push.key_approved", "actor", "owner")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"status":    "active",
+			"publicKey": body.PublicKey,
+		})
+		return
+	}
+
+	pendingID := "pk_" + randomHex(6)
+	pend := pendingVAPIDKey{
+		ID:         pendingID,
+		DeviceID:   dev.ID,
+		DeviceName: dev.Name,
+		Key:        body,
+		CreatedAt:  time.Now().Unix(),
+	}
+	b, _ := json.Marshal(pend)
+	if err := s.store.SetConfig(r.Context(), "pending_vapid_key_json", string(b)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	item, err := s.store.CreateInboxItem(r.Context(), store.InboxItem{
+		Kind:    "push_key_approval",
+		AgentID: dev.ID,
+		Space:   "default",
+		RefID:   pendingID,
+		Title:   fmt.Sprintf("Allow alert key from %s?", dev.Name),
+		Body:    fmt.Sprintf("Device %s (%s) wants to install its Web Push VAPID alert key on this hub so it can receive notifications directly.", dev.Name, dev.ID),
+		Options: []string{"Approve", "Reject"},
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.log.Info("push.key_pending", "device", dev.ID, "inbox", item.ID)
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":       true,
+		"status":   "pending",
+		"inbox_id": item.ID,
+		"message":  "Waiting for OK on the hub",
+	})
+}
+
+func (s *Server) handlePushKeyApprovalResolved(ctx context.Context, resolved store.InboxItem) {
+	pend, ok := s.loadPendingVAPIDKey()
+	if !ok || (resolved.RefID != "" && pend.ID != resolved.RefID) {
+		return
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(resolved.Resolution)), "approve") {
+		if err := s.saveActiveVAPIDKey(ctx, pend.Key); err != nil {
+			s.log.Error("push.key_save_failed", "error", err.Error())
+			return
+		}
+		_ = s.store.SetConfig(ctx, "pending_vapid_key_json", "")
+		s.log.Info("push.key_approved", "device", pend.DeviceID, "inbox", resolved.ID)
+		return
+	}
+	_ = s.store.SetConfig(ctx, "pending_vapid_key_json", "")
+	s.log.Info("push.key_rejected", "device", pend.DeviceID, "inbox", resolved.ID)
+}
+
+func isAlertableInboxKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "question", "task", "approval", "workflow_gate", "workflow_proposal", "schedule_approval", "permission", "spawn":
+		return true
+	default:
+		return false
+	}
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= max {
+		return string(r)
+	}
+	return string(r[:max-1]) + "…"
+}
+
+// dispatchInboxPush sends Web Push alerts (on open) or close events (on resolve/dismiss)
+// to every active device with inbox:read and a stored push subscription.
+func (s *Server) dispatchInboxPush(it store.InboxItem) {
+	if s.store == nil {
+		return
+	}
+	key, ok := s.loadActiveVAPIDKey()
+	if !ok {
+		return
+	}
+	var payload map[string]any
+	var opts webpush.SendOptions
+	var eventKind string
+
+	switch it.Status {
+	case "open":
+		if !isAlertableInboxKind(it.Kind) {
+			return
+		}
+		eventKind = it.Kind
+		agentLabel := it.AgentID
+		if it.AgentID != "" {
+			if a, err := s.store.GetAgent(it.AgentID); err == nil && a.CanonicalName != "" {
+				agentLabel = a.CanonicalName
+			}
+		}
+		payload = map[string]any{
+			"kind":  it.Kind,
+			"id":    it.ID,
+			"title": truncateRunes(it.Title, 140),
+			"body":  truncateRunes(it.Body, 400),
+			"agent": agentLabel,
+			"tag":   it.ID,
+		}
+		if len(it.Options) > 0 {
+			payload["options"] = it.Options
+		}
+		if it.Kind == "permission" || it.Kind == "question" || it.Kind == "spawn" {
+			payload["prompt"] = true
+		}
+		opts = webpush.SendOptions{TTL: 86400, Urgency: "high", Topic: it.ID}
+	case "resolved", "dismissed":
+		if !isAlertableInboxKind(it.Kind) {
+			return
+		}
+		eventKind = "close"
+		payload = map[string]any{
+			"kind": "close",
+			"tag":  it.ID,
+		}
+		opts = webpush.SendOptions{TTL: 300, Urgency: "normal", Topic: it.ID}
+	default:
+		return
+	}
+
+	devs, err := s.store.ListDevices()
+	if err != nil || len(devs) == 0 {
+		return
+	}
+	sender := s.getPushSender()
+	for _, dev := range devs {
+		if dev.RevokedAt != 0 || !dev.HasCapability("inbox:read") || strings.TrimSpace(dev.PushSubJSON) == "" {
+			continue
+		}
+		var sub webpush.Subscription
+		if err := json.Unmarshal([]byte(dev.PushSubJSON), &sub); err != nil || strings.TrimSpace(sub.Endpoint) == "" {
+			continue
+		}
+		devID := dev.ID
+		go func(sub webpush.Subscription) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			res, err := sender.Send(ctx, key, sub, payload, opts)
+			if err == nil {
+				s.log.Info("push.sent", "device", devID, "item", it.ID, "kind", eventKind, "status", res.StatusCode)
+				return
+			}
+			if res.Gone {
+				_ = s.store.UpdateDevicePushSub(ctx, devID, "")
+				s.log.Warn("push.pruned", "device", devID, "item", it.ID, "status", res.StatusCode)
+				return
+			}
+			s.log.Warn("push.failed", "device", devID, "item", it.ID, "status", res.StatusCode, "error", err.Error())
+		}(sub)
+	}
+}

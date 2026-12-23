@@ -21,6 +21,7 @@ import (
 	"github.com/crewbell/crewbell/internal/schedules"
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
+	"github.com/crewbell/crewbell/internal/webpush"
 	"github.com/crewbell/crewbell/internal/workflows"
 )
 
@@ -44,6 +45,10 @@ type Server struct {
 	wakeQueue     []string          // FIFO wake queue when max_live_agents cap is reached
 	pairMu        sync.Mutex
 	pairCodes     map[string]pairCodeEntry
+	pushMu        sync.Mutex
+	pushSender    *webpush.Sender
+	webauthnMu    sync.Mutex
+	waChallenges  map[string]webAuthnChallengeEntry
 	clientBus     *clientEventBus
 	log           *events.Logger
 	startedAt     time.Time
@@ -69,6 +74,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		freshLaunches: make(map[string]bool),
 		turnCtxHash:   make(map[string]string),
 		pairCodes:     make(map[string]pairCodeEntry),
+		waChallenges:  make(map[string]webAuthnChallengeEntry),
 		clientBus:     newClientEventBus(),
 		log:           log,
 		startedAt:     time.Now(),
@@ -80,6 +86,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	// immediately fans out to /v1/client/events SSE subscribers.
 	st.OnInboxChanged(func(it store.InboxItem) {
 		s.clientBus.Publish("inbox", it.ID, formatClientInboxItem(it))
+		s.dispatchInboxPush(it)
 	})
 	broker.OnMessage(func(m delivery.Message) {
 		s.clientBus.Publish("message", m.ID, m)
@@ -133,6 +140,8 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routesWorkflows()
 	s.routesTerminal()
 	s.routesClient()
+	s.routesPush()
+	s.routesWebAuthn()
 	s.routesSchedules()
 	return s
 }
@@ -454,6 +463,9 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 			sc.ApprovalStatus = "approved"
 			sc.Enabled = true
 		})
+	}
+	if resolved.Kind == "push_key_approval" {
+		s.handlePushKeyApprovalResolved(r.Context(), resolved)
 	}
 	extra, launchErr := s.maybeLaunchApprovedSpawn(r.Context(), resolved)
 	if launchErr != nil {
