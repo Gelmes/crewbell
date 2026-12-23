@@ -1,0 +1,94 @@
+package api_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/crewbell/crewbell/internal/api"
+	"github.com/crewbell/crewbell/internal/events"
+	"github.com/crewbell/crewbell/internal/launcher"
+	"github.com/crewbell/crewbell/internal/store"
+)
+
+func TestOnDemandLifecycleCapAndTerminalSecurity(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	rec := &launcher.RecordBackend{}
+	srv.SetLauncher(rec, "http://127.0.0.1:7900")
+	key := srv.HubKey()
+
+	do := func(method, path, body, authHeader string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:7900"+path, bytes.NewBufferString(body))
+		req.Host = "127.0.0.1:7900"
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if authHeader == "owner" {
+			req.Header.Set("X-Crewbell-Key", key)
+		} else if authHeader != "" {
+			req.Header.Set("Authorization", "Bearer "+authHeader)
+			req.Header.Set("X-Crewbell-PID", "12345")
+		}
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 1. Settings: set max_live_agents=1 and day_end_cutoff=03:30.
+	if rr := do("PUT", "/v1/settings", `{"day_end_cutoff":"03:30","max_live_agents":1}`, "owner"); rr.Code != 200 {
+		t.Fatalf("put settings failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// 2. Create two workday agents.
+	rr1 := do("POST", "/v1/agents", `{"canonical_name":"a-one","space":"demo","cwd":"/tmp/a1","cli_kind":"agy"}`, "owner")
+	rr2 := do("POST", "/v1/agents", `{"canonical_name":"a-two","space":"demo","cwd":"/tmp/a2","cli_kind":"agy"}`, "owner")
+	var a1, a2 store.Agent
+	_ = json.Unmarshal(rr1.Body.Bytes(), &a1)
+	_ = json.Unmarshal(rr2.Body.Bytes(), &a2)
+
+	// 3. Reject idle_timeout_hours=1 (must be 0 or >= 2).
+	if rr := do("PATCH", "/v1/agents/"+a1.ID, `{"idle_timeout_hours":1}`, "owner"); rr.Code != 400 {
+		t.Fatalf("expected 400 for idle_timeout_hours=1, got %d", rr.Code)
+	}
+	if rr := do("PATCH", "/v1/agents/"+a1.ID, `{"idle_timeout_hours":3}`, "owner"); rr.Code != 200 {
+		t.Fatalf("expected 200 for idle_timeout_hours=3, got %d", rr.Code)
+	}
+
+	// 4. Start a1 (fits cap 1/1).
+	if rr := do("POST", "/v1/agents/"+a1.ID+"/start", `{}`, "owner"); rr.Code != 200 {
+		t.Fatalf("start a1 failed: %d %s", rr.Code, rr.Body.String())
+	}
+	// Owner override on a2 bypasses cap=1 with warning.
+	rrStart2 := do("POST", "/v1/agents/"+a2.ID+"/start", `{}`, "owner")
+	if rrStart2.Code != 200 || !bytes.Contains(rrStart2.Body.Bytes(), []byte("exceeded max_live_agents")) {
+		t.Fatalf("expected owner override warning on a2, got %d %s", rrStart2.Code, rrStart2.Body.String())
+	}
+
+	// 5. Terminal input MUST reject agent launch tokens (401 owner auth required).
+	tok := rec.Launched[0].Token
+	if rr := do("POST", "/v1/agents/"+a1.ID+"/terminal/input", `{"text":"hi"}`, tok); rr.Code != 401 {
+		t.Fatalf("expected 401 when agent token calls terminal/input, got %d", rr.Code)
+	}
+
+	// 6. Sleep a1 with agent handoff -> status sleeping & context pack contains handoff.
+	if rr := do("POST", "/v1/agents/"+a1.ID+"/sleep", `{"reason":"day_end","handoff":"Finished auth refactor."}`, "owner"); rr.Code != 200 {
+		t.Fatalf("sleep a1 failed: %d %s", rr.Code, rr.Body.String())
+	}
+	rrPack := do("GET", "/v1/agents/"+a1.ID+"/context-pack", "", "owner")
+	if rrPack.Code != 200 || !bytes.Contains(rrPack.Body.Bytes(), []byte("Finished auth refactor.")) {
+		t.Fatalf("expected handoff in context pack, got %d %s", rrPack.Code, rrPack.Body.String())
+	}
+
+	// 7. Cost endpoint returns live/sleeping counts and settings.
+	rrCost := do("GET", "/v1/cost", "", "owner")
+	if rrCost.Code != 200 || !bytes.Contains(rrCost.Body.Bytes(), []byte(`"sleeping_agents":1`)) {
+		t.Fatalf("unexpected cost response: %d %s", rrCost.Code, rrCost.Body.String())
+	}
+}

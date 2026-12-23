@@ -1,0 +1,673 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/crewbell/crewbell/internal/launcher"
+	"github.com/crewbell/crewbell/internal/ondemand"
+	"github.com/crewbell/crewbell/internal/store"
+)
+
+func (s *Server) routesOnDemand() {
+	s.mux.HandleFunc("GET /v1/settings", s.handleGetSettings)
+	s.mux.HandleFunc("PUT /v1/settings", s.handlePutSettings)
+	s.mux.HandleFunc("PATCH /v1/agents/{id}", s.handlePatchAgent)
+	s.mux.HandleFunc("POST /v1/agents/{id}/start", s.handleStartAgent)
+	s.mux.HandleFunc("POST /v1/agents/{id}/sleep", s.handleSleepAgent)
+	s.mux.HandleFunc("GET /v1/agents/context-pack", s.handleAgentContextPack)
+	s.mux.HandleFunc("GET /v1/agents/{id}/context-pack", s.handleOwnerContextPack)
+	s.mux.HandleFunc("POST /v1/agents/telemetry", s.handleAgentTelemetry)
+	s.mux.HandleFunc("GET /v1/cost", s.handleCost)
+	s.mux.HandleFunc("GET /v1/pipelines", s.handleListPipelines)
+	s.mux.HandleFunc("POST /v1/pipelines", s.handleCreatePipeline)
+	s.mux.HandleFunc("POST /v1/pipelines/{id}/run", s.handleRunPipeline)
+	s.mux.HandleFunc("GET /v1/pipeline-runs", s.handleListPipelineRuns)
+}
+
+func (s *Server) dayEndCutoff() string {
+	return s.store.GetConfig("day_end_cutoff", ondemand.DefaultDayEndCutoff)
+}
+
+func (s *Server) maxLiveAgents() int {
+	raw := s.store.GetConfig("max_live_agents", strconv.Itoa(ondemand.DefaultMaxLiveAgents))
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return ondemand.DefaultMaxLiveAgents
+	}
+	return n
+}
+
+func (s *Server) countLiveAgents() int {
+	agents, err := s.store.ListAgents("")
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, a := range agents {
+		if a.Status == "online" {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"day_end_cutoff":  s.dayEndCutoff(),
+		"max_live_agents": s.maxLiveAgents(),
+	})
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	var body struct {
+		DayEndCutoff  *string `json:"day_end_cutoff"`
+		MaxLiveAgents *int    `json:"max_live_agents"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.DayEndCutoff != nil {
+		if _, _, ok := ondemand.ParseHHMM(*body.DayEndCutoff); !ok {
+			writeErr(w, http.StatusBadRequest, "day_end_cutoff must be HH:MM (24-hour)")
+			return
+		}
+		_ = s.store.SetConfig(r.Context(), "day_end_cutoff", strings.TrimSpace(*body.DayEndCutoff))
+	}
+	if body.MaxLiveAgents != nil {
+		if *body.MaxLiveAgents < 1 {
+			writeErr(w, http.StatusBadRequest, "max_live_agents must be >= 1")
+			return
+		}
+		_ = s.store.SetConfig(r.Context(), "max_live_agents", strconv.Itoa(*body.MaxLiveAgents))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"day_end_cutoff":  s.dayEndCutoff(),
+		"max_live_agents": s.maxLiveAgents(),
+	})
+}
+
+func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	var body struct {
+		RunStyle           *string `json:"run_style"`
+		IdleTimeoutHours   *int    `json:"idle_timeout_hours"`
+		ScheduleExpr       *string `json:"schedule_expr"`
+		ContextLimitTokens *int64  `json:"context_limit_tokens"`
+		Role               *string `json:"role"`
+		Summary            *string `json:"summary"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.RunStyle != nil && !ondemand.ValidRunStyle(*body.RunStyle) {
+		writeErr(w, http.StatusBadRequest, "invalid run_style (workday|always-on|wake-on-message|scheduled|one-shot)")
+		return
+	}
+	if body.IdleTimeoutHours != nil && *body.IdleTimeoutHours != 0 && *body.IdleTimeoutHours < ondemand.MinIdleTimeoutHours {
+		writeErr(w, http.StatusBadRequest, "idle_timeout_hours must be 0 (disabled) or >= 2 hours")
+		return
+	}
+	updated, err := s.store.UpdateAgentFields(r.Context(), id, func(a *store.Agent) {
+		if body.RunStyle != nil {
+			a.RunStyle = strings.ToLower(strings.TrimSpace(*body.RunStyle))
+		}
+		if body.IdleTimeoutHours != nil {
+			a.IdleTimeoutHours = *body.IdleTimeoutHours
+		}
+		if body.ScheduleExpr != nil {
+			a.ScheduleExpr = strings.TrimSpace(*body.ScheduleExpr)
+		}
+		if body.ContextLimitTokens != nil && *body.ContextLimitTokens > 0 {
+			a.ContextLimitTokens = *body.ContextLimitTokens
+		}
+		if body.Role != nil {
+			a.Role = strings.TrimSpace(*body.Role)
+		}
+		if body.Summary != nil {
+			a.Summary = strings.TrimSpace(*body.Summary)
+		}
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// StartAgent launches (or resumes) an agent on demand.
+// ownerOverride=true bypasses max_live_agents with a warning; wake-on-message enforces the cap + FIFO queue.
+func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, ownerOverride bool) (map[string]any, error) {
+	a, err := s.store.GetAgent(agentID)
+	if err != nil {
+		return nil, err
+	}
+	if a.RetiredAt != 0 {
+		return nil, fmt.Errorf("agent %s is permanently retired", agentID)
+	}
+	if a.Status == "online" && s.getTerminal(agentID) != "" {
+		return map[string]any{"status": "already_online", "agent_id": a.ID, "terminal": s.getTerminal(agentID)}, nil
+	}
+
+	warning := ""
+	live := s.countLiveAgents()
+	capLimit := s.maxLiveAgents()
+	if live >= capLimit {
+		if !ownerOverride {
+			s.enqueueWake(a.ID)
+			_, _ = s.store.CreateInboxItem(ctx, store.InboxItem{
+				Kind:    "fyi",
+				AgentID: a.ID,
+				Space:   a.Space,
+				RefID:   "cap:" + a.ID,
+				Title:   fmt.Sprintf("%s queued (live cap %d/%d reached)", a.CanonicalName, live, capLimit),
+				Body:    fmt.Sprintf("Agent %s has queued mail waiting for a live slot. Sleep an idle agent or raise max_live_agents.", a.CanonicalName),
+			})
+			return map[string]any{"status": "queued_cap", "agent_id": a.ID, "live": live, "max_live_agents": capLimit}, nil
+		}
+		warning = fmt.Sprintf("exceeded max_live_agents (%d/%d) via owner override", live+1, capLimit)
+	}
+
+	now := time.Now()
+	cutoff := s.dayEndCutoff()
+	mode := ondemand.ChooseLaunchMode(a, now, cutoff, forceFresh)
+	resumeID := ""
+	if mode == "resume" {
+		resumeID = a.LastConversationID
+	}
+
+	launch, err := s.identity.MintLaunch(ctx, a.ID, "start_"+mode)
+	if err != nil {
+		return nil, err
+	}
+	workday := ondemand.WorkdayKey(now, cutoff)
+	_, _ = s.store.UpdateAgentFields(ctx, a.ID, func(ag *store.Agent) {
+		ag.LastSessionDay = workday
+		ag.LastActivityAt = now.Unix()
+		if mode == "fresh" {
+			ag.ContextTokens = 0
+		}
+	})
+	s.setFreshLaunch(a.ID, mode == "fresh")
+
+	if s.launcher == nil || !s.launcher.Available() {
+		return map[string]any{"status": "minted_no_launcher", "agent_id": a.ID, "mode": mode, "generation": launch.Generation, "warning": warning}, nil
+	}
+	exe, _ := os.Executable()
+	sp := launcher.Spec{
+		AgentID: a.ID, Name: a.CanonicalName, Space: a.Space, Dir: a.Cwd,
+		CLIKind: a.CLIKind, Token: launch.Token, BaseURL: s.baseURL, CrewbellEx: exe, ResumeID: resumeID,
+	}
+	handle, err := s.launcher.Launch(ctx, sp)
+	if err != nil && mode == "resume" {
+		// Automatic resume-failure fallback: clear corrupt/missing session ID and retry fresh + Context Pack.
+		s.log.Info("launch.resume_fallback", "agent", a.ID, "err", err.Error())
+		_, _ = s.store.UpdateAgentFields(ctx, a.ID, func(ag *store.Agent) { ag.LastConversationID = "" })
+		s.setFreshLaunch(a.ID, true)
+		mode = "fresh"
+		sp.ResumeID = ""
+		handle, err = s.launcher.Launch(ctx, sp)
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.setTerminal(a.ID, handle.TerminalRef)
+	s.log.Info("agent.start", "agent", a.ID, "mode", mode, "gen", launch.Generation, "terminal", handle.TerminalRef)
+	return map[string]any{
+		"status": "started", "agent_id": a.ID, "name": a.CanonicalName,
+		"mode": mode, "generation": launch.Generation, "handle": handle, "warning": warning,
+	}, nil
+}
+
+func (s *Server) handleStartAgent(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	var body struct {
+		ForceFresh bool `json:"force_fresh"`
+	}
+	_ = readJSON(r, &body)
+	res, err := s.StartAgent(r.Context(), r.PathValue("id"), body.ForceFresh, true)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// SleepAgent puts a live agent to sleep temporarily (preserving agent_id, name, session, and handoff),
+// then promotes the oldest agent waiting in the max_live_agents FIFO queue.
+func (s *Server) SleepAgent(ctx context.Context, agentID, reason, handoffText string) error {
+	a, err := s.store.GetAgent(agentID)
+	if err != nil {
+		return err
+	}
+	if reason == "" {
+		reason = "owner_sleep"
+	}
+	source := "snapshot_fallback"
+	if strings.TrimSpace(handoffText) != "" {
+		source = "agent_written"
+	} else {
+		handoffText = s.buildSnapshotHandoff(a)
+	}
+	var openIDs []string
+	if tasks, err := s.store.ListTasks(a.Space); err == nil {
+		for _, t := range tasks {
+			if t.OwnerAgentID == a.ID && (t.Status == "open" || t.Status == "in_progress") {
+				openIDs = append(openIDs, t.ID)
+			}
+		}
+	}
+	_, _ = s.store.CreateHandoff(ctx, store.AgentHandoff{
+		AgentID: a.ID, Reason: reason, Source: source, Summary: handoffText,
+		OpenTasks: openIDs, SessionID: a.LastConversationID, ContextTokens: a.ContextTokens,
+	})
+
+	ref := s.getTerminal(a.ID)
+	if ref != "" {
+		if ctrl, ok := s.launcher.(launcher.Controller); ok {
+			_ = ctrl.Stop(ctx, ref)
+		}
+		s.setTerminal(a.ID, "")
+	}
+	// Fence active generation and mark sleeping (not permanently retired).
+	_, _ = s.store.UpdateAgentFields(ctx, a.ID, func(ag *store.Agent) {
+		ag.Status = "sleeping"
+		ag.Busy = false
+	})
+	s.broker.Fence(a.ID, a.ActiveGeneration+1)
+	s.log.Info("agent.sleep", "agent", a.ID, "reason", reason, "handoff_source", source)
+
+	// Promote next agent in FIFO wake queue if a slot is now free.
+	s.promoteWakeQueue(ctx)
+	return nil
+}
+
+func (s *Server) buildSnapshotHandoff(a store.Agent) string {
+	var parts []string
+	if a.Summary != "" {
+		parts = append(parts, "Summary: "+a.Summary)
+	}
+	if tasks, err := s.store.ListTasks(a.Space); err == nil {
+		for _, t := range tasks {
+			if t.OwnerAgentID == a.ID && (t.Status == "open" || t.Status == "in_progress") {
+				parts = append(parts, fmt.Sprintf("Open task %s: %s", t.ID, t.Title))
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("Agent %s went to sleep cleanly.", a.CanonicalName)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (s *Server) handleSleepAgent(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	var body struct {
+		Reason  string `json:"reason"`
+		Handoff string `json:"handoff"`
+	}
+	_ = readJSON(r, &body)
+	if err := s.SleepAgent(r.Context(), r.PathValue("id"), body.Reason, body.Handoff); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "agent not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "sleeping"})
+}
+
+func (s *Server) handleAgentContextPack(w http.ResponseWriter, r *http.Request) {
+	l, ok := s.authLaunch(w, r)
+	if !ok {
+		return
+	}
+	if !s.consumeFreshLaunch(l.AgentID) {
+		writeJSON(w, http.StatusOK, map[string]any{"context_pack": ""})
+		return
+	}
+	a, err := s.store.GetAgent(l.AgentID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"context_pack": ondemand.BuildContextPack(s.store, a)})
+}
+
+func (s *Server) handleOwnerContextPack(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	a, err := s.store.GetAgent(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"context_pack": ondemand.BuildContextPack(s.store, a)})
+}
+
+func (s *Server) handleAgentTelemetry(w http.ResponseWriter, r *http.Request) {
+	l, ok := s.authLaunch(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		SessionID      string `json:"session_id"`
+		TranscriptPath string `json:"transcript_path"`
+		ContextTokens  int64  `json:"context_tokens"`
+		ContextSource  string `json:"context_source"`
+		TotalTokensIn  int64  `json:"total_tokens_in"`
+		TotalTokensOut int64  `json:"total_tokens_out"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.TranscriptPath != "" && body.ContextTokens == 0 {
+		if ctxTok, totIn, totOut, ok := ondemand.ParseClaudeTranscriptUsage(body.TranscriptPath); ok {
+			body.ContextTokens, body.TotalTokensIn, body.TotalTokensOut, body.ContextSource = ctxTok, totIn, totOut, "exact"
+		} else if info, err := os.Stat(body.TranscriptPath); err == nil && info.Size() > 0 {
+			body.ContextTokens = info.Size() / 6 // conservative estimate for non-Claude transcripts
+			body.ContextSource = "estimated"
+		}
+	}
+	now := time.Now()
+	workday := ondemand.WorkdayKey(now, s.dayEndCutoff())
+	_, err := s.store.UpdateAgentFields(r.Context(), l.AgentID, func(a *store.Agent) {
+		if body.SessionID != "" {
+			a.LastConversationID = body.SessionID
+		}
+		a.LastSessionDay = workday
+		a.LastActivityAt = now.Unix()
+		if body.ContextTokens > 0 {
+			a.ContextTokens = body.ContextTokens
+		}
+		if body.ContextSource != "" {
+			a.ContextSource = body.ContextSource
+		}
+		if body.TotalTokensIn > 0 {
+			a.TotalTokensIn = body.TotalTokensIn
+		}
+		if body.TotalTokensOut > 0 {
+			a.TotalTokensOut = body.TotalTokensOut
+		}
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	agents, err := s.store.ListAgents("")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	now := time.Now()
+	cutoff := s.dayEndCutoff()
+	var liveCount, sleepingCount, totalRAM int
+	var totalCtx int64
+	rows := make([]map[string]any, 0, len(agents))
+	for _, a := range agents {
+		ramMB := 0
+		if a.Status == "online" {
+			liveCount++
+			if ref := s.getTerminal(a.ID); ref != "" {
+				if ctrl, ok := s.launcher.(launcher.Controller); ok {
+					ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+					if info, err := ctrl.Inspect(ctx, ref); err == nil && info.PID > 0 {
+						ramMB = ondemand.SampleProcessTreeRAMMB(info.PID)
+					}
+					cancel()
+				}
+			}
+			totalRAM += ramMB
+			totalCtx += a.ContextTokens
+		} else {
+			sleepingCount++
+		}
+		rows = append(rows, map[string]any{
+			"agent_id":             a.ID,
+			"canonical_name":       a.CanonicalName,
+			"space":                a.Space,
+			"run_style":            a.RunStyle,
+			"status":               a.Status,
+			"cli_kind":             a.CLIKind,
+			"ram_mb":               ramMB,
+			"context_tokens":       a.ContextTokens,
+			"context_source":       a.ContextSource,
+			"context_limit_tokens": a.ContextLimitTokens,
+			"recommended_mode":     ondemand.ChooseLaunchMode(a, now, cutoff, false),
+			"total_tokens_in":      a.TotalTokensIn,
+			"total_tokens_out":     a.TotalTokensOut,
+			"last_session_day":     a.LastSessionDay,
+		})
+	}
+	avgRAM := 220
+	if liveCount > 0 && totalRAM > 0 {
+		avgRAM = totalRAM / liveCount
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"live_agents":           liveCount,
+		"sleeping_agents":       sleepingCount,
+		"max_live_agents":       s.maxLiveAgents(),
+		"day_end_cutoff":        cutoff,
+		"total_ram_mb":          totalRAM,
+		"estimated_saved_ram_mb": sleepingCount * avgRAM,
+		"total_context_tokens":  totalCtx,
+		"agents":                rows,
+	})
+}
+
+func (s *Server) handleListPipelines(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	list, err := s.store.ListPipelines()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pipelines": nonNil(list)})
+}
+
+func (s *Server) handleCreatePipeline(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	var p store.Pipeline
+	if err := readJSON(r, &p); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(p.Name) == "" || len(p.Steps) == 0 {
+		writeErr(w, http.StatusBadRequest, "name and at least one step are required")
+		return
+	}
+	created, err := s.store.CreatePipeline(r.Context(), p)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleRunPipeline(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	var body struct {
+		Input string `json:"input"`
+	}
+	_ = readJSON(r, &body)
+	run, err := s.pipelines.StartRun(r.Context(), r.PathValue("id"), body.Input)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "pipeline not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, run)
+}
+
+func (s *Server) handleListPipelineRuns(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOwner(w, r) {
+		return
+	}
+	runs, err := s.store.ListPipelineRuns(r.URL.Query().Get("pipeline_id"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": nonNil(runs)})
+}
+
+// ondemand.Actions implementation on Server.
+func (s *Server) IsAgentBusy(ctx context.Context, agentID string) bool {
+	ref := s.getTerminal(agentID)
+	if ref == "" {
+		return false
+	}
+	if ctrl, ok := s.launcher.(launcher.Controller); ok {
+		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if info, err := ctrl.Inspect(cctx, ref); err == nil {
+			return info.Status == "working"
+		}
+	}
+	return false
+}
+
+func (s *Server) WakeAgent(ctx context.Context, agentID string) error {
+	_, err := s.StartAgent(ctx, agentID, false, false)
+	return err
+}
+
+func (s *Server) SleepAgentScheduled(ctx context.Context, agentID, reason string) error {
+	a, err := s.store.GetAgent(agentID)
+	if err != nil {
+		return err
+	}
+	// Per design: ask for agent-written handoff only when next start will be fresh.
+	if ondemand.NeedsAgentHandoff(a, reason, time.Now(), s.dayEndCutoff()) {
+		if ref := s.getTerminal(agentID); ref != "" {
+			if waker, ok := s.launcher.(launcher.Waker); ok {
+				prompt := "[Crewbell] Workday sleep requested (" + reason + "). Summarize your key decisions, current state, and next steps, then call your Crewbell sleep tool with handoff=..."
+				cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				_ = waker.Send(cctx, ref, prompt)
+				cancel()
+				// Wait briefly for agent to call sleep(handoff=...) before falling back to snapshot.
+				deadline := time.Now().Add(90 * time.Second)
+				for time.Now().Before(deadline) {
+					if cur, err := s.store.GetAgent(agentID); err == nil && cur.Status == "sleeping" {
+						return nil
+					}
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(3 * time.Second):
+					}
+				}
+			}
+		}
+	}
+	return s.SleepAgent(ctx, agentID, reason, "")
+}
+
+// FIFO wake queue helpers for max_live_agents cap.
+func (s *Server) enqueueWake(agentID string) {
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	for _, id := range s.wakeQueue {
+		if id == agentID {
+			return
+		}
+	}
+	s.wakeQueue = append(s.wakeQueue, agentID)
+}
+
+func (s *Server) promoteWakeQueue(ctx context.Context) {
+	for s.countLiveAgents() < s.maxLiveAgents() {
+		s.termMu.Lock()
+		if len(s.wakeQueue) == 0 {
+			s.termMu.Unlock()
+			return
+		}
+		nextID := s.wakeQueue[0]
+		s.wakeQueue = s.wakeQueue[1:]
+		s.termMu.Unlock()
+		_, _ = s.StartAgent(ctx, nextID, false, false)
+	}
+}
+
+func (s *Server) setFreshLaunch(agentID string, fresh bool) {
+	s.termMu.Lock()
+	if fresh {
+		s.freshLaunches[agentID] = true
+	} else {
+		delete(s.freshLaunches, agentID)
+	}
+	s.termMu.Unlock()
+}
+
+func (s *Server) consumeFreshLaunch(agentID string) bool {
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	ok := s.freshLaunches[agentID]
+	delete(s.freshLaunches, agentID)
+	return ok
+}
+
+// SchedulerActions adapts Server to ondemand.Actions.
+func (s *Server) SchedulerActions() ondemand.Actions {
+	return &serverSchedulerAdapter{s: s}
+}
+
+type serverSchedulerAdapter struct{ s *Server }
+
+func (a *serverSchedulerAdapter) IsAgentBusy(ctx context.Context, id string) bool {
+	return a.s.IsAgentBusy(ctx, id)
+}
+func (a *serverSchedulerAdapter) SleepAgent(ctx context.Context, id, reason string) error {
+	return a.s.SleepAgentScheduled(ctx, id, reason)
+}
+func (a *serverSchedulerAdapter) WakeAgent(ctx context.Context, id string) error {
+	return a.s.WakeAgent(ctx, id)
+}

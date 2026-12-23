@@ -25,6 +25,7 @@ import (
 	"github.com/crewbell/crewbell/internal/lifecycle"
 	"github.com/crewbell/crewbell/internal/mcp"
 	"github.com/crewbell/crewbell/internal/migrate"
+	"github.com/crewbell/crewbell/internal/ondemand"
 	"github.com/crewbell/crewbell/internal/openui"
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
@@ -119,6 +120,7 @@ func runServe(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	handler.OnShutdown(stop)
+	go ondemand.NewScheduler(st, log, handler.SchedulerActions()).Run(ctx)
 	go func() {
 		<-ctx.Done()
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -525,6 +527,23 @@ func runHook(args []string) {
 		_, _ = buf.ReadFrom(resp.Body)
 		return buf.Bytes()
 	}
+	get := func(path string) []byte {
+		req, err := http.NewRequest(http.MethodGet, baseURL+path, nil)
+		if err != nil {
+			return nil
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-Crewbell-PID", pid)
+		c := &http.Client{Timeout: 4 * time.Second}
+		resp, err := c.Do(req)
+		if err != nil {
+			return nil
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return buf.Bytes()
+	}
 	switch event {
 	case "PreToolUse":
 		// Auto-allow Crewbell's own MCP tools without nagging the user, never auto-allowing unrelated MCP servers.
@@ -547,6 +566,15 @@ func runHook(args []string) {
 		}
 		fmt.Println("{}")
 	case "SessionStart":
+		var sections []string
+		if rawPack := get("/v1/agents/context-pack"); len(rawPack) > 0 {
+			var pack struct {
+				ContextPack string `json:"context_pack"`
+			}
+			if json.Unmarshal(rawPack, &pack) == nil && strings.TrimSpace(pack.ContextPack) != "" {
+				sections = append(sections, strings.TrimSpace(pack.ContextPack))
+			}
+		}
 		raw := call("/v1/deliveries/pull", `{}`)
 		var pulled struct {
 			Messages []struct {
@@ -565,9 +593,12 @@ func runHook(args []string) {
 			// Ack as transport handoff at SessionStart; seen_in_turn is confirmed once the turn runs (MCP call or Stop).
 			ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "transport"})
 			call("/v1/deliveries/ack", string(ackBody))
+			sections = append(sections, "Unread Crewbell messages delivered on session start:\n\n"+strings.Join(parts, "\n\n"))
+		}
+		if len(sections) > 0 {
 			out, _ := json.Marshal(map[string]any{
 				"injectSteps": []map[string]any{
-					{"systemMessage": map[string]any{"systemMessage": "Unread Crewbell messages delivered on session start:\n\n" + strings.Join(parts, "\n\n")}},
+					{"systemMessage": map[string]any{"systemMessage": strings.Join(sections, "\n\n---\n\n")}},
 				},
 			})
 			fmt.Println(string(out))
@@ -575,6 +606,20 @@ func runHook(args []string) {
 		}
 		fmt.Println("{}")
 	case "Stop":
+		// Report session ID & transcript path for context-size / resume telemetry.
+		if stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 512*1024)); len(stdinBytes) > 0 {
+			var in struct {
+				ConversationID string `json:"conversationId"`
+				TranscriptPath string `json:"transcriptPath"`
+			}
+			if json.Unmarshal(stdinBytes, &in) == nil && (in.ConversationID != "" || in.TranscriptPath != "") {
+				tel, _ := json.Marshal(map[string]any{
+					"session_id":      in.ConversationID,
+					"transcript_path": in.TranscriptPath,
+				})
+				call("/v1/agents/telemetry", string(tel))
+			}
+		}
 		// Confirm any transport-acked deliveries from the turn that just ended before pulling new ones.
 		raw := call("/v1/deliveries/pull", `{"confirm_transport":true}`)
 		var pulled struct {

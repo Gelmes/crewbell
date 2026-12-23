@@ -40,9 +40,26 @@ type Backend interface {
 	Launch(ctx context.Context, sp Spec) (Handle, error)
 }
 
+// TerminalInfo holds live metadata from the terminal backend (`hc get`).
+type TerminalInfo struct {
+	State  string `json:"state"`
+	Status string `json:"status"` // idle | working | done | blocked | ""
+	Turn   int    `json:"turn"`
+	PID    int    `json:"pid"`
+}
+
 // Waker is an optional interface implemented by launchers that can nudge an idle terminal.
 type Waker interface {
 	Send(ctx context.Context, terminalRef, text string) error
+}
+
+// Controller is an optional interface for reading, sending keys, inspecting, and stopping terminals.
+type Controller interface {
+	Waker
+	Read(ctx context.Context, terminalRef string) (string, error)
+	Keys(ctx context.Context, terminalRef string, keys ...string) error
+	Stop(ctx context.Context, terminalRef string) error
+	Inspect(ctx context.Context, terminalRef string) (TerminalInfo, error)
 }
 
 // HerdrBackend launches approved agents inside a detached herdr terminal (`hc run`),
@@ -193,6 +210,58 @@ func (h *HerdrBackend) Send(ctx context.Context, terminalRef, text string) error
 	}
 	_, err := h.RunCmd(ctx, h.HCPath, "send", terminalRef, text)
 	return err
+}
+
+func (h *HerdrBackend) Read(ctx context.Context, terminalRef string) (string, error) {
+	if !h.Available() || strings.TrimSpace(terminalRef) == "" {
+		return "", fmt.Errorf("terminal unavailable")
+	}
+	out, err := h.RunCmd(ctx, h.HCPath, "read", terminalRef)
+	return string(out), err
+}
+
+func (h *HerdrBackend) Keys(ctx context.Context, terminalRef string, keys ...string) error {
+	if !h.Available() || strings.TrimSpace(terminalRef) == "" || len(keys) == 0 {
+		return nil
+	}
+	args := append([]string{"keys", terminalRef}, keys...)
+	_, err := h.RunCmd(ctx, h.HCPath, args...)
+	return err
+}
+
+func (h *HerdrBackend) Stop(ctx context.Context, terminalRef string) error {
+	if !h.Available() || strings.TrimSpace(terminalRef) == "" {
+		return nil
+	}
+	_, _ = h.RunCmd(ctx, h.HCPath, "kill", terminalRef)
+	_, err := h.RunCmd(ctx, h.HCPath, "rm", terminalRef)
+	return err
+}
+
+func (h *HerdrBackend) Inspect(ctx context.Context, terminalRef string) (TerminalInfo, error) {
+	if !h.Available() || strings.TrimSpace(terminalRef) == "" {
+		return TerminalInfo{}, fmt.Errorf("terminal unavailable")
+	}
+	out, err := h.RunCmd(ctx, h.HCPath, "get", terminalRef)
+	if err != nil {
+		return TerminalInfo{}, err
+	}
+	var raw struct {
+		State  string `json:"state"`
+		Turn   int    `json:"turn"`
+		PID    int    `json:"pid"`
+		Status *struct {
+			State string `json:"state"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return TerminalInfo{}, err
+	}
+	ti := TerminalInfo{State: raw.State, Turn: raw.Turn, PID: raw.PID}
+	if raw.Status != nil {
+		ti.Status = strings.ToLower(raw.Status.State)
+	}
+	return ti, nil
 }
 
 func (h *HerdrBackend) waitUntilReady(ctx context.Context, terminalRef string) error {

@@ -42,10 +42,25 @@ type Agent struct {
 	Model              string `json:"model,omitempty"`
 	Branch             string `json:"branch,omitempty"`
 	CapabilitiesJSON   string `json:"capabilities_json,omitempty"`
+	RunStyle           string `json:"run_style"`
+	IdleTimeoutHours   int    `json:"idle_timeout_hours"`
+	ScheduleExpr       string `json:"schedule_expr,omitempty"`
+	LastSessionDay     string `json:"last_session_day,omitempty"`
+	ContextTokens      int64  `json:"context_tokens"`
+	ContextSource      string `json:"context_source"`
+	ContextLimitTokens int64  `json:"context_limit_tokens"`
+	TotalTokensIn      int64  `json:"total_tokens_in"`
+	TotalTokensOut     int64  `json:"total_tokens_out"`
+	LastActivityAt     int64  `json:"last_activity_at"`
 	CreatedAt          int64  `json:"created_at"`
 	LastSeenAt         int64  `json:"last_seen_at"`
 	RetiredAt          int64  `json:"retired_at,omitempty"`
 }
+
+const agentSelectCols = `id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
+	muted, active_generation, last_conversation_id, status, busy, model, branch, capabilities_json,
+	run_style, idle_timeout_hours, schedule_expr, last_session_day, context_tokens, context_source,
+	context_limit_tokens, total_tokens_in, total_tokens_out, last_activity_at, created_at, last_seen_at, retired_at`
 
 func (s *Store) UpsertSpace(ctx context.Context, sp Space) error {
 	sp.Name = strings.ToLower(strings.TrimSpace(sp.Name))
@@ -99,6 +114,15 @@ func (s *Store) CreateAgent(ctx context.Context, a Agent) (Agent, error) {
 	if a.CapabilitiesJSON == "" {
 		a.CapabilitiesJSON = "{}"
 	}
+	if strings.TrimSpace(a.RunStyle) == "" {
+		a.RunStyle = "workday"
+	}
+	if a.ContextLimitTokens <= 0 {
+		a.ContextLimitTokens = 120000
+	}
+	if strings.TrimSpace(a.ContextSource) == "" {
+		a.ContextSource = "unknown"
+	}
 	now := time.Now().Unix()
 	if a.CreatedAt == 0 {
 		a.CreatedAt = now
@@ -113,11 +137,15 @@ func (s *Store) CreateAgent(ctx context.Context, a Agent) (Agent, error) {
 		}
 		_, err := tx.Exec(`
 			INSERT INTO agents(id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
-				muted, active_generation, last_conversation_id, status, busy, model, branch, capabilities_json, created_at, last_seen_at, retired_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				muted, active_generation, last_conversation_id, status, busy, model, branch, capabilities_json,
+				run_style, idle_timeout_hours, schedule_expr, last_session_day, context_tokens, context_source,
+				context_limit_tokens, total_tokens_in, total_tokens_out, last_activity_at, created_at, last_seen_at, retired_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			a.ID, a.CanonicalName, strings.ToLower(a.Space), a.Cwd, a.Role, a.Summary, a.Headline, a.CLIKind,
 			boolInt(a.IsWorker), a.HiredBy, boolInt(a.Muted), a.ActiveGeneration, a.LastConversationID,
-			a.Status, boolInt(a.Busy), a.Model, a.Branch, a.CapabilitiesJSON, a.CreatedAt, a.LastSeenAt, a.RetiredAt)
+			a.Status, boolInt(a.Busy), a.Model, a.Branch, a.CapabilitiesJSON,
+			a.RunStyle, a.IdleTimeoutHours, a.ScheduleExpr, a.LastSessionDay, a.ContextTokens, a.ContextSource,
+			a.ContextLimitTokens, a.TotalTokensIn, a.TotalTokensOut, a.LastActivityAt, a.CreatedAt, a.LastSeenAt, a.RetiredAt)
 		if err != nil && strings.Contains(err.Error(), "UNIQUE") {
 			return ErrNameTaken
 		}
@@ -127,11 +155,7 @@ func (s *Store) CreateAgent(ctx context.Context, a Agent) (Agent, error) {
 }
 
 func (s *Store) GetAgent(id string) (Agent, error) {
-	row := s.db.QueryRow(`
-		SELECT id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
-			muted, active_generation, last_conversation_id, status, busy, model, branch, capabilities_json,
-			created_at, last_seen_at, retired_at
-		FROM agents WHERE id = ?`, id)
+	row := s.db.QueryRow(`SELECT `+agentSelectCols+` FROM agents WHERE id = ?`, id)
 	a, err := scanAgent(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Agent{}, ErrNotFound
@@ -145,17 +169,9 @@ func (s *Store) ListAgents(space string) ([]Agent, error) {
 		err  error
 	)
 	if space != "" {
-		rows, err = s.db.Query(`
-			SELECT id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
-				muted, active_generation, last_conversation_id, status, busy, model, branch, capabilities_json,
-				created_at, last_seen_at, retired_at
-			FROM agents WHERE retired_at = 0 AND space = ? ORDER BY canonical_name, id`, strings.ToLower(space))
+		rows, err = s.db.Query(`SELECT `+agentSelectCols+` FROM agents WHERE retired_at = 0 AND space = ? ORDER BY canonical_name, id`, strings.ToLower(space))
 	} else {
-		rows, err = s.db.Query(`
-			SELECT id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
-				muted, active_generation, last_conversation_id, status, busy, model, branch, capabilities_json,
-				created_at, last_seen_at, retired_at
-			FROM agents WHERE retired_at = 0 ORDER BY space, canonical_name, id`)
+		rows, err = s.db.Query(`SELECT `+agentSelectCols+` FROM agents WHERE retired_at = 0 ORDER BY space, canonical_name, id`)
 	}
 	if err != nil {
 		return nil, err
@@ -175,11 +191,7 @@ func (s *Store) ListAgents(space string) ([]Agent, error) {
 func (s *Store) UpdateAgentFields(ctx context.Context, id string, fn func(a *Agent)) (Agent, error) {
 	var updated Agent
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		row := tx.QueryRow(`
-			SELECT id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
-				muted, active_generation, last_conversation_id, status, busy, model, branch, capabilities_json,
-				created_at, last_seen_at, retired_at
-			FROM agents WHERE id = ?`, id)
+		row := tx.QueryRow(`SELECT `+agentSelectCols+` FROM agents WHERE id = ?`, id)
 		a, err := scanAgent(row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
@@ -191,11 +203,15 @@ func (s *Store) UpdateAgentFields(ctx context.Context, id string, fn func(a *Age
 		_, err = tx.Exec(`
 			UPDATE agents SET canonical_name=?, space=?, cwd=?, role=?, summary=?, headline=?, muted=?,
 				active_generation=?, last_conversation_id=?, status=?, busy=?, model=?, branch=?,
-				capabilities_json=?, last_seen_at=?, retired_at=?
+				capabilities_json=?, run_style=?, idle_timeout_hours=?, schedule_expr=?, last_session_day=?,
+				context_tokens=?, context_source=?, context_limit_tokens=?, total_tokens_in=?, total_tokens_out=?,
+				last_activity_at=?, last_seen_at=?, retired_at=?
 			WHERE id = ?`,
 			a.CanonicalName, strings.ToLower(a.Space), a.Cwd, a.Role, a.Summary, a.Headline, boolInt(a.Muted),
 			a.ActiveGeneration, a.LastConversationID, a.Status, boolInt(a.Busy), a.Model, a.Branch,
-			a.CapabilitiesJSON, a.LastSeenAt, a.RetiredAt, a.ID)
+			a.CapabilitiesJSON, a.RunStyle, a.IdleTimeoutHours, a.ScheduleExpr, a.LastSessionDay,
+			a.ContextTokens, a.ContextSource, a.ContextLimitTokens, a.TotalTokensIn, a.TotalTokensOut,
+			a.LastActivityAt, a.LastSeenAt, a.RetiredAt, a.ID)
 		if err != nil && strings.Contains(err.Error(), "UNIQUE") {
 			return ErrNameTaken
 		}
@@ -212,7 +228,10 @@ func scanAgent(r rowScanner) (Agent, error) {
 	var isW, muted, busy int
 	err := r.Scan(&a.ID, &a.CanonicalName, &a.Space, &a.Cwd, &a.Role, &a.Summary, &a.Headline, &a.CLIKind,
 		&isW, &a.HiredBy, &muted, &a.ActiveGeneration, &a.LastConversationID, &a.Status, &busy,
-		&a.Model, &a.Branch, &a.CapabilitiesJSON, &a.CreatedAt, &a.LastSeenAt, &a.RetiredAt)
+		&a.Model, &a.Branch, &a.CapabilitiesJSON,
+		&a.RunStyle, &a.IdleTimeoutHours, &a.ScheduleExpr, &a.LastSessionDay, &a.ContextTokens, &a.ContextSource,
+		&a.ContextLimitTokens, &a.TotalTokensIn, &a.TotalTokensOut, &a.LastActivityAt,
+		&a.CreatedAt, &a.LastSeenAt, &a.RetiredAt)
 	a.IsWorker, a.Muted, a.Busy = isW != 0, muted != 0, busy != 0
 	return a, err
 }

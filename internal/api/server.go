@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,25 +17,29 @@ import (
 	"github.com/crewbell/crewbell/internal/identity"
 	"github.com/crewbell/crewbell/internal/launcher"
 	"github.com/crewbell/crewbell/internal/mcp"
+	"github.com/crewbell/crewbell/internal/pipelines"
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
 )
 
 // Server exposes Crewbell's versioned /v1 REST + SSE + MCP HTTP endpoints.
 type Server struct {
-	store     *store.Store
-	identity  *identity.Manager
-	broker    *delivery.Broker
-	mcp       *mcp.Server
-	auth      *AuthGuard
-	launcher  launcher.Backend
-	baseURL   string
-	termMu    sync.Mutex
-	terminals map[string]string // agent_id -> terminal_ref
-	log       *events.Logger
-	startedAt time.Time
-	onStop    func()
-	mux       *http.ServeMux
+	store         *store.Store
+	identity      *identity.Manager
+	broker        *delivery.Broker
+	mcp           *mcp.Server
+	pipelines     *pipelines.Runner
+	auth          *AuthGuard
+	launcher      launcher.Backend
+	baseURL       string
+	termMu        sync.Mutex
+	terminals     map[string]string // agent_id -> terminal_ref
+	freshLaunches map[string]bool   // agent_id -> inject Start Context Pack on next SessionStart
+	wakeQueue     []string          // FIFO wake queue when max_live_agents cap is reached
+	log           *events.Logger
+	startedAt     time.Time
+	onStop        func()
+	mux           *http.ServeMux
 }
 
 func New(st *store.Store, log *events.Logger) *Server {
@@ -46,20 +51,36 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	broker := delivery.NewBroker(st, log)
 	mgr.OnFence(broker.Fence)
 	s := &Server{
-		store:     st,
-		identity:  mgr,
-		broker:    broker,
-		mcp:       mcp.NewWithServices(st, broker, mgr),
-		auth:      NewAuthGuard(hubKey),
-		terminals: make(map[string]string),
-		log:       log,
-		startedAt: time.Now(),
-		mux:       http.NewServeMux(),
+		store:         st,
+		identity:      mgr,
+		broker:        broker,
+		mcp:           mcp.NewWithServices(st, broker, mgr),
+		auth:          NewAuthGuard(hubKey),
+		terminals:     make(map[string]string),
+		freshLaunches: make(map[string]bool),
+		log:           log,
+		startedAt:     time.Now(),
+		mux:           http.NewServeMux(),
 	}
+	s.pipelines = pipelines.NewRunner(st, broker, log, pipelines.Hooks{
+		EnsureRunning: func(ctx context.Context, agentID string) error {
+			_, err := s.StartAgent(ctx, agentID, false, false)
+			return err
+		},
+		SleepOneShot: func(ctx context.Context, agentID string) error {
+			return s.SleepAgentScheduled(ctx, agentID, "one_shot")
+		},
+	})
+	s.mcp.OnTaskUpdate(s.pipelines.OnTaskUpdated)
+	s.mcp.OnAgentSleep(func(ctx context.Context, agentID, handoff string) {
+		_ = s.SleepAgent(ctx, agentID, "agent_sleep", handoff)
+	})
 	s.routes()
 	s.routesM2()
 	s.routesM3()
 	s.routesSpawns()
+	s.routesOnDemand()
+	s.routesTerminal()
 	return s
 }
 

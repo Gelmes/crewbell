@@ -141,3 +141,52 @@ CREATE TABLE IF NOT EXISTS kv_config (
 	value TEXT NOT NULL
 );
 `
+
+const schemaV2 = `
+ALTER TABLE agents ADD COLUMN run_style TEXT NOT NULL DEFAULT 'workday';
+ALTER TABLE agents ADD COLUMN idle_timeout_hours INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE agents ADD COLUMN schedule_expr TEXT NOT NULL DEFAULT '';
+ALTER TABLE agents ADD COLUMN last_session_day TEXT NOT NULL DEFAULT '';
+ALTER TABLE agents ADD COLUMN context_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE agents ADD COLUMN context_source TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE agents ADD COLUMN context_limit_tokens INTEGER NOT NULL DEFAULT 120000;
+ALTER TABLE agents ADD COLUMN total_tokens_in INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE agents ADD COLUMN total_tokens_out INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE agents ADD COLUMN last_activity_at INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS agent_handoffs (
+	id              TEXT PRIMARY KEY,
+	agent_id        TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+	created_at      INTEGER NOT NULL,
+	reason          TEXT NOT NULL DEFAULT 'manual',
+	source          TEXT NOT NULL DEFAULT 'snapshot_fallback',
+	summary         TEXT NOT NULL,
+	open_tasks_json TEXT NOT NULL DEFAULT '[]',
+	session_id      TEXT NOT NULL DEFAULT '',
+	context_tokens  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_handoffs_agent ON agent_handoffs(agent_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pipelines (
+	id          TEXT PRIMARY KEY,
+	name        TEXT NOT NULL UNIQUE,
+	space       TEXT NOT NULL DEFAULT 'default',
+	description TEXT NOT NULL DEFAULT '',
+	concurrency TEXT NOT NULL DEFAULT 'serial',
+	steps_json  TEXT NOT NULL DEFAULT '[]',
+	created_at  INTEGER NOT NULL,
+	updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+	id               TEXT PRIMARY KEY,
+	pipeline_id      TEXT NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
+	status           TEXT NOT NULL DEFAULT 'queued',
+	current_step     INTEGER NOT NULL DEFAULT 0,
+	step_states_json TEXT NOT NULL DEFAULT '[]',
+	input_text       TEXT NOT NULL DEFAULT '',
+	created_at       INTEGER NOT NULL,
+	finished_at      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_pipe ON pipeline_runs(pipeline_id, created_at);
+`

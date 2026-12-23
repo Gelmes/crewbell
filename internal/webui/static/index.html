@@ -8,14 +8,17 @@
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-  <aside>
+  <aside class="sidebar">
     <div class="brand"><img src="/logo.svg" alt="Crewbell"> Crewbell</div>
     <button class="nav-btn active" data-view="inbox"><span>Inbox</span><span class="badge" id="navInboxCount">0</span></button>
     <button class="nav-btn" data-view="digest"><span>Where Things Stand</span><span class="chip neutral" id="navSpaceCount">0</span></button>
     <button class="nav-btn" data-view="agents"><span>Agents &amp; Spaces</span><span class="chip neutral" id="navAgentCount">0</span></button>
     <button class="nav-btn" data-view="tasks"><span>Tasks</span><span class="chip neutral" id="navTaskCount">0</span></button>
+    <button class="nav-btn" data-view="pipelines"><span>Pipelines</span><span class="chip neutral" id="navPipeCount">0</span></button>
+    <button class="nav-btn" data-view="cost"><span>Cost &amp; RAM</span><span class="chip neutral" id="navCostRam">0 MB</span></button>
     <button class="nav-btn" data-view="setup"><span>Setup</span></button>
     <div class="sidebar-footer">
+      <button class="btn" id="toggleTermPanelBtn">Terminals Panel</button>
       <div class="status-pill"><span class="dot-live"></span><span id="hubStatus">Connecting…</span></div>
       <div id="hubMeta">Local hub</div>
     </div>
@@ -40,7 +43,7 @@
 
     <section id="view-agents" class="view">
       <header>
-        <div><h1>Agents &amp; Spaces</h1><div class="subtitle">Explicit agent IDs, process-bound generation fencing, shared folders supported.</div></div>
+        <div><h1>Agents &amp; Spaces</h1><div class="subtitle">Durable IDs, workday stay-on lifecycle, continuity-first resume, and one-click sleep.</div></div>
         <button class="btn primary" id="newAgentBtn">+ New Agent</button>
       </header>
       <div id="agentGrid" class="agent-grid"></div>
@@ -48,17 +51,61 @@
 
     <section id="view-tasks" class="view">
       <header>
-        <div><h1>Tasks</h1><div class="subtitle">Tracked by agent_id across restarts and /clear.</div></div>
+        <div><h1>Tasks</h1><div class="subtitle">Tracked by agent_id across restarts and sleeps.</div></div>
         <button class="btn primary" id="newTaskBtn">+ New Task</button>
       </header>
       <div id="taskList" class="stack"></div>
     </section>
 
+    <section id="view-pipelines" class="view">
+      <header>
+        <div><h1>Pipelines</h1><div class="subtitle">Saved multi-step workflows. Serial by default; agents start on demand.</div></div>
+        <button class="btn primary" id="newPipelineBtn">+ New Pipeline</button>
+      </header>
+      <div id="pipelineList" class="stack"></div>
+      <h2 class="section-title">Recent &amp; Active Runs</h2>
+      <div id="pipelineRunsList" class="stack"></div>
+    </section>
+
+    <section id="view-cost" class="view">
+      <header><div><h1>Cost &amp; RAM</h1><div class="subtitle">Live RAM, context window size, and token usage per agent.</div></div></header>
+      <div id="costKpis" class="kpi-row kpi-4"></div>
+      <div id="costTable" class="card" style="margin-top:14px;overflow-x:auto"></div>
+    </section>
+
     <section id="view-setup" class="view">
-      <header><div><h1>Setup</h1><div class="subtitle">Minimal, meaningful settings. Internal timings are auto-tuned by the hub.</div></div></header>
+      <header><div><h1>Setup</h1><div class="subtitle">Workday cutoff, live agent cap, Inbox-safety policy, and standing rules.</div></div></header>
       <div id="setupBody" class="stack"></div>
     </section>
   </main>
+
+  <aside id="termPanel" class="term-panel">
+    <div class="term-panel-header">
+      <strong>Live Terminals</strong>
+      <button class="btn subtle" id="closeTermPanelBtn">Close</button>
+    </div>
+    <div id="termAgentList" class="term-agent-list"></div>
+    <div class="term-view">
+      <div class="term-view-bar">
+        <span id="termActiveLabel">Select an online agent to open its terminal</span>
+        <span class="id-tag" id="termMeta"></span>
+      </div>
+      <pre id="termScreen" class="term-screen"></pre>
+      <div class="term-controls">
+        <div class="term-keys">
+          <button class="btn subtle" data-key="enter">Enter</button>
+          <button class="btn subtle" data-key="esc">Esc</button>
+          <button class="btn subtle" data-key="ctrl+c">Ctrl+C</button>
+          <button class="btn subtle" data-key="up">↑</button>
+          <button class="btn subtle" data-key="down">↓</button>
+        </div>
+        <form id="termInputForm" class="term-input-form">
+          <input id="termInput" type="text" placeholder="Type prompt or command and press Enter…" autocomplete="off">
+          <button class="btn primary" type="submit">Send</button>
+        </form>
+      </div>
+    </div>
+  </aside>
 
   <div class="toast" id="toast"></div>
   <script src="/app.js"></script>

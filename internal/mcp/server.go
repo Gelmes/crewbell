@@ -23,9 +23,11 @@ type ToolDef struct {
 
 // Server serves Crewbell's canonical MCP tools over stdio or Streamable HTTP.
 type Server struct {
-	store    *store.Store
-	broker   *delivery.Broker
-	identity *identity.Manager
+	store        *store.Store
+	broker       *delivery.Broker
+	identity     *identity.Manager
+	onTaskUpdate func(context.Context, store.Task)
+	onAgentSleep func(context.Context, string, string)
 }
 
 func New(st *store.Store) *Server {
@@ -34,6 +36,11 @@ func New(st *store.Store) *Server {
 
 func NewWithServices(st *store.Store, broker *delivery.Broker, idMgr *identity.Manager) *Server {
 	return &Server{store: st, broker: broker, identity: idMgr}
+}
+
+func (s *Server) OnTaskUpdate(fn func(context.Context, store.Task)) { s.onTaskUpdate = fn }
+func (s *Server) OnAgentSleep(fn func(context.Context, string, string)) {
+	s.onAgentSleep = fn
 }
 
 // Tools returns the single canonical tool schema shared by Claude Code, agy, and generic MCP clients.
@@ -74,7 +81,8 @@ func (s *Server) Tools() []ToolDef {
 		{Name: "set_summary", Description: "Set the short summary peers see for you.", InputSchema: obj(map[string]any{"summary": str}, "summary")},
 		{Name: "set_role", Description: "Set your role description.", InputSchema: obj(map[string]any{"role": str}, "role")},
 		{Name: "rename", Description: "Change your display name (never mutates your immutable agent_id).", InputSchema: obj(map[string]any{"name": str}, "name")},
-		{Name: "retire", Description: "Retire yourself cleanly once this turn ends.", InputSchema: obj(map[string]any{"agent": str})},
+		{Name: "sleep", Description: "Put yourself to sleep cleanly until needed again (saves an optional handoff note for your next fresh start).", InputSchema: obj(map[string]any{"handoff": str})},
+		{Name: "retire", Description: "Retire yourself (or a worker you hired) permanently once this turn ends.", InputSchema: obj(map[string]any{"agent": str, "handoff": str})},
 		{Name: "rule", Description: "List active standing rules or propose a new one for owner approval.",
 			InputSchema: obj(map[string]any{
 				"action": map[string]any{"type": "string", "enum": []string{"list", "add"}}, "text": str,
@@ -244,6 +252,9 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 		if err != nil {
 			return err.Error(), true
 		}
+		if s.onTaskUpdate != nil {
+			s.onTaskUpdate(ctx, t)
+		}
 		return fmt.Sprintf("Task %s is now %s.", t.ID, t.Status), false
 
 	case "task":
@@ -399,9 +410,27 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 		}
 		return fmt.Sprintf("Closed: %s.", strings.Join(closed, ", ")), false
 
+	case "sleep":
+		if agentID == "" {
+			return "agent authentication required", true
+		}
+		handoff := strArg("handoff")
+		if s.onAgentSleep != nil {
+			go s.onAgentSleep(context.Background(), agentID, handoff)
+		}
+		if handoff != "" {
+			return "Handoff recorded; putting session to sleep cleanly.", false
+		}
+		return "Putting session to sleep cleanly.", false
+
 	case "retire":
 		if s.identity == nil || agentID == "" {
 			return "agent authentication required", true
+		}
+		if handoff := strArg("handoff"); handoff != "" {
+			_, _ = s.store.CreateHandoff(ctx, store.AgentHandoff{
+				AgentID: agentID, Reason: "agent_retire", Source: "agent_written", Summary: handoff,
+			})
 		}
 		target := strArg("agent")
 		if target == "" || target == agentID {

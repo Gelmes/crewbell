@@ -22,6 +22,17 @@ try {
 // Honesty-hint PID (shared per-launch PID from crewbell exec, falling back to ppid).
 const pid = String(process.env.CREWBELL_PROC_PID || process.ppid || process.pid);
 
+async function get(path) {
+  const res = await fetch(baseURL + path, {
+    method: 'GET',
+    headers: {
+      'Authorization': `Bearer ${token}`,
+      'X-Crewbell-PID': pid,
+    },
+  });
+  return { ok: res.ok, status: res.status, data: await res.json().catch(() => ({})) };
+}
+
 async function post(path, body) {
   const res = await fetch(baseURL + path, {
     method: 'POST',
@@ -44,6 +55,11 @@ function extractFramedIDs(text) {
 
 async function main() {
   if (event === 'SessionStart') {
+    const sections = [];
+    const pack = await get('/v1/agents/context-pack').catch(() => ({ ok: false, data: {} }));
+    if (pack.ok && pack.data.context_pack) {
+      sections.push(pack.data.context_pack);
+    }
     const pulled = await post('/v1/deliveries/pull', {}).catch(() => ({ ok: false, data: {} }));
     const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
     if (msgs.length > 0) {
@@ -51,10 +67,13 @@ async function main() {
       // Ack as transport handoff at SessionStart; seen_in_turn is confirmed once the turn runs (MCP call or Stop).
       await post('/v1/deliveries/ack', { ids, stage: 'transport' }).catch(() => {});
       const ctx = msgs.map((m) => `[Crewbell] ${m.from_name || m.from_agent_id} · cb:${m.id}\n${m.text}`).join('\n\n');
+      sections.push(`Unread Crewbell messages delivered on session start:\n\n${ctx}`);
+    }
+    if (sections.length > 0) {
       process.stdout.write(JSON.stringify({
         hookSpecificOutput: {
           hookEventName: 'SessionStart',
-          additionalContext: `Unread Crewbell messages delivered on session start:\n\n${ctx}`,
+          additionalContext: sections.join('\n\n---\n\n'),
         },
       }) + '\n');
       return;
@@ -73,6 +92,12 @@ async function main() {
   }
 
   if (event === 'Stop') {
+    if (input.session_id || input.transcript_path) {
+      await post('/v1/agents/telemetry', {
+        session_id: input.session_id || '',
+        transcript_path: input.transcript_path || '',
+      }).catch(() => {});
+    }
     // Confirm any transport-acked deliveries from the turn that just ended before pulling new ones.
     const pulled = await post('/v1/deliveries/pull', { confirm_transport: true }).catch(() => ({ ok: false, data: {} }));
     const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];

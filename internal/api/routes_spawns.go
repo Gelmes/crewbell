@@ -55,6 +55,14 @@ func (s *Server) SetLauncher(b launcher.Backend, baseURL string) {
 		s.broker.OnDeliver(func(agentID string, msg delivery.Message) {
 			ref := s.getTerminal(agentID)
 			if ref == "" {
+				// Wake-on-message for sleeping registered agents (respects max_live_agents cap + FIFO queue).
+				if a, err := s.store.GetAgent(agentID); err == nil && a.RetiredAt == 0 && a.Status != "online" {
+					if a.RunStyle == "workday" || a.RunStyle == "wake-on-message" || a.RunStyle == "one-shot" {
+						ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+						_, _ = s.StartAgent(ctx, agentID, false, false)
+						cancel()
+					}
+				}
 				return
 			}
 			from := msg.FromName
