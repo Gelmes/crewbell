@@ -103,9 +103,12 @@
           </div>
         </div>
         <div class="pair-grid">
-          <div class="qr-box">${qrMarkup}</div>
+          <div style="display:flex;flex-direction:column;gap:6px;max-width:206px">
+            <div class="qr-box">${qrMarkup}</div>
+            <div class="subtitle" style="font-size:12px">Scan or paste this in the phone app (Add a machine). Don't open it in the phone's browser.</div>
+          </div>
           <div class="pair-details">
-            <div class="subtitle">1. Scan this QR code on your phone, or enter the one-time code below.</div>
+            <div class="subtitle">One-time pairing code &amp; URL (valid for 10 minutes):</div>
             <div class="pair-code-row">
               <span class="pair-code">${esc(activePair.code)}</span>
               <button class="btn" id="copyPairCodeBtn">Copy code</button>
