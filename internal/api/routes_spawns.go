@@ -12,6 +12,7 @@ import (
 
 	"github.com/crewbell/crewbell/internal/delivery"
 	"github.com/crewbell/crewbell/internal/launcher"
+	"github.com/crewbell/crewbell/internal/ondemand"
 	"github.com/crewbell/crewbell/internal/store"
 )
 
@@ -148,14 +149,16 @@ func (s *Server) maybeLaunchApprovedSpawn(ctx context.Context, item store.InboxI
 		return nil, fmt.Errorf("decode spawn payload: %w", err)
 	}
 	agent, err := s.store.CreateAgent(ctx, store.Agent{
-		CanonicalName: p.Name,
-		Space:         p.Space,
-		Cwd:           p.Dir,
-		Role:          p.Role,
-		Summary:       p.Purpose,
-		CLIKind:       p.CLIKind,
-		IsWorker:      p.Worker,
-		HiredBy:       p.By,
+		CanonicalName:  p.Name,
+		Space:          p.Space,
+		Cwd:            p.Dir,
+		Role:           p.Role,
+		Summary:        p.Purpose,
+		CLIKind:        p.CLIKind,
+		IsWorker:       p.Worker,
+		HiredBy:        p.By,
+		LastSessionDay: ondemand.WorkdayKey(time.Now(), s.dayEndCutoff()),
+		LastActivityAt: time.Now().Unix(),
 	})
 	if err != nil {
 		return nil, err

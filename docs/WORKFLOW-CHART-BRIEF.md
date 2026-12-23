@@ -25,3 +25,13 @@ the owner liked pipelines. He wants them to grow into a **visual workflow chart*
 4. Then STOP: the owner reviews the design and mockup before anything is built.
 
 Finish the multi-machine design first, if it's in progress.
+
+## the owner's review (12-22, m1657): APPROVED, build it, plus one addition
+"I like the first design... the rest of it looked fine." Addition (general agent management, and used by workflows too): **set the model** (and reasoning effort):
+- **Per agent:** default runtime + model + effort, editable in the Agents page and on the agent card. It applies at the next start or resume, with a note if a restart is needed.
+- **Per workflow step:** an optional model/effort override (e.g. a cheap model for bulk steps, a strong one for synthesis).
+- **Runtime-aware lists:**
+  - Claude Code: current Claude models;
+  - agy: gemini-4-neon/carbon/hydrogen, gemini-helium, with low/medium/high/xhigh effort.
+  Don't hard-code the lists: read them from config so they stay current.
+- Show model and effort in the cost view, so cost per model is visible.

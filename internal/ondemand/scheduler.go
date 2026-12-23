@@ -86,7 +86,11 @@ func (s *Scheduler) Tick(ctx context.Context) {
 				continue
 			}
 			// Only sleep agents from an earlier workday (don't sleep an agent freshly started AFTER today's cutoff!).
-			if a.LastSessionDay == curWorkday {
+			sessionDay := a.LastSessionDay
+			if sessionDay == "" && a.CreatedAt > 0 {
+				sessionDay = WorkdayKey(time.Unix(a.CreatedAt, 0), cutoff)
+			}
+			if sessionDay == curWorkday {
 				continue
 			}
 			if a.Busy || (s.actions != nil && s.actions.IsAgentBusy(ctx, a.ID)) {
