@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -18,10 +20,25 @@ const vapidKeyFileName = "vapid.json"
 
 type pendingVAPIDKey struct {
 	ID         string           `json:"id"`
+	InboxID    string           `json:"inbox_id,omitempty"`
 	DeviceID   string           `json:"device_id"`
 	DeviceName string           `json:"device_name"`
 	Key        webpush.VAPIDKey `json:"key"`
 	CreatedAt  int64            `json:"created_at"`
+}
+
+func keyFingerprint(pub string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(pub)))
+	return hex.EncodeToString(sum[:6])
+}
+
+func (s *Server) configuredVAPIDSubject() string {
+	if s.store != nil {
+		if sub := strings.TrimSpace(s.store.GetConfig("vapid_subject", "")); sub != "" {
+			return sub
+		}
+	}
+	return webpush.DefaultSubject
 }
 
 func (s *Server) routesPush() {
@@ -134,7 +151,7 @@ func (s *Server) handleGetPushKey(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	k, err := webpush.GenerateVAPIDKey(webpush.DefaultSubject)
+	k, err := webpush.GenerateVAPIDKey(s.configuredVAPIDSubject())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -168,7 +185,7 @@ func (s *Server) handleSetPushKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(body.Subject) == "" {
-		body.Subject = webpush.DefaultSubject
+		body.Subject = s.configuredVAPIDSubject()
 	}
 	if isOwner {
 		if err := s.saveActiveVAPIDKey(r.Context(), body); err != nil {
@@ -185,9 +202,33 @@ func (s *Server) handleSetPushKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Dismiss any superseded pending approval item before creating a new one (N6).
+	if prev, hasPrev := s.loadPendingVAPIDKey(); hasPrev && prev.InboxID != "" {
+		_, _ = s.store.ResolveInboxItem(r.Context(), prev.InboxID, "superseded")
+	}
+
 	pendingID := "pk_" + randomHex(6)
+	newFP := keyFingerprint(body.PublicKey)
+	bodyText := fmt.Sprintf("Device %s (%s) wants to install Web Push VAPID key (fp:%s).", dev.Name, dev.ID, newFP)
+	if cur, hasCur := s.loadActiveVAPIDKey(); hasCur {
+		bodyText += fmt.Sprintf(" Replaces active key (fp:%s) and clears other devices' push subscriptions so they re-subscribe.", keyFingerprint(cur.PublicKey))
+	}
+	item, err := s.store.CreateInboxItem(r.Context(), store.InboxItem{
+		Kind:    "push_key_approval",
+		AgentID: dev.ID,
+		Space:   "default",
+		RefID:   pendingID,
+		Title:   fmt.Sprintf("Allow alert key from %s?", dev.Name),
+		Body:    bodyText,
+		Options: []string{"Approve", "Reject"},
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	pend := pendingVAPIDKey{
 		ID:         pendingID,
+		InboxID:    item.ID,
 		DeviceID:   dev.ID,
 		DeviceName: dev.Name,
 		Key:        body,
@@ -198,20 +239,7 @@ func (s *Server) handleSetPushKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	item, err := s.store.CreateInboxItem(r.Context(), store.InboxItem{
-		Kind:    "push_key_approval",
-		AgentID: dev.ID,
-		Space:   "default",
-		RefID:   pendingID,
-		Title:   fmt.Sprintf("Allow alert key from %s?", dev.Name),
-		Body:    fmt.Sprintf("Device %s (%s) wants to install its Web Push VAPID alert key on this hub so it can receive notifications directly.", dev.Name, dev.ID),
-		Options: []string{"Approve", "Reject"},
-	})
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	s.log.Info("push.key_pending", "device", dev.ID, "inbox", item.ID)
+	s.log.Info("push.key_pending", "device", dev.ID, "inbox", item.ID, "fp", newFP)
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"ok":       true,
 		"status":   "pending",
@@ -231,6 +259,14 @@ func (s *Server) handlePushKeyApprovalResolved(ctx context.Context, resolved sto
 			return
 		}
 		_ = s.store.SetConfig(ctx, "pending_vapid_key_json", "")
+		// Clear other devices' subscriptions tied to the old key so they re-subscribe cleanly (N6).
+		if devs, err := s.store.ListDevices(); err == nil {
+			for _, d := range devs {
+				if d.ID != pend.DeviceID && d.RevokedAt == 0 && strings.TrimSpace(d.PushSubJSON) != "" {
+					_ = s.store.UpdateDevicePushSub(ctx, d.ID, "")
+				}
+			}
+		}
 		s.log.Info("push.key_approved", "device", pend.DeviceID, "inbox", resolved.ID)
 		return
 	}
@@ -281,16 +317,27 @@ func (s *Server) dispatchInboxPush(it store.InboxItem) {
 				agentLabel = a.CanonicalName
 			}
 		}
+		bodyLimit := 400
+		if strings.EqualFold(it.Kind, "permission") {
+			bodyLimit = 80 // N3: keep tool commands/file contents off lock screen
+		}
 		payload = map[string]any{
 			"kind":  it.Kind,
 			"id":    it.ID,
 			"title": truncateRunes(it.Title, 140),
-			"body":  truncateRunes(it.Body, 400),
+			"body":  truncateRunes(it.Body, bodyLimit),
 			"agent": agentLabel,
 			"tag":   it.ID,
 		}
 		if len(it.Options) > 0 {
-			payload["options"] = it.Options
+			capped := make([]string, 0, 4)
+			for _, opt := range it.Options {
+				if len(capped) >= 4 {
+					break
+				}
+				capped = append(capped, truncateRunes(opt, 40))
+			}
+			payload["options"] = capped
 		}
 		if it.Kind == "permission" || it.Kind == "question" || it.Kind == "spawn" {
 			payload["prompt"] = true
@@ -333,7 +380,9 @@ func (s *Server) dispatchInboxPush(it store.InboxItem) {
 				return
 			}
 			if res.Gone {
-				_ = s.store.UpdateDevicePushSub(ctx, devID, "")
+				pruneCtx, pruneCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = s.store.UpdateDevicePushSub(pruneCtx, devID, "")
+				pruneCancel()
 				s.log.Warn("push.pruned", "device", devID, "item", it.ID, "status", res.StatusCode)
 				return
 			}

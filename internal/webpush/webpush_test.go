@@ -146,6 +146,7 @@ func TestSenderSentAndGoneStatus(t *testing.T) {
 	sub.Keys.Auth = base64.RawURLEncoding.EncodeToString(authSecret)
 
 	sender := NewSender()
+	sender.SkipEndpointCheck = true
 	res, err := sender.Send(context.Background(), k, sub, map[string]any{"kind": "question", "tag": "i1"}, SendOptions{Topic: "i1"})
 	if err != nil || res.StatusCode != 201 || res.Gone {
 		t.Fatalf("expected 201 sent, got res=%+v err=%v", res, err)
@@ -159,5 +160,32 @@ func TestSenderSentAndGoneStatus(t *testing.T) {
 	res, err = sender.Send(context.Background(), k, sub, map[string]any{"kind": "close", "tag": "i1"}, SendOptions{Topic: "i1"})
 	if err == nil || !res.Gone || res.StatusCode != 410 {
 		t.Fatalf("expected 410 Gone, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestValidateEndpointBlocksSSRFAndAllowsPushServices(t *testing.T) {
+	for _, good := range []string{
+		"https://fcm.googleapis.com/fcm/send/abc",
+		"https://updates.push.services.mozilla.com/wpush/v2/xyz",
+		"https://wns2-bl2p.notify.windows.com/w/?token=abc",
+		"https://web.push.apple.com/QABCD",
+		"https://api.push.apple.com/3/device/abc",
+	} {
+		if err := ValidateEndpoint(good); err != nil {
+			t.Fatalf("expected %q to be allowed, got: %v", good, err)
+		}
+	}
+	for _, bad := range []string{
+		"http://127.0.0.1:7920/push",
+		"https://127.0.0.1:7899/v1/inbox",
+		"https://192.168.1.10/push",
+		"http://fcm.googleapis.com/fcm/send/abc",
+		"https://localhost/push",
+		"https://evil.example/push",
+		"https://fcm.googleapis.com.evil.example/push",
+	} {
+		if err := ValidateEndpoint(bad); err == nil {
+			t.Fatalf("expected %q to be rejected as SSRF/invalid", bad)
+		}
 	}
 }

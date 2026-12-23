@@ -19,6 +19,7 @@ import (
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
 	"github.com/crewbell/crewbell/internal/webauthn"
+	"github.com/crewbell/crewbell/internal/webpush"
 )
 
 type clientEvent struct {
@@ -202,9 +203,10 @@ func (s *Server) routesClient() {
 	s.mux.HandleFunc("POST /v1/client/push/subscribe", s.handleClientPushSubscribe)
 }
 
-// requireClient authenticates a paired client bearer token (or owner auth) and checks capability.
+// requireClient authenticates a paired client bearer token (or local owner auth) and checks capability.
+// Per N5, proxied requests carrying proxy headers can never authenticate as owner.
 func (s *Server) requireClient(w http.ResponseWriter, r *http.Request, cap string) (store.Device, bool, bool) {
-	if s.auth.IsOwner(r) {
+	if !hasProxyHeaders(r) && s.auth.IsOwner(r) {
 		return store.Device{ID: "owner", Name: "owner", Capabilities: []string{"full_owner"}}, true, true
 	}
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -288,7 +290,32 @@ func (s *Server) handlePatchDevice(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	dev, err := s.store.UpdateDeviceCapabilities(r.Context(), r.PathValue("id"), body.Capabilities)
+	id := r.PathValue("id")
+	wantsDrive := false
+	for _, c := range body.Capabilities {
+		lc := strings.ToLower(strings.TrimSpace(c))
+		if lc == "drive" || lc == "full_owner" {
+			wantsDrive = true
+			break
+		}
+	}
+	if wantsDrive {
+		cur, err := s.store.GetDevice(id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "device not found")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		cred, hasCred := parseDeviceCredential(cur)
+		if !hasCred || !cred.Approved {
+			writeErr(w, http.StatusBadRequest, "cannot grant drive/full_owner until device has an owner-approved WebAuthn passkey")
+			return
+		}
+	}
+	dev, err := s.store.UpdateDeviceCapabilities(r.Context(), id, body.Capabilities)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "device not found")
 		return
@@ -489,8 +516,18 @@ func formatClientInboxItem(it store.InboxItem) map[string]any {
 	}
 }
 
+func isOwnerOnlyInboxKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "push_key_approval", "webauthn_approval":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleClientInbox(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireClient(w, r, "inbox:read"); !ok {
+	_, isOwner, ok := s.requireClient(w, r, "inbox:read")
+	if !ok {
 		return
 	}
 	status := r.URL.Query().Get("status")
@@ -507,13 +544,17 @@ func (s *Server) handleClientInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(items))
 	for _, it := range items {
+		if !isOwner && isOwnerOnlyInboxKind(it.Kind) {
+			continue
+		}
 		out = append(out, formatClientInboxItem(it))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": out})
 }
 
 func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireClient(w, r, "inbox:resolve"); !ok {
+	_, isOwner, ok := s.requireClient(w, r, "inbox:resolve")
+	if !ok {
 		return
 	}
 	var body struct {
@@ -524,6 +565,10 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := r.PathValue("id")
+	if existing, err := s.store.GetInboxItem(id); err == nil && !isOwner && isOwnerOnlyInboxKind(existing.Kind) {
+		writeErr(w, http.StatusForbidden, "owner-only approval item cannot be resolved by a remote client")
+		return
+	}
 	item, err := s.store.ResolveInboxItem(r.Context(), id, strings.TrimSpace(body.Resolution))
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "inbox item not found")
@@ -687,7 +732,8 @@ func (s *Server) handleClientPrompts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClientAnswerPrompt(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireClient(w, r, "inbox:resolve"); !ok {
+	_, isOwner, ok := s.requireClient(w, r, "inbox:resolve")
+	if !ok {
 		return
 	}
 	var body struct {
@@ -711,6 +757,10 @@ func (s *Server) handleClientAnswerPrompt(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := r.PathValue("id")
+	if existing, err := s.store.GetInboxItem(id); err == nil && !isOwner && isOwnerOnlyInboxKind(existing.Kind) {
+		writeErr(w, http.StatusForbidden, "owner-only approval item cannot be resolved by a remote client")
+		return
+	}
 	item, err := s.store.ResolveInboxItem(r.Context(), id, res)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "prompt not found")
@@ -741,24 +791,33 @@ func (s *Server) handleClientDriveUnlock(w http.ResponseWriter, r *http.Request)
 	_ = readJSON(r, &body)
 	if !isOwner {
 		cred, hasCred := parseDeviceCredential(dev)
-		if !hasCred {
-			writeErr(w, http.StatusForbidden, "WebAuthn credential registration required before drive unlock")
+		if !hasCred || !cred.Approved {
+			writeErr(w, http.StatusForbidden, "owner-approved WebAuthn passkey required before drive unlock")
 			return
 		}
 		if body.WebAuthnAssertion == nil {
 			writeErr(w, http.StatusForbidden, "webauthn_assertion required (request POST /v1/client/drive/challenge first)")
 			return
 		}
-		challenge, entry, ok := s.consumeDriveChallenge(dev.ID)
+		rpID, origins := s.webAuthnRPAndOrigins()
+		if rpID == "" {
+			writeErr(w, http.StatusServiceUnavailable, "WebAuthn not configured (set webauthn_rp_id and webauthn_origin)")
+			return
+		}
+		chVal, err := webauthn.ExtractClientDataChallenge(body.WebAuthnAssertion.ClientDataJSON)
+		if err != nil {
+			writeErr(w, http.StatusForbidden, "invalid clientDataJSON: "+err.Error())
+			return
+		}
+		entry, ok := s.consumeChallengeByValue(dev.ID, "drive", chVal)
 		if !ok {
 			writeErr(w, http.StatusForbidden, "missing or expired drive challenge (call POST /v1/client/drive/challenge)")
 			return
 		}
-		rpID, origins := s.webAuthnRPAndOrigins(r)
 		if entry.RPID != "" {
 			rpID = entry.RPID
 		}
-		newCount, err := webauthn.VerifyAssertion(cred, *body.WebAuthnAssertion, challenge, rpID, origins)
+		newCount, err := webauthn.VerifyAssertion(cred, *body.WebAuthnAssertion, chVal, rpID, origins)
 		if err != nil {
 			s.log.Warn("device.drive_unlock_denied", "device", dev.ID, "error", err.Error())
 			writeErr(w, http.StatusForbidden, "WebAuthn verification failed: "+err.Error())
@@ -891,12 +950,18 @@ func (s *Server) handleClientPushSubscribe(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	var raw map[string]any
-	if err := readJSON(r, &raw); err != nil || len(raw) == 0 {
-		writeErr(w, http.StatusBadRequest, "push subscription object required")
+	var sub webpush.Subscription
+	if err := readJSON(r, &sub); err != nil || strings.TrimSpace(sub.Endpoint) == "" {
+		writeErr(w, http.StatusBadRequest, "push subscription with endpoint and keys required")
 		return
 	}
-	b, _ := json.Marshal(raw)
+	if !s.getPushSender().SkipEndpointCheck {
+		if err := webpush.ValidateEndpoint(sub.Endpoint); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	b, _ := json.Marshal(sub)
 	if !isOwner {
 		if err := s.store.UpdateDevicePushSub(r.Context(), dev.ID, string(b)); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())

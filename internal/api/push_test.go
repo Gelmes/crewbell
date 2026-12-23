@@ -75,6 +75,31 @@ func TestWebPushKeyApprovalAlertCloseAndPrune(t *testing.T) {
 		t.Fatalf("unexpected pending response: %+v", keyResp)
 	}
 
+	// B5: phone must NOT see push_key_approval in /v1/client/inbox and gets 403 resolving it.
+	rrCliInbox := do("GET", "/v1/client/inbox", "", regResp.Token)
+	if bytes.Contains(rrCliInbox.Body.Bytes(), []byte(keyResp.InboxID)) {
+		t.Fatalf("B5: owner-only push_key_approval leaked to /v1/client/inbox: %s", rrCliInbox.Body.String())
+	}
+	if rrSelfRes := do("POST", "/v1/client/inbox/"+keyResp.InboxID+"/resolve", `{"resolution":"Approve"}`, regResp.Token); rrSelfRes.Code != http.StatusForbidden {
+		t.Fatalf("B5: expected 403 when phone resolves push_key_approval, got %d %s", rrSelfRes.Code, rrSelfRes.Body.String())
+	}
+
+	// B4: SSRF push endpoint rejected at subscribe time.
+	if rrSSRF := do("POST", "/v1/client/push/subscribe", `{"endpoint":"http://127.0.0.1:7920/push","keys":{"p256dh":"x","auth":"y"}}`, regResp.Token); rrSSRF.Code != http.StatusBadRequest {
+		t.Fatalf("B4: expected 400 rejecting localhost SSRF push endpoint, got %d %s", rrSSRF.Code, rrSSRF.Body.String())
+	}
+
+	// N5: proxied request carrying X-Crewbell-Key must not authenticate as owner on /v1/client/*.
+	proxiedOwnerReq := httptest.NewRequest(http.MethodGet, "https://hub.tail0000.ts.net:7902/v1/client/me", nil)
+	proxiedOwnerReq.Host = "hub.tail0000.ts.net:7902"
+	proxiedOwnerReq.Header.Set("X-Crewbell-Key", ownerKey)
+	proxiedOwnerReq.Header.Set("X-Forwarded-For", "100.64.0.5")
+	rrProxiedOwner := httptest.NewRecorder()
+	srv.ServeHTTP(rrProxiedOwner, proxiedOwnerReq)
+	if rrProxiedOwner.Code != http.StatusUnauthorized {
+		t.Fatalf("N5: expected 401 for owner key on proxied /v1/client/me, got %d %s", rrProxiedOwner.Code, rrProxiedOwner.Body.String())
+	}
+
 	// Owner approves the pending key in Inbox -> active key matches vk.PublicKey
 	rrApp := do("POST", "/v1/inbox/"+keyResp.InboxID+"/resolve", `{"resolution":"Approve"}`, "owner")
 	if rrApp.Code != http.StatusOK {
@@ -85,7 +110,10 @@ func TestWebPushKeyApprovalAlertCloseAndPrune(t *testing.T) {
 		t.Fatalf("expected active key %q, got %d %s", vk.PublicKey, rrGetKey.Code, rrGetKey.Body.String())
 	}
 
-	// 3. Register a push subscription pointing to a mock push service
+	// 3. Register a push subscription pointing to a mock push service (enable test-only SkipEndpointCheck)
+	testSender := webpush.NewSender()
+	testSender.SkipEndpointCheck = true
+	srv.SetPushSender(testSender)
 	var pushCount atomic.Int32
 	var pushStatus atomic.Int32
 	pushStatus.Store(http.StatusCreated)

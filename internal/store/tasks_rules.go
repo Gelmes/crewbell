@@ -288,6 +288,24 @@ func (s *Store) CreateInboxItem(ctx context.Context, item InboxItem) (InboxItem,
 	return item, err
 }
 
+func (s *Store) GetInboxItem(id string) (InboxItem, error) {
+	var it InboxItem
+	var optsRaw string
+	err := s.db.QueryRow(`SELECT id, kind, agent_id, space, ref_id, title, body, payload_json, options_json,
+		default_value, default_at, status, resolution, created_at, resolved_at FROM inbox_items WHERE id = ?`, id).Scan(
+		&it.ID, &it.Kind, &it.AgentID, &it.Space, &it.RefID, &it.Title, &it.Body,
+		&it.PayloadJSON, &optsRaw, &it.DefaultValue, &it.DefaultAt, &it.Status, &it.Resolution,
+		&it.CreatedAt, &it.ResolvedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return InboxItem{}, ErrNotFound
+	}
+	if err != nil {
+		return InboxItem{}, err
+	}
+	_ = json.Unmarshal([]byte(optsRaw), &it.Options)
+	return it, nil
+}
+
 func (s *Store) ListInbox(status string) ([]InboxItem, error) {
 	q := `SELECT id, kind, agent_id, space, ref_id, title, body, payload_json, options_json,
 		default_value, default_at, status, resolution, created_at, resolved_at FROM inbox_items`

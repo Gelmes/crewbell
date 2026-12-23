@@ -25,6 +25,7 @@ type Credential struct {
 	PublicKey    string `json:"public_key"` // SPKI DER (base64url/base64), PEM, or 65-byte raw P-256 point
 	RPID         string `json:"rp_id,omitempty"`
 	SignCount    uint32 `json:"sign_count,omitempty"`
+	Approved     bool   `json:"approved,omitempty"`
 }
 
 // Assertion matches the WebAuthn navigator.credentials.get() response fields encoded as base64url.
@@ -131,8 +132,12 @@ func VerifyAssertion(cred Credential, a Assertion, expectedChallenge, expectedRP
 	if flags&0x01 == 0 {
 		return 0, errors.New("user presence (UP) flag not set")
 	}
+	if flags&0x04 == 0 {
+		return 0, errors.New("user verification (UV) flag not set")
+	}
 	signCount := binary.BigEndian.Uint32(authData[33:37])
-	if signCount > 0 && cred.SignCount > 0 && signCount <= cred.SignCount {
+	// N8: if stored signCount > 0, any non-advancing value (including 0) indicates a likely clone.
+	if cred.SignCount > 0 && signCount <= cred.SignCount {
 		return 0, fmt.Errorf("signCount did not advance (%d <= %d)", signCount, cred.SignCount)
 	}
 

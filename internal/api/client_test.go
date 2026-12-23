@@ -8,7 +8,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -198,26 +197,78 @@ func TestClientAPIPairingSSERefreshDriveAndRevoke(t *testing.T) {
 		t.Fatalf("second resolve via client should return 409 Conflict, got %d %s", rr.Code, rr.Body.String())
 	}
 
-	// 6. Drive terminal input denied without drive capability, then requires WebAuthn assertion for unlock.
+	// 6. Drive requires: WebAuthn configured (N1), real create() ceremony + owner approval (B1/B3), UV flag (B2).
 	if rr := do("POST", "/v1/client/agents/"+ag.ID+"/terminal/input", `{"text":"ls"}`, tok, nil); rr.Code != 403 {
 		t.Fatalf("expected 403 without drive capability, got %d", rr.Code)
 	}
+	// B3: granting drive without an approved passkey must be refused (400).
+	if rr := do("PATCH", "/v1/devices/"+regResp.DeviceID, `{"capabilities":["inbox:read","inbox:resolve","messages:send","drive"]}`, "owner", nil); rr.Code != 400 {
+		t.Fatalf("B3: expected 400 granting drive without passkey, got %d %s", rr.Code, rr.Body.String())
+	}
+	// N1: unconfigured WebAuthn fails closed with 503.
+	if rr := do("POST", "/v1/client/webauthn/register/challenge", `{}`, tok, nil); rr.Code != 503 {
+		t.Fatalf("N1: expected 503 when WebAuthn RP ID not configured, got %d %s", rr.Code, rr.Body.String())
+	}
+	// Configure RP ID & origin, then run full WebAuthn registration ceremony + owner approval.
+	_ = st.SetConfig(context.Background(), "webauthn_rp_id", "hub.tail0000.ts.net")
+	_ = st.SetConfig(context.Background(), "webauthn_origin", "https://hub.tail0000.ts.net:7902")
+	rrRegCh := do("POST", "/v1/client/webauthn/register/challenge", `{}`, tok, nil)
+	if rrRegCh.Code != 200 {
+		t.Fatalf("register challenge failed: %d %s", rrRegCh.Code, rrRegCh.Body.String())
+	}
+	var regChResp struct {
+		Challenge string `json:"challenge"`
+		RPID      string `json:"rp_id"`
+	}
+	_ = json.Unmarshal(rrRegCh.Body.Bytes(), &regChResp)
+
+	waPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	xb, yb := make([]byte, 32), make([]byte, 32)
+	waPriv.PublicKey.X.FillBytes(xb)
+	waPriv.PublicKey.Y.FillBytes(yb)
+	coseKey := append([]byte{0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20}, xb...)
+	coseKey = append(coseKey, 0x22, 0x58, 0x20)
+	coseKey = append(coseKey, yb...)
+	rpHash := sha256.Sum256([]byte(regChResp.RPID))
+	credIDBytes := []byte("cred-phone-1")
+	regAuthData := make([]byte, 0, 55+len(credIDBytes)+len(coseKey))
+	regAuthData = append(regAuthData, rpHash[:]...)
+	regAuthData = append(regAuthData, 0x45) // UP | UV | AT
+	regAuthData = append(regAuthData, 0, 0, 0, 1)
+	regAuthData = append(regAuthData, make([]byte, 16)...)
+	regAuthData = append(regAuthData, byte(len(credIDBytes)>>8), byte(len(credIDBytes)))
+	regAuthData = append(regAuthData, credIDBytes...)
+	regAuthData = append(regAuthData, coseKey...)
+	attObj := append([]byte{0xa2, 0x63, 'f', 'm', 't', 0x64, 'n', 'o', 'n', 'e', 0x68, 'a', 'u', 't', 'h', 'D', 'a', 't', 'a', 0x58, byte(len(regAuthData))}, regAuthData...)
+	regCD, _ := json.Marshal(map[string]string{
+		"type":      "webauthn.create",
+		"challenge": regChResp.Challenge,
+		"origin":    "https://hub.tail0000.ts.net:7902",
+	})
+	regWABody, _ := json.Marshal(map[string]string{
+		"clientDataJSON":    base64.RawURLEncoding.EncodeToString(regCD),
+		"attestationObject": base64.RawURLEncoding.EncodeToString(attObj),
+	})
+	rrRegWA := do("POST", "/v1/client/webauthn/register", string(regWABody), tok, nil)
+	if rrRegWA.Code != http.StatusAccepted {
+		t.Fatalf("webauthn register expected 202 pending, got %d %s", rrRegWA.Code, rrRegWA.Body.String())
+	}
+	var regWAResp struct {
+		InboxID      string `json:"inbox_id"`
+		CredentialID string `json:"credential_id"`
+	}
+	_ = json.Unmarshal(rrRegWA.Body.Bytes(), &regWAResp)
+	// Owner approves the pending passkey in Inbox.
+	if rr := do("POST", "/v1/inbox/"+regWAResp.InboxID+"/resolve", `{"resolution":"Approve"}`, "owner", nil); rr.Code != 200 {
+		t.Fatalf("approve webauthn failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Now owner can grant drive, and device must step-up unlock with UV=1 assertion.
 	if rr := do("PATCH", "/v1/devices/"+regResp.DeviceID, `{"capabilities":["inbox:read","inbox:resolve","messages:send","drive"]}`, "owner", nil); rr.Code != 200 {
-		t.Fatalf("grant drive failed: %d %s", rr.Code, rr.Body.String())
+		t.Fatalf("grant drive after passkey approval failed: %d %s", rr.Code, rr.Body.String())
 	}
 	if rr := do("POST", "/v1/client/agents/"+ag.ID+"/terminal/input", `{"text":"ls"}`, tok, nil); rr.Code != 403 {
 		t.Fatalf("expected 403 before drive unlock step-up, got %d", rr.Code)
-	}
-	// Unlock without WebAuthn credential/assertion must be refused (403).
-	if rr := do("POST", "/v1/client/drive/unlock", `{"minutes":45}`, tok, nil); rr.Code != 403 {
-		t.Fatalf("expected 403 for drive unlock without WebAuthn assertion, got %d %s", rr.Code, rr.Body.String())
-	}
-	// Register a real ES256 WebAuthn credential, request challenge, sign assertion, and unlock.
-	waPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	spki, _ := x509.MarshalPKIXPublicKey(&waPriv.PublicKey)
-	regWA := `{"credential_id":"cred-phone-1","public_key":"` + base64.RawURLEncoding.EncodeToString(spki) + `"}`
-	if rr := do("POST", "/v1/client/webauthn/register", regWA, tok, nil); rr.Code != 200 {
-		t.Fatalf("webauthn register failed: %d %s", rr.Code, rr.Body.String())
 	}
 	rrCh := do("POST", "/v1/client/drive/challenge", `{}`, tok, nil)
 	if rrCh.Code != 200 {
@@ -231,13 +282,12 @@ func TestClientAPIPairingSSERefreshDriveAndRevoke(t *testing.T) {
 	cdBytes, _ := json.Marshal(map[string]string{
 		"type":      "webauthn.get",
 		"challenge": chResp.Challenge,
-		"origin":    "http://127.0.0.1:7901",
+		"origin":    "https://hub.tail0000.ts.net:7902",
 	})
-	rpHash := sha256.Sum256([]byte(chResp.RPID))
 	authData := make([]byte, 37)
 	copy(authData[:32], rpHash[:])
-	authData[32] = 0x05
-	binary.BigEndian.PutUint32(authData[33:37], 1)
+	authData[32] = 0x05 // UP | UV
+	binary.BigEndian.PutUint32(authData[33:37], 2)
 	cdHash := sha256.Sum256(cdBytes)
 	signed := append(append([]byte(nil), authData...), cdHash[:]...)
 	digest := sha256.Sum256(signed)
@@ -245,7 +295,7 @@ func TestClientAPIPairingSSERefreshDriveAndRevoke(t *testing.T) {
 	unlockBody, _ := json.Marshal(map[string]any{
 		"minutes": 45,
 		"webauthn_assertion": map[string]string{
-			"credential_id":     "cred-phone-1",
+			"credential_id":     regWAResp.CredentialID,
 			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(cdBytes),
 			"authenticatorData": base64.RawURLEncoding.EncodeToString(authData),
 			"signature":         base64.RawURLEncoding.EncodeToString(sig),

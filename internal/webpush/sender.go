@@ -27,12 +27,18 @@ type SendResult struct {
 
 // Sender encrypts and delivers Web Push payloads using VAPID authentication.
 type Sender struct {
-	Client *http.Client
+	Client            *http.Client
+	SkipEndpointCheck bool // test-only hook for local httptest.Server endpoints
 }
 
 func NewSender() *Sender {
 	return &Sender{
-		Client: &http.Client{Timeout: 10 * time.Second},
+		Client: &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("push service redirects are not allowed")
+			},
+		},
 	}
 }
 
@@ -40,6 +46,11 @@ func NewSender() *Sender {
 func (s *Sender) Send(ctx context.Context, key VAPIDKey, sub Subscription, payload any, opts SendOptions) (SendResult, error) {
 	if strings.TrimSpace(sub.Endpoint) == "" {
 		return SendResult{}, errors.New("subscription endpoint is empty")
+	}
+	if !s.SkipEndpointCheck {
+		if err := ValidateEndpoint(sub.Endpoint); err != nil {
+			return SendResult{}, err
+		}
 	}
 	var raw []byte
 	switch v := payload.(type) {

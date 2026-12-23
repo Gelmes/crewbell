@@ -85,7 +85,9 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	// (including agent-created questions, spawns, workflows, schedules, and messages to user)
 	// immediately fans out to /v1/client/events SSE subscribers.
 	st.OnInboxChanged(func(it store.InboxItem) {
-		s.clientBus.Publish("inbox", it.ID, formatClientInboxItem(it))
+		if !isOwnerOnlyInboxKind(it.Kind) {
+			s.clientBus.Publish("inbox", it.ID, formatClientInboxItem(it))
+		}
 		s.dispatchInboxPush(it)
 	})
 	broker.OnMessage(func(m delivery.Message) {
@@ -466,6 +468,9 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	if resolved.Kind == "push_key_approval" {
 		s.handlePushKeyApprovalResolved(r.Context(), resolved)
+	}
+	if resolved.Kind == "webauthn_approval" {
+		s.handleWebAuthnApprovalResolved(r.Context(), resolved)
 	}
 	extra, launchErr := s.maybeLaunchApprovedSpawn(r.Context(), resolved)
 	if launchErr != nil {
