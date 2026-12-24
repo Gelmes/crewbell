@@ -96,11 +96,38 @@ func NewHerdr() *HerdrBackend {
 		HCPath:          hc,
 		ClaudePath:      cl,
 		AgyPath:         ag,
-		ClaudePluginDir: strings.TrimSpace(os.Getenv("CREWBELL_CLAUDE_PLUGIN_DIR")),
+		ClaudePluginDir: resolveClaudePluginDir(),
 		RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return exec.CommandContext(ctx, name, args...).CombinedOutput()
 		},
 	}
+}
+
+func resolveClaudePluginDir() string {
+	if env := strings.TrimSpace(os.Getenv("CREWBELL_CLAUDE_PLUGIN_DIR")); env != "" {
+		return env
+	}
+	var cands []string
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		cands = append(cands,
+			filepath.Join(dir, "..", "plugins", "claude-code"),
+			filepath.Join(dir, "plugins", "claude-code"),
+		)
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		cands = append(cands, filepath.Join(cwd, "plugins", "claude-code"))
+	}
+	for _, c := range cands {
+		abs, err := filepath.Abs(c)
+		if err != nil {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(abs, ".claude-plugin", "plugin.json")); err == nil {
+			return abs
+		}
+	}
+	return ""
 }
 
 func (h *HerdrBackend) Name() string    { return "herdr" }
