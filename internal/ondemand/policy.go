@@ -65,7 +65,7 @@ func ChooseLaunchMode(a store.Agent, now time.Time, cutoffHHMM string, forceFres
 	if forceFresh || strings.TrimSpace(a.LastConversationID) == "" {
 		return "fresh"
 	}
-	if a.LastSessionDay != WorkdayKey(now, cutoffHHMM) {
+	if a.LastSessionDay != "" && a.LastSessionDay != WorkdayKey(now, cutoffHHMM) {
 		return "fresh"
 	}
 	limit := a.ContextLimitTokens
