@@ -118,7 +118,9 @@ func TestSchedulePeerlinkGuardAndInboxAskThread(t *testing.T) {
 	}
 	_ = json.Unmarshal(rrInb.Body.Bytes(), &inbResp)
 	if len(inbResp.Items) != 1 || inbResp.Items[0].AgentName != "Insta-Graham" || !inbResp.Items[0].AgentHeld || !inbResp.Items[0].PeerlinkActive ||
-		len(inbResp.Items[0].Thread) != 1 || !strings.Contains(inbResp.Items[0].Thread[0].Text, "What does c19 post?") {
+		len(inbResp.Items[0].Thread) != 1 ||
+		!strings.HasPrefix(inbResp.Items[0].Thread[0].Text, "The owner asks about Inbox item ") ||
+		!strings.Contains(inbResp.Items[0].Thread[0].Text, "What does c19 post?") {
 		t.Fatalf("unexpected enriched inbox item: %+v", inbResp.Items)
 	}
 }

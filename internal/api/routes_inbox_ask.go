@@ -19,11 +19,11 @@ func (s *Server) handleInboxAsk(w http.ResponseWriter, r *http.Request) {
 	if !s.requireOwner(w, r) {
 		return
 	}
-	s.doInboxAsk(w, r)
+	s.doInboxAsk(w, r, "The owner")
 }
 
 func (s *Server) handleClientInboxAsk(w http.ResponseWriter, r *http.Request) {
-	_, isOwner, ok := s.requireClient(w, r, "messages:send")
+	dev, isOwner, ok := s.requireClient(w, r, "messages:send")
 	if !ok {
 		return
 	}
@@ -32,10 +32,14 @@ func (s *Server) handleClientInboxAsk(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "owner-only inbox item")
 		return
 	}
-	s.doInboxAsk(w, r)
+	asker := "The owner"
+	if !isOwner && strings.TrimSpace(dev.Name) != "" {
+		asker = strings.TrimSpace(dev.Name)
+	}
+	s.doInboxAsk(w, r, asker)
 }
 
-func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request) {
+func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request, asker string) {
 	id := r.PathValue("id")
 	var body struct {
 		Text string `json:"text"`
@@ -65,8 +69,8 @@ func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request) {
 			heldOrPeerlink = true
 		}
 	}
-	msgText := fmt.Sprintf("the owner asks about Inbox item %s (%s): %s\n(Reply with reply_to: %q so your answer appears directly on the Inbox card.)",
-		it.ID, it.Title, question, it.ID)
+	msgText := fmt.Sprintf("%s asks about Inbox item %s (%s): %s\n(Reply with reply_to: %q so your answer appears directly on the Inbox card.)",
+		asker, it.ID, it.Title, question, it.ID)
 	res, err := s.broker.Send(r.Context(), delivery.Message{
 		FromAgentID:  "user",
 		FromName:     "user",
