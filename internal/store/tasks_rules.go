@@ -215,7 +215,7 @@ func (s *Store) ListRules(space string, onlyActive bool) ([]Rule, error) {
 	q := `SELECT id, space, text, status, proposed_by, created_at FROM rules WHERE 1=1`
 	var args []any
 	if space != "" {
-		q += ` AND (space = '' OR space = ?)`
+		q += ` AND (space = '' OR space = '*' OR space = ?)`
 		args = append(args, strings.ToLower(space))
 	}
 	if onlyActive {
