@@ -13,6 +13,7 @@ import (
 
 	"github.com/crewbell/crewbell/internal/api"
 	"github.com/crewbell/crewbell/internal/events"
+	"github.com/crewbell/crewbell/internal/launcher"
 	"github.com/crewbell/crewbell/internal/store"
 )
 
@@ -24,14 +25,18 @@ func TestSchedulePeerlinkGuardAndInboxAskThread(t *testing.T) {
 	defer st.Close()
 	log, _ := events.Open("")
 	srv := api.New(st, log)
+	rec := &launcher.RecordBackend{}
+	srv.SetLauncher(rec, "http://127.0.0.1:7901")
 	ownerKey := srv.HubKey()
 
-	// Seed a fake ~/.peerlink/schedules.json where c19 is active and c3 is done.
+	// Seed a fake ~/.peerlink/schedules.json where c19 is active and c3 is done,
+	// plus running.json with Insta-Graham live in peerlink.
 	plDir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(plDir, "schedules.json"), []byte(`[
 		{"id":"c19","status":"active"},
 		{"id":"c3","status":"done"}
 	]`), 0o644)
+	_ = os.WriteFile(filepath.Join(plDir, "running.json"), []byte(`{"agents":[{"name":"Insta-Graham","sid":"sid-ig"}]}`), 0o644)
 	t.Setenv("CREWBELL_PEERLINK_DIR", plDir)
 
 	do := func(method, path, body string) *httptest.ResponseRecorder {
@@ -46,7 +51,7 @@ func TestSchedulePeerlinkGuardAndInboxAskThread(t *testing.T) {
 		return rr
 	}
 
-	ag, _ := st.CreateAgent(context.Background(), store.Agent{CanonicalName: "Insta-Graham", Space: "cave"})
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{CanonicalName: "Insta-Graham", Space: "cave", Status: "held"})
 	_, _ = st.CreateSchedule(context.Background(), store.Schedule{
 		ID: "c19", Name: "Reel publish", Space: "cave", TargetAgentID: ag.ID,
 		Kind: "cron", CronExpr: "0 9 * * *", Enabled: false, ApprovalStatus: "pending_approval",
@@ -75,9 +80,25 @@ func TestSchedulePeerlinkGuardAndInboxAskThread(t *testing.T) {
 		t.Fatalf("expected 409 on PATCH enabled:true for done schedule c3, got %d", rr.Code)
 	}
 
-	// 2. Owner asks about the Inbox item via POST /v1/inbox/{id}/ask -> appears in item.thread with agent_name.
-	if rr := do("POST", "/v1/inbox/"+it.ID+"/ask", `{"text":"What does c19 post?"}`); rr.Code != http.StatusCreated {
-		t.Fatalf("inbox ask failed: %d %s", rr.Code, rr.Body.String())
+	// 2. Owner asks about the Inbox item via POST /v1/inbox/{id}/ask ->
+	// held/peerlink agent is NOT woken (0 launches, wake=false) and returns held_in_peerlink + notice.
+	rrAsk := do("POST", "/v1/inbox/"+it.ID+"/ask", `{"text":"What does c19 post?"}`)
+	if rrAsk.Code != http.StatusCreated {
+		t.Fatalf("inbox ask failed: %d %s", rrAsk.Code, rrAsk.Body.String())
+	}
+	var askResp struct {
+		HeldInPeerlink bool   `json:"held_in_peerlink"`
+		Notice         string `json:"notice"`
+		Message        struct {
+			Wake bool `json:"wake"`
+		} `json:"message"`
+	}
+	_ = json.Unmarshal(rrAsk.Body.Bytes(), &askResp)
+	if !askResp.HeldInPeerlink || askResp.Message.Wake || !strings.Contains(askResp.Notice, "still on peerlink") {
+		t.Fatalf("expected held_in_peerlink=true, wake=false, and peerlink notice; got %+v", askResp)
+	}
+	if len(rec.Launched) != 0 {
+		t.Fatalf("asking a held/peerlink agent must never launch a Crewbell copy; got %d launches", len(rec.Launched))
 	}
 	rrInb := do("GET", "/v1/inbox?status=open", "")
 	if rrInb.Code != http.StatusOK {
@@ -87,6 +108,7 @@ func TestSchedulePeerlinkGuardAndInboxAskThread(t *testing.T) {
 		Items []struct {
 			ID             string `json:"id"`
 			AgentName      string `json:"agent_name"`
+			AgentHeld      bool   `json:"agent_held"`
 			PeerlinkActive bool   `json:"peerlink_active"`
 			Thread         []struct {
 				FromName string `json:"from_name"`
@@ -95,7 +117,7 @@ func TestSchedulePeerlinkGuardAndInboxAskThread(t *testing.T) {
 		} `json:"items"`
 	}
 	_ = json.Unmarshal(rrInb.Body.Bytes(), &inbResp)
-	if len(inbResp.Items) != 1 || inbResp.Items[0].AgentName != "Insta-Graham" || !inbResp.Items[0].PeerlinkActive ||
+	if len(inbResp.Items) != 1 || inbResp.Items[0].AgentName != "Insta-Graham" || !inbResp.Items[0].AgentHeld || !inbResp.Items[0].PeerlinkActive ||
 		len(inbResp.Items[0].Thread) != 1 || !strings.Contains(inbResp.Items[0].Thread[0].Text, "What does c19 post?") {
 		t.Fatalf("unexpected enriched inbox item: %+v", inbResp.Items)
 	}

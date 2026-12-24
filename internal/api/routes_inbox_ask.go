@@ -59,30 +59,46 @@ func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	question := strings.TrimSpace(body.Text)
+	heldOrPeerlink := false
+	if ag, err := s.store.GetAgent(target); err == nil {
+		if ag.Status == "held" || isRunningInPeerlink(ag) {
+			heldOrPeerlink = true
+		}
+	}
 	msgText := fmt.Sprintf("the owner asks about Inbox item %s (%s): %s\n(Reply with reply_to: %q so your answer appears directly on the Inbox card.)",
 		it.ID, it.Title, question, it.ID)
 	res, err := s.broker.Send(r.Context(), delivery.Message{
-		FromAgentID: "user",
-		FromName:    "user",
-		ToKind:      "agent",
-		ToRef:       target,
-		Kind:        "message",
-		ReplyTo:     it.ID,
+		FromAgentID:  "user",
+		FromName:     "user",
+		ToKind:       "agent",
+		ToRef:        target,
+		Kind:         "message",
+		ReplyTo:      it.ID,
 		ExpectsReply: true,
-		Text:        msgText,
-		Wake:        true,
+		Text:         msgText,
+		Wake:         !heldOrPeerlink,
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.log.Info("inbox.ask", "item", it.ID, "agent", target, "msg", res.ID)
-	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "message": res})
+	notice := ""
+	if heldOrPeerlink {
+		notice = "This agent is still on peerlink; question queued without waking a second copy — check peerlink for its reply."
+	}
+	s.log.Info("inbox.ask", "item", it.ID, "agent", target, "msg", res.ID, "held_in_peerlink", heldOrPeerlink)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"ok":               true,
+		"message":          res,
+		"held_in_peerlink": heldOrPeerlink,
+		"notice":           notice,
+	})
 }
 
 type enrichedInboxItem struct {
 	store.InboxItem
 	AgentName      string              `json:"agent_name,omitempty"`
+	AgentHeld      bool                `json:"agent_held,omitempty"`
 	PeerlinkActive bool                `json:"peerlink_active,omitempty"`
 	Thread         []store.MessageView `json:"thread,omitempty"`
 }
@@ -91,17 +107,19 @@ func (s *Server) enrichInboxItems(items []store.InboxItem) []enrichedInboxItem {
 	if len(items) == 0 {
 		return []enrichedInboxItem{}
 	}
-	agentNames := map[string]string{}
+	agentByID := map[string]store.Agent{}
 	if agents, err := s.store.ListAgents(""); err == nil {
 		for _, a := range agents {
-			agentNames[a.ID] = a.CanonicalName
+			agentByID[a.ID] = a
 		}
 	}
 	out := make([]enrichedInboxItem, 0, len(items))
 	for _, it := range items {
+		ag, hasAg := agentByID[it.AgentID]
 		row := enrichedInboxItem{
 			InboxItem: it,
-			AgentName: agentNames[it.AgentID],
+			AgentName: ag.CanonicalName,
+			AgentHeld: hasAg && (ag.Status == "held" || isRunningInPeerlink(ag)),
 		}
 		if it.Kind == "schedule_approval" && it.RefID != "" {
 			row.PeerlinkActive = isActiveInPeerlinkSchedules(it.RefID)

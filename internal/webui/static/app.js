@@ -301,8 +301,8 @@ async function resolveInbox(id, resolution) {
 
 async function askInbox(id, text) {
   try {
-    await api('POST', `/v1/inbox/${encodeURIComponent(id)}/ask`, { text });
-    showToast(`Sent question to agent for ${id}`);
+    const res = await api('POST', `/v1/inbox/${encodeURIComponent(id)}/ask`, { text });
+    showToast((res && res.notice) ? res.notice : `Sent question to agent for ${id}`);
     refreshAll(false);
   } catch (e) { showToast(e.message); }
 }
@@ -327,6 +327,9 @@ function renderInbox(items, isBackground = false) {
     const dupWarn = it.peerlink_active
       ? `<div class="note-banner">Warning: this schedule is still active in peerlink. Pause it in peerlink first to avoid double runs.</div>`
       : '';
+    const heldNote = it.agent_held
+      ? `<div class="note-banner">This agent is still on peerlink (held in Crewbell); Crewbell will not wake a second copy.</div>`
+      : '';
     const threadHTML = (it.thread && it.thread.length)
       ? `<div class="stack" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border)">${it.thread.map((m) =>
           `<div style="font-size:12.5px"><strong>${esc(m.from_name === 'user' ? 'You' : (m.from_name || who || 'Agent'))}:</strong> ${esc(m.text)}</div>`
@@ -349,6 +352,7 @@ function renderInbox(items, isBackground = false) {
         </div>
       </div>
       ${dupWarn}
+      ${heldNote}
       ${it.body ? `<div style="white-space:pre-wrap">${esc(it.body)}</div>` : ''}
       ${threadHTML}
       <div class="card-actions">${opts}${fallback}</div>
