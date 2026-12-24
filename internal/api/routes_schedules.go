@@ -2,12 +2,67 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/crewbell/crewbell/internal/store"
 )
+
+// isActiveInPeerlinkSchedules checks ~/.peerlink/schedules.json (read-only) to prevent
+// enabling an imported schedule while peerlink is still running it.
+func isActiveInPeerlinkSchedules(scheduleID string) bool {
+	id := strings.TrimSpace(scheduleID)
+	if id == "" {
+		return false
+	}
+	dir := strings.TrimSpace(os.Getenv("CREWBELL_PEERLINK_DIR"))
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return false
+		}
+		dir = filepath.Join(home, ".peerlink")
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "schedules.json"))
+	if err != nil {
+		return false
+	}
+	var list []struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(raw, &list) != nil {
+		return false
+	}
+	for _, sc := range list {
+		if strings.EqualFold(strings.TrimSpace(sc.ID), id) {
+			st := strings.ToLower(strings.TrimSpace(sc.Status))
+			return st != "done" && st != "cancelled" && st != "paused"
+		}
+	}
+	return false
+}
+
+func (s *Server) checkScheduleEnableAllowed(id string) error {
+	sc, err := s.store.GetSchedule(id)
+	if err != nil {
+		return err
+	}
+	st := strings.ToLower(strings.TrimSpace(sc.LastStatus))
+	ap := strings.ToLower(strings.TrimSpace(sc.ApprovalStatus))
+	if st == "done" || st == "cancelled" || ap == "done" || ap == "cancelled" {
+		return fmt.Errorf("schedule %s is already %s and cannot be enabled", sc.ID, st+ap)
+	}
+	if isActiveInPeerlinkSchedules(sc.ID) {
+		return fmt.Errorf("schedule %s is still active in peerlink (~/.peerlink/schedules.json) — pause it in peerlink before enabling in Crewbell", sc.ID)
+	}
+	return nil
+}
 
 func (s *Server) routesSchedules() {
 	s.mux.HandleFunc("GET /v1/schedules", s.handleListSchedules)
@@ -77,12 +132,24 @@ func (s *Server) handlePatchSchedule(w http.ResponseWriter, r *http.Request) {
 		GateCmd        *string `json:"gate_cmd"`
 		StartIfOffline *bool   `json:"start_if_offline"`
 		Enabled        *bool   `json:"enabled"`
+		Force          bool    `json:"force"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	updated, err := s.store.UpdateSchedule(r.Context(), r.PathValue("id"), func(sc *store.Schedule) {
+	id := r.PathValue("id")
+	if body.Enabled != nil && *body.Enabled && !body.Force {
+		if err := s.checkScheduleEnableAllowed(id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeErr(w, http.StatusNotFound, "schedule not found")
+				return
+			}
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+	}
+	updated, err := s.store.UpdateSchedule(r.Context(), id, func(sc *store.Schedule) {
 		if body.Name != nil {
 			sc.Name = strings.TrimSpace(*body.Name)
 		}
@@ -142,9 +209,21 @@ func (s *Server) handleApproveSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Enable bool `json:"enable"`
+		Force  bool `json:"force"`
 	}
 	_ = readJSON(r, &body)
-	updated, err := s.store.UpdateSchedule(r.Context(), r.PathValue("id"), func(sc *store.Schedule) {
+	id := r.PathValue("id")
+	if body.Enable && !body.Force {
+		if err := s.checkScheduleEnableAllowed(id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeErr(w, http.StatusNotFound, "schedule not found")
+				return
+			}
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+	}
+	updated, err := s.store.UpdateSchedule(r.Context(), id, func(sc *store.Schedule) {
 		sc.ApprovalStatus = "approved"
 		if body.Enable {
 			sc.Enabled = true

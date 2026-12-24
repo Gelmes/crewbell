@@ -556,7 +556,7 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		} else if needsApproval {
 			approval = "pending_approval"
 		}
-		created, err := st.CreateSchedule(ctx, store.Schedule{
+		_, err := st.CreateSchedule(ctx, store.Schedule{
 			ID:             sc.ID,
 			Name:           nonEmpty(sc.Name, sc.ID),
 			Space:          nonEmpty(sc.Space, nonEmpty(cfg.FolderSpaces[cwd], "default")),
@@ -581,16 +581,8 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		if err != nil {
 			return rep, err
 		}
-		if needsApproval {
-			_, _ = st.CreateInboxItem(ctx, store.InboxItem{
-				Kind:    "schedule_approval",
-				Space:   created.Space,
-				RefID:   created.ID,
-				Title:   fmt.Sprintf("Approve imported schedule %s (%s)", created.ID, created.Name),
-				Body:    fmt.Sprintf("Imported paused from peerlink. gate_cmd=%q start_if_offline=%v cron=%q", gate, startOff, cronExpr),
-				Options: []string{"Approve", "Deny"},
-			})
-		}
+		// Never flood the Inbox with imported schedule_approval items during Batches 1-2a;
+		// schedules move in Batch 2b once paused in peerlink. Done/cancelled schedules are never offered.
 	}
 
 	// Open Inbox items with timers (default/default_at) and linked task_id.

@@ -113,8 +113,9 @@ func TestImportV09RealPeerlink09170Shapes(t *testing.T) {
 		t.Fatalf("active schedule c6 mismatch: %+v", c6)
 	}
 	// Only m1640 (not patched-closed m1639) is open in Inbox, with its timer intact.
+	// Imported schedules must NOT flood the Inbox with schedule_approval items.
 	inbox, _ := st.ListInbox("open")
-	foundQ, foundC6 := false, false
+	foundQ, foundScheduleApproval := false, false
 	for _, it := range inbox {
 		if it.Kind == "question" {
 			if it.RefID == "m1639" {
@@ -124,12 +125,12 @@ func TestImportV09RealPeerlink09170Shapes(t *testing.T) {
 				foundQ = true
 			}
 		}
-		if it.Kind == "schedule_approval" && it.RefID == "c6" {
-			foundC6 = true
+		if it.Kind == "schedule_approval" {
+			foundScheduleApproval = true
 		}
 	}
-	if !foundQ || !foundC6 {
-		t.Fatalf("expected open m1640 with timer and c6 approval, got %+v", inbox)
+	if !foundQ || foundScheduleApproval {
+		t.Fatalf("expected open m1640 with timer and zero auto-created schedule_approval items, got %+v", inbox)
 	}
 	// Next created task must be t96 (no collision with t1..t95).
 	nextT, _ := st.CreateTask(context.Background(), store.Task{Title: "New task", Space: "content"})

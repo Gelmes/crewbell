@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/crewbell/crewbell/internal/delivery"
 	"github.com/crewbell/crewbell/internal/identity"
@@ -606,10 +607,40 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 				return err.Error(), true
 			}
 			if needsApproval {
+				reqName := agentID
+				if ag, err := s.store.GetAgent(agentID); err == nil && ag.CanonicalName != "" {
+					reqName = ag.CanonicalName
+				}
+				summary := strings.TrimSpace(sc.Name)
+				if pl := strings.TrimSpace(sc.Prompt); pl != "" {
+					if idx := strings.IndexAny(pl, "\r\n"); idx >= 0 {
+						pl = strings.TrimSpace(pl[:idx])
+					}
+					if len([]rune(pl)) > 90 {
+						pl = string([]rune(pl)[:89]) + "…"
+					}
+					summary = pl
+				}
+				when := fmt.Sprintf("cron %q (local time)", sc.CronExpr)
+				if sc.Kind == "at" && sc.AtUnix > 0 {
+					when = "once at " + time.Unix(sc.AtUnix, 0).Local().Format("2006-01-02 15:04 MST")
+				}
+				var parts []string
+				parts = append(parts, fmt.Sprintf("Requested by: %s (%s)", reqName, agentID))
+				parts = append(parts, fmt.Sprintf("Runs: %s", when))
+				if summary != "" {
+					parts = append(parts, fmt.Sprintf("Summary: %s", summary))
+				}
+				if startOff {
+					parts = append(parts, "Wakes agent if sleeping.")
+				}
+				if gate != "" {
+					parts = append(parts, "Includes a pre-run gate check.")
+				}
 				it, _ := s.store.CreateInboxItem(ctx, store.InboxItem{
 					Kind: "schedule_approval", AgentID: agentID, Space: space, RefID: sc.ID,
-					Title:   fmt.Sprintf("Approve schedule %s (%s)", sc.ID, sc.Name),
-					Body:    fmt.Sprintf("gate_cmd=%q start_if_offline=%v cron=%q", gate, startOff, sc.CronExpr),
+					Title:   fmt.Sprintf("%s wants to schedule %s: %s", reqName, sc.ID, summary),
+					Body:    strings.Join(parts, "\n"),
 					Options: []string{"Approve", "Deny"},
 				})
 				return fmt.Sprintf("Schedule %s created (paused) and queued in Inbox (%s) for owner approval.", sc.ID, it.ID), false

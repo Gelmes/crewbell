@@ -144,6 +144,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routesClient()
 	s.routesPush()
 	s.routesWebAuthn()
+	s.routesInboxAsk()
 	s.routesSchedules()
 	return s
 }
@@ -413,7 +414,7 @@ func (s *Server) handleListInbox(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": nonNil(list)})
+	writeJSON(w, http.StatusOK, map[string]any{"items": s.enrichInboxItems(list)})
 }
 
 func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
@@ -427,6 +428,15 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// Pre-check schedule_approval guard BEFORE resolving so a blocked schedule stays open.
+	if cur, err := s.store.GetInboxItem(id); err == nil && cur.Kind == "schedule_approval" &&
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(body.Resolution)), "approve") && cur.RefID != "" {
+		if guardErr := s.checkScheduleEnableAllowed(cur.RefID); guardErr != nil {
+			s.log.Warn("schedule.enable_blocked", "schedule", cur.RefID, "error", guardErr.Error())
+			writeErr(w, http.StatusConflict, guardErr.Error())
+			return
+		}
 	}
 	resolved, err := s.store.ResolveInboxItem(r.Context(), id, body.Resolution)
 	if errors.Is(err, store.ErrNotFound) {
@@ -461,6 +471,11 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.workflows.ApproveWorkflow(r.Context(), resolved.RefID, "owner")
 	}
 	if resolved.Kind == "schedule_approval" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(resolved.Resolution)), "approve") && resolved.RefID != "" {
+		if guardErr := s.checkScheduleEnableAllowed(resolved.RefID); guardErr != nil {
+			s.log.Warn("schedule.enable_blocked", "schedule", resolved.RefID, "error", guardErr.Error())
+			writeErr(w, http.StatusConflict, guardErr.Error())
+			return
+		}
 		_, _ = s.store.UpdateSchedule(r.Context(), resolved.RefID, func(sc *store.Schedule) {
 			sc.ApprovalStatus = "approved"
 			sc.Enabled = true

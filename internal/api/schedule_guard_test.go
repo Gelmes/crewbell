@@ -1,0 +1,102 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/crewbell/crewbell/internal/api"
+	"github.com/crewbell/crewbell/internal/events"
+	"github.com/crewbell/crewbell/internal/store"
+)
+
+func TestSchedulePeerlinkGuardAndInboxAskThread(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	ownerKey := srv.HubKey()
+
+	// Seed a fake ~/.peerlink/schedules.json where c19 is active and c3 is done.
+	plDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(plDir, "schedules.json"), []byte(`[
+		{"id":"c19","status":"active"},
+		{"id":"c3","status":"done"}
+	]`), 0o644)
+	t.Setenv("CREWBELL_PEERLINK_DIR", plDir)
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:7901"+path, bytes.NewBufferString(body))
+		req.Host = "127.0.0.1:7901"
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("X-Crewbell-Key", ownerKey)
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		return rr
+	}
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{CanonicalName: "Insta-Graham", Space: "cave"})
+	_, _ = st.CreateSchedule(context.Background(), store.Schedule{
+		ID: "c19", Name: "Reel publish", Space: "cave", TargetAgentID: ag.ID,
+		Kind: "cron", CronExpr: "0 9 * * *", Enabled: false, ApprovalStatus: "pending_approval",
+	})
+	_, _ = st.CreateSchedule(context.Background(), store.Schedule{
+		ID: "c3", Name: "Old one-off", Space: "cave", TargetAgentID: ag.ID,
+		Kind: "at", AtUnix: 1700000000, Enabled: false, ApprovalStatus: "done", LastStatus: "done",
+	})
+	it, _ := st.CreateInboxItem(context.Background(), store.InboxItem{
+		Kind: "schedule_approval", AgentID: ag.ID, Space: "cave", RefID: "c19",
+		Title: "Insta-Graham wants to schedule c19", Options: []string{"Approve", "Deny"},
+	})
+
+	// 1. Approving c19 while still active in peerlink must return 409 Conflict and leave c19 disabled + item open.
+	if rr := do("POST", "/v1/inbox/"+it.ID+"/resolve", `{"resolution":"Approve"}`); rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 blocking active peerlink schedule on resolve, got %d %s", rr.Code, rr.Body.String())
+	}
+	if sc, _ := st.GetSchedule("c19"); sc.Enabled {
+		t.Fatalf("c19 must remain disabled when blocked by peerlink guard")
+	}
+	if rr := do("PATCH", "/v1/schedules/c19", `{"enabled":true}`); rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on PATCH enabled:true for active peerlink schedule, got %d", rr.Code)
+	}
+	// Done schedule c3 can never be enabled.
+	if rr := do("PATCH", "/v1/schedules/c3", `{"enabled":true}`); rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on PATCH enabled:true for done schedule c3, got %d", rr.Code)
+	}
+
+	// 2. Owner asks about the Inbox item via POST /v1/inbox/{id}/ask -> appears in item.thread with agent_name.
+	if rr := do("POST", "/v1/inbox/"+it.ID+"/ask", `{"text":"What does c19 post?"}`); rr.Code != http.StatusCreated {
+		t.Fatalf("inbox ask failed: %d %s", rr.Code, rr.Body.String())
+	}
+	rrInb := do("GET", "/v1/inbox?status=open", "")
+	if rrInb.Code != http.StatusOK {
+		t.Fatalf("list inbox failed: %d", rrInb.Code)
+	}
+	var inbResp struct {
+		Items []struct {
+			ID             string `json:"id"`
+			AgentName      string `json:"agent_name"`
+			PeerlinkActive bool   `json:"peerlink_active"`
+			Thread         []struct {
+				FromName string `json:"from_name"`
+				Text     string `json:"text"`
+			} `json:"thread"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(rrInb.Body.Bytes(), &inbResp)
+	if len(inbResp.Items) != 1 || inbResp.Items[0].AgentName != "Insta-Graham" || !inbResp.Items[0].PeerlinkActive ||
+		len(inbResp.Items[0].Thread) != 1 || !strings.Contains(inbResp.Items[0].Thread[0].Text, "What does c19 post?") {
+		t.Fatalf("unexpected enriched inbox item: %+v", inbResp.Items)
+	}
+}

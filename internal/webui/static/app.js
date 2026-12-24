@@ -299,9 +299,18 @@ async function resolveInbox(id, resolution) {
   } catch (e) { showToast(e.message); }
 }
 
-function renderInbox(items) {
+async function askInbox(id, text) {
+  try {
+    await api('POST', `/v1/inbox/${encodeURIComponent(id)}/ask`, { text });
+    showToast(`Sent question to agent for ${id}`);
+    refreshAll(false);
+  } catch (e) { showToast(e.message); }
+}
+
+function renderInbox(items, isBackground = false) {
   $('navInboxCount').textContent = String(items.filter((i) => i.kind !== 'fyi').length);
   const root = $('inboxList');
+  if (isBackground && root && root.contains(document.activeElement)) return;
   if (!items.length) {
     root.innerHTML = '<div class="empty">Inbox clear — nothing waiting on you.</div>';
     return;
@@ -313,21 +322,51 @@ function renderInbox(items) {
     const fallback = !opts
       ? `<button class="btn primary" data-resolve="${esc(it.id)}" data-val="${it.kind === 'fyi' ? 'dismissed' : 'approved'}">${it.kind === 'fyi' ? 'Dismiss' : 'Approve / Done'}</button>`
       : '';
+    const who = it.agent_name || it.agent_id;
+    const whoChip = who && who !== 'user' ? `<span class="chip question">${esc(who)}</span>` : '';
+    const dupWarn = it.peerlink_active
+      ? `<div class="note-banner">Warning: this schedule is still active in peerlink. Pause it in peerlink first to avoid double runs.</div>`
+      : '';
+    const threadHTML = (it.thread && it.thread.length)
+      ? `<div class="stack" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border)">${it.thread.map((m) =>
+          `<div style="font-size:12.5px"><strong>${esc(m.from_name === 'user' ? 'You' : (m.from_name || who || 'Agent'))}:</strong> ${esc(m.text)}</div>`
+        ).join('')}</div>`
+      : '';
+    const askForm = who && who !== 'user'
+      ? `<form class="term-input-form" data-askform="${esc(it.id)}" style="margin-top:10px">
+          <input type="text" placeholder="Reply / ask ${esc(who)} about this…" autocomplete="off">
+          <button class="btn" type="submit">Ask</button>
+        </form>`
+      : '';
     return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}">
       <div class="card-top">
         <div class="meta">
           <span class="chip ${esc(it.kind)}">${esc(it.kind)}</span>
+          ${whoChip}
           <strong>${esc(it.title)}</strong>
           <span class="chip neutral">${esc(it.space || 'default')}</span>
           <span class="id-tag">${esc(it.id)}</span>
         </div>
       </div>
-      ${it.body ? `<div>${esc(it.body)}</div>` : ''}
+      ${dupWarn}
+      ${it.body ? `<div style="white-space:pre-wrap">${esc(it.body)}</div>` : ''}
+      ${threadHTML}
       <div class="card-actions">${opts}${fallback}</div>
+      ${askForm}
     </article>`;
   }).join('');
   root.querySelectorAll('[data-resolve]').forEach((b) => {
     b.addEventListener('click', () => resolveInbox(b.dataset.resolve, b.dataset.val));
+  });
+  root.querySelectorAll('[data-askform]').forEach((form) => {
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const inp = form.querySelector('input');
+      const txt = inp ? inp.value.trim() : '';
+      if (!txt) return;
+      inp.value = '';
+      askInbox(form.dataset.askform, txt);
+    });
   });
 }
 
@@ -793,7 +832,7 @@ async function refreshAll(isBackground = false) {
     if (banner) { banner.style.display = 'none'; banner.textContent = ''; }
     $('hubStatus').textContent = `Hub v${status.version} · Live`;
     $('hubMeta').textContent = `${status.agents} agents · ${status.inbox_open} in Inbox`;
-    renderInbox(inbox.items || []);
+    renderInbox(inbox.items || [], isBackground);
     renderDigest(digest.spaces || []);
     renderAgents(agents.agents || []);
     renderTasks(tasks.tasks || []);
