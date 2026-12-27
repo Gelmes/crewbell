@@ -324,6 +324,7 @@ function renderInbox(items, isBackground = false) {
       : '';
     const who = it.agent_name || it.agent_id;
     const whoChip = who && who !== 'user' ? `<span class="chip question">${esc(who)}</span>` : '';
+    const viaChip = it.via_peerlink ? '<span class="chip neutral">via peerlink</span>' : '';
     const dupWarn = it.peerlink_active
       ? `<div class="note-banner">Warning: this schedule is still active in peerlink. Pause it in peerlink first to avoid double runs.</div>`
       : '';
@@ -346,6 +347,7 @@ function renderInbox(items, isBackground = false) {
         <div class="meta">
           <span class="chip ${esc(it.kind)}">${esc(it.kind)}</span>
           ${whoChip}
+          ${viaChip}
           <strong>${esc(it.title)}</strong>
           <span class="chip neutral">${esc(it.space || 'default')}</span>
           <span class="id-tag">${esc(it.id)}</span>

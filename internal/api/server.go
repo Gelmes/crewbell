@@ -49,6 +49,7 @@ type Server struct {
 	pushSender    *webpush.Sender
 	webauthnMu    sync.Mutex
 	waChallenges  map[string]webAuthnChallengeEntry
+	mirrorMu      sync.Mutex
 	clientBus     *clientEventBus
 	log           *events.Logger
 	startedAt     time.Time
@@ -430,12 +431,24 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Pre-check schedule_approval guard BEFORE resolving so a blocked schedule stays open.
-	if cur, err := s.store.GetInboxItem(id); err == nil && cur.Kind == "schedule_approval" &&
-		strings.HasPrefix(strings.ToLower(strings.TrimSpace(body.Resolution)), "approve") && cur.RefID != "" {
-		if guardErr := s.checkScheduleEnableAllowed(cur.RefID); guardErr != nil {
-			s.log.Warn("schedule.enable_blocked", "schedule", cur.RefID, "error", guardErr.Error())
+	curItem, curErr := s.store.GetInboxItem(id)
+	if curErr == nil && curItem.Kind == "schedule_approval" &&
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(body.Resolution)), "approve") && curItem.RefID != "" {
+		if guardErr := s.checkScheduleEnableAllowed(curItem.RefID); guardErr != nil {
+			s.log.Warn("schedule.enable_blocked", "schedule", curItem.RefID, "error", guardErr.Error())
 			writeErr(w, http.StatusConflict, guardErr.Error())
 			return
+		}
+	}
+	mirrored := false
+	if curErr == nil && curItem.Status == "open" {
+		handled, fwErr := s.forwardMirroredResolution(r.Context(), curItem, body.Resolution)
+		if handled {
+			mirrored = true
+			if fwErr != nil {
+				writeErr(w, http.StatusBadGateway, fwErr.Error())
+				return
+			}
 		}
 	}
 	resolved, err := s.store.ResolveInboxItem(r.Context(), id, body.Resolution)
@@ -452,7 +465,7 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("inbox.resolve", "item", resolved.ID, "resolution", resolved.Resolution)
-	if resolved.Kind == "question" && resolved.AgentID != "" && resolved.AgentID != "user" {
+	if !mirrored && resolved.Kind == "question" && resolved.AgentID != "" && resolved.AgentID != "user" {
 		_, _ = s.broker.Send(r.Context(), delivery.Message{
 			FromAgentID: "user",
 			FromName:    "user",

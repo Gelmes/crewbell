@@ -523,7 +523,7 @@ func formatClientInboxItem(it store.InboxItem) map[string]any {
 	if it.DefaultAt > now {
 		defaultAfter = it.DefaultAt - now
 	}
-	return map[string]any{
+	out := map[string]any{
 		"id":            it.ID,
 		"kind":          it.Kind,
 		"agent_id":      it.AgentID,
@@ -540,6 +540,13 @@ func formatClientInboxItem(it store.InboxItem) map[string]any {
 		"created_at":    it.CreatedAt,
 		"resolved_at":   it.ResolvedAt,
 	}
+	if meta, ok := parsePeerlinkMirrorMeta(it.PayloadJSON); ok {
+		out["via_peerlink"] = true
+		if meta.PeerlinkWho != "" {
+			out["agent_name"] = meta.PeerlinkWho
+		}
+	}
+	return out
 }
 
 func isOwnerOnlyInboxKind(kind string) bool {
@@ -591,9 +598,16 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := r.PathValue("id")
-	if existing, err := s.store.GetInboxItem(id); err == nil && !isOwner && isOwnerOnlyInboxKind(existing.Kind) {
+	existing, existErr := s.store.GetInboxItem(id)
+	if existErr == nil && !isOwner && isOwnerOnlyInboxKind(existing.Kind) {
 		writeErr(w, http.StatusForbidden, "owner-only approval item cannot be resolved by a remote client")
 		return
+	}
+	if existErr == nil && existing.Status == "open" {
+		if handled, fwErr := s.forwardMirroredResolution(r.Context(), existing, body.Resolution); handled && fwErr != nil {
+			writeErr(w, http.StatusBadGateway, fwErr.Error())
+			return
+		}
 	}
 	item, err := s.store.ResolveInboxItem(r.Context(), id, strings.TrimSpace(body.Resolution))
 	if errors.Is(err, store.ErrNotFound) {

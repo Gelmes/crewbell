@@ -103,6 +103,7 @@ type enrichedInboxItem struct {
 	store.InboxItem
 	AgentName      string              `json:"agent_name,omitempty"`
 	AgentHeld      bool                `json:"agent_held,omitempty"`
+	ViaPeerlink    bool                `json:"via_peerlink,omitempty"`
 	PeerlinkActive bool                `json:"peerlink_active,omitempty"`
 	Thread         []store.MessageView `json:"thread,omitempty"`
 }
@@ -124,6 +125,12 @@ func (s *Server) enrichInboxItems(items []store.InboxItem) []enrichedInboxItem {
 			InboxItem: it,
 			AgentName: ag.CanonicalName,
 			AgentHeld: hasAg && (ag.Status == "held" || isRunningInPeerlink(ag)),
+		}
+		if meta, ok := parsePeerlinkMirrorMeta(it.PayloadJSON); ok {
+			row.ViaPeerlink = true
+			if row.AgentName == "" {
+				row.AgentName = meta.PeerlinkWho
+			}
 		}
 		if it.Kind == "schedule_approval" && it.RefID != "" {
 			row.PeerlinkActive = isActiveInPeerlinkSchedules(it.RefID)

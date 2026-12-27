@@ -173,6 +173,19 @@ func runServe(args []string) {
 		}
 	}()
 	go func() {
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		_ = handler.SyncPeerlinkMirror(ctx)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				_ = handler.SyncPeerlinkMirror(ctx)
+			}
+		}
+	}()
+	go func() {
 		<-ctx.Done()
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

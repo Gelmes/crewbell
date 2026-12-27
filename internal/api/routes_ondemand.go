@@ -66,17 +66,24 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	if !s.requireOwner(w, r) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"day_end_cutoff":  s.dayEndCutoff(),
-		"max_live_agents": s.maxLiveAgents(),
-		"runtime_models":  ondemand.LoadRuntimeModels(s.store, s.homeDir),
-		"pair_base_url":   s.configuredPairBaseURL(),
-		"client_origins":  strings.TrimSpace(s.store.GetConfig("client_origins", "")),
-		"webauthn_rp_id":  strings.TrimSpace(s.store.GetConfig("webauthn_rp_id", "")),
-		"webauthn_origin": strings.TrimSpace(s.store.GetConfig("webauthn_origin", "")),
-		"vapid_subject":   s.configuredVAPIDSubject(),
-		"app_dir":         s.configuredAppDir(),
-	})
+	writeJSON(w, http.StatusOK, s.settingsPayload())
+}
+
+func (s *Server) settingsPayload() map[string]any {
+	return map[string]any{
+		"day_end_cutoff":            s.dayEndCutoff(),
+		"max_live_agents":           s.maxLiveAgents(),
+		"runtime_models":            ondemand.LoadRuntimeModels(s.store, s.homeDir),
+		"pair_base_url":             s.configuredPairBaseURL(),
+		"client_origins":            strings.TrimSpace(s.store.GetConfig("client_origins", "")),
+		"webauthn_rp_id":            strings.TrimSpace(s.store.GetConfig("webauthn_rp_id", "")),
+		"webauthn_origin":           strings.TrimSpace(s.store.GetConfig("webauthn_origin", "")),
+		"vapid_subject":             s.configuredVAPIDSubject(),
+		"app_dir":                   s.configuredAppDir(),
+		"peerlink_mirror_enabled":   s.peerlinkMirrorEnabled(),
+		"peerlink_mirror_url":       s.peerlinkMirrorURL(),
+		"peerlink_mirror_token_set": s.peerlinkMirrorToken() != "",
+	}
 }
 
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
@@ -84,15 +91,18 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		DayEndCutoff   *string                                `json:"day_end_cutoff"`
-		MaxLiveAgents  *int                                   `json:"max_live_agents"`
-		RuntimeModels  map[string]ondemand.RuntimeModelCatalog `json:"runtime_models"`
-		PairBaseURL    *string                                `json:"pair_base_url"`
-		ClientOrigins  *string                                `json:"client_origins"`
-		WebAuthnRPID   *string                                `json:"webauthn_rp_id"`
-		WebAuthnOrigin *string                                `json:"webauthn_origin"`
-		VAPIDSubject   *string                                `json:"vapid_subject"`
-		AppDir         *string                                `json:"app_dir"`
+		DayEndCutoff          *string                                `json:"day_end_cutoff"`
+		MaxLiveAgents         *int                                   `json:"max_live_agents"`
+		RuntimeModels         map[string]ondemand.RuntimeModelCatalog `json:"runtime_models"`
+		PairBaseURL           *string                                `json:"pair_base_url"`
+		ClientOrigins         *string                                `json:"client_origins"`
+		WebAuthnRPID          *string                                `json:"webauthn_rp_id"`
+		WebAuthnOrigin        *string                                `json:"webauthn_origin"`
+		VAPIDSubject          *string                                `json:"vapid_subject"`
+		AppDir                *string                                `json:"app_dir"`
+		PeerlinkMirrorEnabled *bool                                  `json:"peerlink_mirror_enabled"`
+		PeerlinkMirrorURL     *string                                `json:"peerlink_mirror_url"`
+		PeerlinkMirrorToken   *string                                `json:"peerlink_mirror_token"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -135,17 +145,25 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if body.AppDir != nil {
 		_ = s.store.SetConfig(r.Context(), "app_dir", strings.TrimSpace(*body.AppDir))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"day_end_cutoff":  s.dayEndCutoff(),
-		"max_live_agents": s.maxLiveAgents(),
-		"runtime_models":  ondemand.LoadRuntimeModels(s.store, s.homeDir),
-		"pair_base_url":   s.configuredPairBaseURL(),
-		"client_origins":  strings.TrimSpace(s.store.GetConfig("client_origins", "")),
-		"webauthn_rp_id":  strings.TrimSpace(s.store.GetConfig("webauthn_rp_id", "")),
-		"webauthn_origin": strings.TrimSpace(s.store.GetConfig("webauthn_origin", "")),
-		"vapid_subject":   s.configuredVAPIDSubject(),
-		"app_dir":         s.configuredAppDir(),
-	})
+	if body.PeerlinkMirrorURL != nil {
+		u, err := validateLoopbackMirrorURL(*body.PeerlinkMirrorURL)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_ = s.store.SetConfig(r.Context(), "peerlink_mirror_url", u)
+	}
+	if body.PeerlinkMirrorToken != nil {
+		_ = s.store.SetConfig(r.Context(), "peerlink_mirror_token", strings.TrimSpace(*body.PeerlinkMirrorToken))
+	}
+	if body.PeerlinkMirrorEnabled != nil {
+		val := "false"
+		if *body.PeerlinkMirrorEnabled {
+			val = "true"
+		}
+		_ = s.store.SetConfig(r.Context(), "peerlink_mirror_enabled", val)
+	}
+	writeJSON(w, http.StatusOK, s.settingsPayload())
 }
 
 func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
