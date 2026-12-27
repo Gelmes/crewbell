@@ -105,9 +105,19 @@ func TestPairCORSAndRevokeActorLogging(t *testing.T) {
 		t.Fatal(err)
 	}
 	line := string(rawLog)
-	for _, want := range []string{"device.revoke", "device=" + dev.ID, "name=pc-phone-test", "actor=cli-test", "auth=hub_key", "remote=127.0.0.1:54321", "ua=crewbell-test-ua"} {
+	for _, want := range []string{"device.revoke", "device=" + dev.ID, "name=pc-phone-test", "auth=hub_key", "actor_claim=cli-test", "remote=127.0.0.1:54321", "ua=crewbell-test-ua"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("events.log missing %q in:\n%s", want, line)
 		}
+	}
+
+	// 5. client_origins_tailnet=false disables automatic same-tailnet CORS widening.
+	_ = st.SetConfig(context.Background(), "client_origins_tailnet", "false")
+	if rr := doProxied("OPTIONS", "/v1/client/register", "https://laptop.tail0000.ts.net", ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when client_origins_tailnet=false, got %d", rr.Code)
+	}
+	// Exact configured origin still works.
+	if rr := doProxied("OPTIONS", "/v1/client/register", "https://hub.tail0000.ts.net:7902", ""); rr.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for exact client_origins match, got %d", rr.Code)
 	}
 }

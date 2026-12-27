@@ -164,9 +164,18 @@ func (a *AuthGuard) isAllowedClientOrigin(orig, reqHost string) bool {
 			}
 		}
 	}
-	for _, anchor := range tailnetAnchors {
-		if sameTailnetOrigin(want, anchor) {
-			return true
+	allowTailnet := true
+	if st != nil {
+		switch strings.ToLower(strings.TrimSpace(st.GetConfig("client_origins_tailnet", ""))) {
+		case "false", "0", "off", "no":
+			allowTailnet = false
+		}
+	}
+	if allowTailnet {
+		for _, anchor := range tailnetAnchors {
+			if sameTailnetOrigin(want, anchor) {
+				return true
+			}
 		}
 	}
 	return false

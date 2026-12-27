@@ -355,15 +355,15 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 	if s.auth.IsHubKey(r) {
 		authMethod = "hub_key"
 	}
-	actor := strings.TrimSpace(r.Header.Get("X-Crewbell-Actor"))
-	if actor == "" {
-		actor = authMethod
-	}
 	ua := strings.TrimSpace(r.UserAgent())
-	if len(ua) > 120 {
-		ua = ua[:120]
+	if runes := []rune(ua); len(runes) > 120 {
+		ua = string(runes[:120])
 	}
-	s.log.Info("device.revoke", "device", id, "name", devName, "actor", actor, "auth", authMethod, "remote", r.RemoteAddr, "ua", ua)
+	kv := []any{"device", id, "name", devName, "auth", authMethod, "remote", r.RemoteAddr, "ua", ua}
+	if claim := strings.TrimSpace(r.Header.Get("X-Crewbell-Actor")); claim != "" && claim != authMethod {
+		kv = append(kv, "actor_claim", claim)
+	}
+	s.log.Info("device.revoke", kv...)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "device_id": id, "revoked": true})
 }
 
