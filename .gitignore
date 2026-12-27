@@ -18,10 +18,14 @@ web/dist/
 *.db-wal
 *.db-shm
 hub.key
+hub.lock
+hub-stderr.log
+vapid.json
 secrets.json
 events.log*
 trial/real/home/
 trial/peerlink-copy/
+trial/peerlink-copy-*/
 trial/import-check/
 .agents/
 
