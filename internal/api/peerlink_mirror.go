@@ -491,24 +491,28 @@ func (s *Server) SyncPeerlinkMirror(ctx context.Context) error {
 
 	// 2. Close mirrored items that were answered or dismissed on the peerlink side
 	//    after two consecutive misses, so a brief transient empty poll never mass-closes items.
+	//    Also skip the close pass if peerlink returned empty inbox AND empty message history
+	//    (e.g. mid-restart before state finishes loading).
 	if s.mirrorMisses == nil {
 		s.mirrorMisses = make(map[string]int)
 	}
-	for k, it := range openMirrored {
-		if _, stillOpen := live[k]; stillOpen {
+	if len(inboxResp.Items) > 0 || len(msgResp.Messages) > 0 {
+		for k, it := range openMirrored {
+			if _, stillOpen := live[k]; stillOpen {
+				delete(s.mirrorMisses, k)
+				continue
+			}
+			s.mirrorMisses[k]++
+			if s.mirrorMisses[k] < 2 {
+				continue
+			}
+			if _, err := s.store.ResolveInboxItem(ctx, it.ID, "resolved in peerlink"); err != nil && !errors.Is(err, store.ErrAlreadyResolved) {
+				s.log.Warn("peerlink.mirror_close_failed", "item", it.ID, "error", err.Error())
+				continue
+			}
 			delete(s.mirrorMisses, k)
-			continue
+			s.log.Info("peerlink.mirror_closed_from_peerlink", "item", it.ID, "key", k)
 		}
-		s.mirrorMisses[k]++
-		if s.mirrorMisses[k] < 2 {
-			continue
-		}
-		if _, err := s.store.ResolveInboxItem(ctx, it.ID, "resolved in peerlink"); err != nil && !errors.Is(err, store.ErrAlreadyResolved) {
-			s.log.Warn("peerlink.mirror_close_failed", "item", it.ID, "error", err.Error())
-			continue
-		}
-		delete(s.mirrorMisses, k)
-		s.log.Info("peerlink.mirror_closed_from_peerlink", "item", it.ID, "key", k)
 	}
 
 	return nil
