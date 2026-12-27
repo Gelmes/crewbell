@@ -83,7 +83,7 @@ func (a *AuthGuard) HubKey() string { return a.hubKey }
 // For /v1/client/*, supports CORS headers and OPTIONS preflight for localhost and configured origins.
 func (a *AuthGuard) CheckTransport(w http.ResponseWriter, r *http.Request) bool {
 	isClientAPI := strings.HasPrefix(r.URL.Path, "/v1/client/")
-	isProxyablePath := isClientAPI || r.URL.Path == "/v1/health"
+	isProxyablePath := isClientAPI || r.URL.Path == "/v1/health" || r.URL.Path == "/v1/pair"
 	isProxyableApp := a.configuredAppDir() != "" && isProxiedAppPath(r)
 	if hasProxyHeaders(r) {
 		if !(isProxyablePath || isProxyableApp) {
@@ -100,7 +100,7 @@ func (a *AuthGuard) CheckTransport(w http.ResponseWriter, r *http.Request) bool 
 	}
 	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
 		u, err := url.Parse(orig)
-		allowed := err == nil && (isLocalHost(u.Host) || ((isProxyablePath || (isProxyableApp && (r.Method == http.MethodGet || r.Method == http.MethodHead))) && a.isAllowedClientOrigin(orig)))
+		allowed := err == nil && (isLocalHost(u.Host) || ((isProxyablePath || (isProxyableApp && (r.Method == http.MethodGet || r.Method == http.MethodHead))) && a.isAllowedClientOrigin(orig, r.Host)))
 		if !allowed {
 			writeErr(w, http.StatusForbidden, "cross-origin request refused")
 			return false
@@ -127,12 +127,13 @@ func (a *AuthGuard) CheckTransport(w http.ResponseWriter, r *http.Request) bool 
 	return true
 }
 
-func (a *AuthGuard) isAllowedClientOrigin(orig string) bool {
+func (a *AuthGuard) isAllowedClientOrigin(orig, reqHost string) bool {
 	want := strings.TrimRight(strings.TrimSpace(orig), "/")
 	if want == "" {
 		return false
 	}
 	sources := []string{os.Getenv("CREWBELL_CLIENT_ORIGINS")}
+	tailnetAnchors := []string{reqHost, os.Getenv("CREWBELL_PUBLIC_URL")}
 	a.mu.Lock()
 	st := a.store
 	a.mu.Unlock()
@@ -140,6 +141,7 @@ func (a *AuthGuard) isAllowedClientOrigin(orig string) bool {
 		sources = append(sources, st.GetConfig("client_origins", ""))
 		if pub := strings.TrimSpace(st.GetConfig("pair_base_url", "")); pub != "" {
 			sources = append(sources, pub)
+			tailnetAnchors = append(tailnetAnchors, pub)
 		}
 		if waOrig := strings.TrimSpace(st.GetConfig("webauthn_origin", "")); waOrig != "" {
 			sources = append(sources, waOrig)
@@ -162,7 +164,51 @@ func (a *AuthGuard) isAllowedClientOrigin(orig string) bool {
 			}
 		}
 	}
+	for _, anchor := range tailnetAnchors {
+		if sameTailnetOrigin(want, anchor) {
+			return true
+		}
+	}
 	return false
+}
+
+func tailnetSuffix(hostOrURL string) string {
+	s := strings.TrimSpace(hostOrURL)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		s = u.Hostname()
+	} else if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	}
+	s = strings.Trim(strings.ToLower(s), "[].")
+	labels := strings.Split(s, ".")
+	if len(labels) < 4 || labels[len(labels)-2] != "ts" || labels[len(labels)-1] != "net" {
+		return ""
+	}
+	return "." + strings.Join(labels[len(labels)-3:], ".")
+}
+
+func sameTailnetOrigin(orig, hostOrURL string) bool {
+	suffix := tailnetSuffix(hostOrURL)
+	if suffix == "" {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(orig))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.Trim(strings.ToLower(u.Hostname()), "[].")
+	if !strings.HasSuffix(host, suffix) {
+		return false
+	}
+	node := strings.TrimSuffix(host, suffix)
+	return node != "" && !strings.Contains(node, ".")
 }
 
 func (a *AuthGuard) IsHubKey(r *http.Request) bool {

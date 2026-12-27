@@ -170,6 +170,8 @@ func (s *Server) routesClient() {
 	s.mux.HandleFunc("GET /v1/devices", s.handleListDevices)
 	s.mux.HandleFunc("PATCH /v1/devices/{id}", s.handlePatchDevice)
 	s.mux.HandleFunc("POST /v1/devices/{id}/revoke", s.handleRevokeDevice)
+	s.mux.HandleFunc("GET /v1/pair", s.handlePairUnsupported)
+	s.mux.HandleFunc("POST /v1/pair", s.handlePairUnsupported)
 
 	// Client auth & identity (/v1/client/*)
 	s.mux.HandleFunc("POST /v1/client/register", s.handleClientRegister)
@@ -328,11 +330,19 @@ func (s *Server) handlePatchDevice(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dev)
 }
 
+func (s *Server) handlePairUnsupported(w http.ResponseWriter, r *http.Request) {
+	writeErr(w, http.StatusBadRequest, "use a pair link from Devices › Pair a phone")
+}
+
 func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 	if !s.requireOwner(w, r) {
 		return
 	}
 	id := r.PathValue("id")
+	devName := ""
+	if dev, err := s.store.GetDevice(id); err == nil {
+		devName = dev.Name
+	}
 	if err := s.store.RevokeDevice(r.Context(), id); errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "device not found")
 		return
@@ -341,7 +351,19 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.clientBus.DisconnectDevice(id)
-	s.log.Info("device.revoke", "device", id)
+	authMethod := "owner_session"
+	if s.auth.IsHubKey(r) {
+		authMethod = "hub_key"
+	}
+	actor := strings.TrimSpace(r.Header.Get("X-Crewbell-Actor"))
+	if actor == "" {
+		actor = authMethod
+	}
+	ua := strings.TrimSpace(r.UserAgent())
+	if len(ua) > 120 {
+		ua = ua[:120]
+	}
+	s.log.Info("device.revoke", "device", id, "name", devName, "actor", actor, "auth", authMethod, "remote", r.RemoteAddr, "ua", ua)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "device_id": id, "revoked": true})
 }
 
@@ -364,6 +386,10 @@ func (s *Server) handleClientRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		code := strings.ToUpper(strings.TrimSpace(body.Code))
+		if code == "" {
+			writeErr(w, http.StatusBadRequest, "use a pair link from Devices › Pair a phone")
+			return
+		}
 		s.pairMu.Lock()
 		entry, ok := s.pairCodes[code]
 		if ok {
