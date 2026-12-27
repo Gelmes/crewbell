@@ -50,6 +50,7 @@ type Server struct {
 	webauthnMu    sync.Mutex
 	waChallenges  map[string]webAuthnChallengeEntry
 	mirrorMu      sync.Mutex
+	mirrorMisses  map[string]int
 	clientBus     *clientEventBus
 	log           *events.Logger
 	startedAt     time.Time

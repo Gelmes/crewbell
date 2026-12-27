@@ -489,15 +489,25 @@ func (s *Server) SyncPeerlinkMirror(ctx context.Context) error {
 		s.log.Info("peerlink.mirror_created", "item", item.ID, "peerlink_kind", c.Kind, "peerlink_id", c.ID, "who", c.Who)
 	}
 
-	// 2. Close mirrored items that were answered or dismissed on the peerlink side.
+	// 2. Close mirrored items that were answered or dismissed on the peerlink side
+	//    after two consecutive misses, so a brief transient empty poll never mass-closes items.
+	if s.mirrorMisses == nil {
+		s.mirrorMisses = make(map[string]int)
+	}
 	for k, it := range openMirrored {
 		if _, stillOpen := live[k]; stillOpen {
+			delete(s.mirrorMisses, k)
+			continue
+		}
+		s.mirrorMisses[k]++
+		if s.mirrorMisses[k] < 2 {
 			continue
 		}
 		if _, err := s.store.ResolveInboxItem(ctx, it.ID, "resolved in peerlink"); err != nil && !errors.Is(err, store.ErrAlreadyResolved) {
 			s.log.Warn("peerlink.mirror_close_failed", "item", it.ID, "error", err.Error())
 			continue
 		}
+		delete(s.mirrorMisses, k)
 		s.log.Info("peerlink.mirror_closed_from_peerlink", "item", it.ID, "key", k)
 	}
 
@@ -572,5 +582,5 @@ func (s *Server) forwardMirroredResolution(ctx context.Context, it store.InboxIt
 		s.log.Info("peerlink.mirror_already_resolved", "item", it.ID, "peerlink_kind", meta.PeerlinkKind, "peerlink_id", meta.PeerlinkID, "status", status)
 		return true, nil
 	}
-	return true, fmt.Errorf("peerlink rejected reply (%d): %s", status, body)
+	return true, fmt.Errorf("peerlink rejected reply (%d): %s", status, truncateRunes(body, 240))
 }

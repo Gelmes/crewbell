@@ -182,7 +182,12 @@ func TestPeerlinkInboxMirrorEndToEnd(t *testing.T) {
 		t.Fatalf("expected still 3 open items after second sync, got %d", len(list))
 	}
 
-	// 5. Answering the dummy question in Crewbell forwards to peerlink and NEVER wakes the held Crewbell agent.
+	// 5. Asking on a mirrored item returns 409 Conflict (never sends to held Crewbell copy).
+	if rr := doOwner("POST", "/v1/inbox/"+byKind["question"]+"/ask", `{"text":"clarify?"}`); rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for ask on mirrored item, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Answering the dummy question in Crewbell forwards to peerlink and NEVER wakes the held Crewbell agent.
 	if rr := doOwner("POST", "/v1/inbox/"+byKind["question"]+"/resolve", `{"resolution":"Deploy it"}`); rr.Code != http.StatusOK {
 		t.Fatalf("resolve mirrored question failed: %d %s", rr.Code, rr.Body.String())
 	}
@@ -201,15 +206,21 @@ func TestPeerlinkInboxMirrorEndToEnd(t *testing.T) {
 		t.Fatalf("expected 2 forwarded calls to peerlink (question reply + fyi dismiss), got %d: %+v", gotCalls, plCalls)
 	}
 
-	// 6. First-answer-wins: answering/closing task t901 on peerlink closes Crewbell's mirrored item on next sync.
+	// 6. First-answer-wins: requires two consecutive misses before closing, so a transient empty poll never mass-closes.
 	plMu.Lock()
 	plInboxItems = nil
 	plMu.Unlock()
 	if err := srv.SyncPeerlinkMirror(context.Background()); err != nil {
-		t.Fatalf("sync 3 failed: %v", err)
+		t.Fatalf("sync 3 (1st miss) failed: %v", err)
+	}
+	if list, _ := st.ListInbox("open"); len(list) != 1 {
+		t.Fatalf("expected task still open after 1st miss, got %d", len(list))
+	}
+	if err := srv.SyncPeerlinkMirror(context.Background()); err != nil {
+		t.Fatalf("sync 4 (2nd miss) failed: %v", err)
 	}
 	if list, _ := st.ListInbox("open"); len(list) != 0 {
-		t.Fatalf("expected 0 open items after peerlink closed t901, got %d", len(list))
+		t.Fatalf("expected 0 open items after 2nd consecutive miss, got %d", len(list))
 	}
 	closedTask, _ := st.GetInboxItem(byKind["task"])
 	if closedTask.Status != "resolved" || closedTask.Resolution != "resolved in peerlink" {

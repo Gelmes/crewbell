@@ -336,7 +336,7 @@ function renderInbox(items, isBackground = false) {
           `<div style="font-size:12.5px"><strong>${esc(m.from_name === 'user' ? 'You' : (m.from_name || who || 'Agent'))}:</strong> ${esc(m.text)}</div>`
         ).join('')}</div>`
       : '';
-    const askForm = who && who !== 'user'
+    const askForm = who && who !== 'user' && !it.via_peerlink
       ? `<form class="term-input-form" data-askform="${esc(it.id)}" style="margin-top:10px">
           <input type="text" placeholder="Reply / ask ${esc(who)} about this…" autocomplete="off">
           <button class="btn" type="submit">Ask</button>

@@ -57,6 +57,10 @@ func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request, asker string
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if isPeerlinkMirrored(it) {
+		writeErr(w, http.StatusConflict, "mirrored peerlink items cannot use Crewbell ask; answer or reply in peerlink")
+		return
+	}
 	target := strings.TrimSpace(it.AgentID)
 	if target == "" || target == "user" {
 		writeErr(w, http.StatusBadRequest, "inbox item has no requesting agent to ask")
