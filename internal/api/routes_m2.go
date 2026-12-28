@@ -149,10 +149,21 @@ func (s *Server) handleRetire(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
-	var msg delivery.Message
-	if err := readJSON(r, &msg); err != nil {
+	var body struct {
+		delivery.Message
+		Wake *bool `json:"wake"`
+	}
+	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	msg := body.Message
+	if body.Wake != nil {
+		msg.Wake = *body.Wake
+	} else {
+		// Match MCP send_message: direct messages/tasks wake sleeping non-held agents by default;
+		// announcements default to wake=false unless explicitly requested.
+		msg.Wake = !strings.EqualFold(strings.TrimSpace(msg.Kind), "announcement")
 	}
 	if strings.TrimSpace(msg.Text) == "" {
 		writeErr(w, http.StatusBadRequest, "text is required")

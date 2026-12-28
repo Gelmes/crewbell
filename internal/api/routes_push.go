@@ -276,7 +276,7 @@ func (s *Server) handlePushKeyApprovalResolved(ctx context.Context, resolved sto
 
 func isAlertableInboxKind(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "question", "task", "approval", "workflow_gate", "workflow_proposal", "schedule_approval", "permission", "spawn":
+	case "question", "task", "fyi", "approval", "workflow_gate", "workflow_proposal", "schedule_approval", "permission", "spawn":
 		return true
 	default:
 		return false

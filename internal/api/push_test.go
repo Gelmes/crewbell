@@ -167,13 +167,30 @@ func TestWebPushKeyApprovalAlertCloseAndPrune(t *testing.T) {
 	waitForCount(2)
 
 	// 6. Push service returning 410 Gone prunes the dead subscription from the device
+	// Plain FYI messages to the owner also trigger a normal Web Push alert (and close on dismiss).
+	fyiItem, err := st.CreateInboxItem(context.Background(), store.InboxItem{
+		Kind:  "fyi",
+		Space: "cave",
+		Title: "Build finished",
+		Body:  "All checks passed.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForCount(3)
+	if _, err := st.ResolveInboxItem(context.Background(), fyiItem.ID, "Dismissed"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCount(4)
+
+	// 4. Simulate 410 Gone from push service -> subscription is automatically pruned.
 	pushStatus.Store(http.StatusGone)
 	_, _ = st.CreateInboxItem(context.Background(), store.InboxItem{
 		Kind:  "permission",
 		Space: "cave",
 		Title: "Run git status?",
 	})
-	waitForCount(3)
+	waitForCount(5)
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
