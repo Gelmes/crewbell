@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/crewbell/crewbell/internal/delivery"
+	"github.com/crewbell/crewbell/internal/embed"
 	"github.com/crewbell/crewbell/internal/events"
 	"github.com/crewbell/crewbell/internal/identity"
 	"github.com/crewbell/crewbell/internal/launcher"
@@ -51,6 +52,8 @@ type Server struct {
 	waChallenges  map[string]webAuthnChallengeEntry
 	mirrorMu      sync.Mutex
 	mirrorMisses  map[string]int
+	embedMu       sync.Mutex
+	embedder      embed.Embedder
 	clientBus     *clientEventBus
 	log           *events.Logger
 	startedAt     time.Time

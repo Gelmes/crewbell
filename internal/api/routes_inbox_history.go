@@ -48,7 +48,7 @@ func (s *Server) handleSearchInbox(w http.ResponseWriter, r *http.Request) {
 		tab = "open"
 	}
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	hits, err := s.store.SearchInbox(store.InboxSearchFilter{
+	hits, embedModel, err := s.hybridSearchInbox(r.Context(), store.InboxSearchFilter{
 		Tab:      tab,
 		Query:    q.Get("q"),
 		AgentID:  q.Get("agent"),
@@ -78,10 +78,20 @@ func (s *Server) handleSearchInbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	counts, _ := s.store.InboxTabCounts()
+	mode := "list"
+	if strings.TrimSpace(q.Get("q")) != "" {
+		if embedModel != "" {
+			mode = "hybrid"
+		} else {
+			mode = "fts5"
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tab":    tab,
-		"query":  strings.TrimSpace(q.Get("q")),
-		"counts": counts,
-		"items":  out,
+		"tab":         tab,
+		"query":       strings.TrimSpace(q.Get("q")),
+		"mode":        mode,
+		"embed_model": embedModel,
+		"counts":      counts,
+		"items":       out,
 	})
 }

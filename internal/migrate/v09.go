@@ -26,7 +26,8 @@ type Report struct {
 	Schedules       int              `json:"schedules"`
 	SchedulesActive int              `json:"schedules_active"`
 	SchedulesDone   int              `json:"schedules_done"`
-	OpenInboxItems  int              `json:"open_inbox_items"`
+	OpenInboxItems       int              `json:"open_inbox_items"`
+	ResolvedInboxHistory int              `json:"resolved_inbox_history,omitempty"`
 	Counters        map[string]int64 `json:"counters,omitempty"`
 	ResumableID       int              `json:"resumable_conversation_ids"`
 	SkippedOnline     int              `json:"skipped_online_agents,omitempty"`
@@ -176,20 +177,29 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 	mergedMsgs, maxMsgNum := readLegacyMessages(srcDir)
 
 	repliedTo := map[string]bool{}
+	replyMsgByTarget := map[string]legacyMessage{}
 	for _, m := range mergedMsgs {
-		if strings.TrimSpace(m.ReplyTo) != "" {
-			repliedTo[strings.TrimSpace(m.ReplyTo)] = true
+		if rt := strings.TrimSpace(m.ReplyTo); rt != "" {
+			repliedTo[rt] = true
+			if _, exists := replyMsgByTarget[rt]; !exists {
+				replyMsgByTarget[rt] = m
+			}
 		}
 	}
 	var openInboxMsgs []legacyMessage
+	var closedInboxMsgs []legacyMessage
 	for _, m := range mergedMsgs {
 		isUser := strings.EqualFold(m.To, "user") || strings.EqualFold(m.ToKind, "user")
 		closed := m.Handled || m.InboxDone || m.DefaultDone || repliedTo[m.ID] ||
 			strings.EqualFold(m.Status, "closed") ||
 			strings.EqualFold(m.Status, "handled") ||
 			strings.EqualFold(m.Status, "resolved")
-		if isUser && !closed && strings.TrimSpace(m.Text) != "" {
-			openInboxMsgs = append(openInboxMsgs, m)
+		if isUser && strings.TrimSpace(m.Text) != "" {
+			if closed {
+				closedInboxMsgs = append(closedInboxMsgs, m)
+			} else {
+				openInboxMsgs = append(openInboxMsgs, m)
+			}
 		}
 	}
 
@@ -265,6 +275,7 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 	rep.Rules = len(rulesList)
 	rep.Schedules = len(schedulesList)
 	rep.OpenInboxItems = len(openInboxMsgs)
+	rep.ResolvedInboxHistory = len(closedInboxMsgs)
 	rep.Counters = counters
 
 	// Pick the most-recently-seen record per (space, lower(name)) as the live (held) resumable agent;
@@ -619,6 +630,73 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 			DefaultValue: nonEmpty(m.DefaultValue, m.Default),
 			DefaultAt:    int64(m.DefaultAt),
 			CreatedAt:    tsOr(m.Ts, now),
+		})
+		if err != nil {
+			return rep, err
+		}
+		if ref != "" {
+			seenRef[ref] = true
+		}
+	}
+
+	// Resolved / dismissed peerlink Inbox history (idempotent by ref_id) so past decisions are searchable.
+	for _, m := range closedInboxMsgs {
+		ref := nonEmpty(m.ID, m.TaskID)
+		if ref != "" && seenRef[ref] {
+			continue
+		}
+		title := firstLine(m.Text, 120)
+		taskRef := nonEmpty(m.TaskID, m.Task)
+		payload, _ := json.Marshal(map[string]any{
+			"legacy_msg_id":    m.ID,
+			"task_id":          taskRef,
+			"from_name":        m.FromName,
+			"imported_history": true,
+		})
+		itemKind := "fyi"
+		if strings.EqualFold(m.Kind, "task") {
+			itemKind = "task"
+		} else if m.ExpectsReply || len(m.Options) > 0 {
+			itemKind = "question"
+		}
+		createdAt := tsOr(m.Ts, now)
+		resolvedAt := createdAt
+		resolution := "dismissed"
+		status := "dismissed"
+		if repMsg, ok := replyMsgByTarget[m.ID]; ok && strings.TrimSpace(repMsg.Text) != "" {
+			resolution = strings.TrimSpace(repMsg.Text)
+			resolvedAt = tsOr(repMsg.Ts, createdAt)
+			status = "resolved"
+		} else if m.DefaultDone && nonEmpty(m.DefaultValue, m.Default) != "" {
+			resolution = nonEmpty(m.DefaultValue, m.Default)
+			status = "resolved"
+		} else if itemKind == "question" || itemKind == "task" {
+			status = "resolved"
+		}
+		agentID := nonEmpty(m.FromAgent, m.From)
+		if mapped, ok := nameToID[strings.ToLower(strings.TrimSpace(m.FromName))]; ok && mapped != "" {
+			agentID = mapped
+		}
+		defVal := nonEmpty(m.DefaultValue, m.Default)
+		defAt := int64(m.DefaultAt)
+		if defVal != "" && (defAt == 0 || defAt-createdAt < store.MinDefaultDelaySeconds) {
+			defAt = createdAt + store.MinDefaultDelaySeconds
+		}
+		_, err := st.CreateInboxItem(ctx, store.InboxItem{
+			Kind:         itemKind,
+			AgentID:      agentID,
+			Space:        nonEmpty(m.Space, nonEmpty(m.FromSpace, "default")),
+			RefID:        ref,
+			Title:        title,
+			Body:         m.Text,
+			PayloadJSON:  string(payload),
+			Options:      m.Options,
+			DefaultValue: defVal,
+			DefaultAt:    defAt,
+			Status:       status,
+			Resolution:   resolution,
+			CreatedAt:    createdAt,
+			ResolvedAt:   resolvedAt,
 		})
 		if err != nil {
 			return rep, err

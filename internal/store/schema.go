@@ -298,3 +298,14 @@ CREATE TRIGGER IF NOT EXISTS trg_inbox_fts_au AFTER UPDATE ON inbox_items BEGIN
 END;
 INSERT INTO inbox_fts(inbox_fts) VALUES('rebuild');
 `
+
+const schemaV10 = `
+CREATE TABLE IF NOT EXISTS inbox_embeddings (
+	item_id TEXT PRIMARY KEY,
+	model TEXT NOT NULL,
+	dim INTEGER NOT NULL,
+	vec BLOB NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_embeddings_model ON inbox_embeddings(model);
+`

@@ -186,6 +186,19 @@ func runServe(args []string) {
 		}
 	}()
 	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		_, _ = handler.EnsureInboxEmbeddings(ctx, 100)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				_, _ = handler.EnsureInboxEmbeddings(ctx, 100)
+			}
+		}
+	}()
+	go func() {
 		<-ctx.Done()
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

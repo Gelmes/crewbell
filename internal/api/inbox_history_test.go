@@ -11,9 +11,26 @@ import (
 	"time"
 
 	"github.com/crewbell/crewbell/internal/api"
+	"github.com/crewbell/crewbell/internal/embed"
 	"github.com/crewbell/crewbell/internal/events"
 	"github.com/crewbell/crewbell/internal/store"
 )
+
+type stubSemanticEmbedder struct{}
+
+func (stubSemanticEmbedder) Name() string { return "stub-semantic" }
+func (stubSemanticEmbedder) Embed(_ context.Context, text string) ([]float32, error) {
+	low := strings.ToLower(text)
+	// Map deployment/hosting concepts to axis 0 and logging/retention to axis 1.
+	v := []float32{0.01, 0.01, 0.01}
+	if strings.Contains(low, "railway") || strings.Contains(low, "deploy") || strings.Contains(low, "production") || strings.Contains(low, "hosting") {
+		v[0] = 1.0
+	}
+	if strings.Contains(low, "archive") || strings.Contains(low, "log") || strings.Contains(low, "retention") {
+		v[1] = 1.0
+	}
+	return embed.Normalize(v), nil
+}
 
 func TestInboxHistoryFTS5AndSearchDecisions(t *testing.T) {
 	st, err := store.Open(":memory:")
@@ -23,6 +40,7 @@ func TestInboxHistoryFTS5AndSearchDecisions(t *testing.T) {
 	defer st.Close()
 	log, _ := events.Open("")
 	srv := api.New(st, log)
+	srv.SetEmbedder(stubSemanticEmbedder{})
 	ownerKey := srv.HubKey()
 	ctx := context.Background()
 
@@ -134,5 +152,23 @@ func TestInboxHistoryFTS5AndSearchDecisions(t *testing.T) {
 	srv.ServeHTTP(rrMCP, req)
 	if rrMCP.Code != http.StatusOK || !strings.Contains(rrMCP.Body.String(), "Deploy it") {
 		t.Fatalf("MCP search_decisions failed: %d %s", rrMCP.Code, rrMCP.Body.String())
+	}
+
+	// Verify semantic/hybrid search finds "Deploy Vitalgather metrics to Railway?" via conceptual query "hosting production"
+	// even with zero exact keyword overlap in FTS5.
+	rrSem := do("/v1/inbox/search?tab=decisions&q=hosting%20production")
+	if rrSem.Code != http.StatusOK {
+		t.Fatalf("semantic search failed: %d %s", rrSem.Code, rrSem.Body.String())
+	}
+	var semResp struct {
+		Mode       string `json:"mode"`
+		EmbedModel string `json:"embed_model"`
+		Items      []struct {
+			ID string `json:"id"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(rrSem.Body.Bytes(), &semResp)
+	if semResp.Mode != "hybrid" || semResp.EmbedModel != "stub-semantic" || len(semResp.Items) == 0 || semResp.Items[0].ID != q1.ID {
+		t.Fatalf("expected hybrid semantic hit %s for 'hosting production', got %+v", q1.ID, semResp)
 	}
 }
