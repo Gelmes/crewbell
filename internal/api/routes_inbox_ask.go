@@ -106,6 +106,7 @@ func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request, asker string
 type enrichedInboxItem struct {
 	store.InboxItem
 	AgentName      string              `json:"agent_name,omitempty"`
+	AgentAvatarURL string              `json:"agent_avatar_url,omitempty"`
 	AgentHeld      bool                `json:"agent_held,omitempty"`
 	ViaPeerlink    bool                `json:"via_peerlink,omitempty"`
 	PeerlinkActive bool                `json:"peerlink_active,omitempty"`
@@ -117,23 +118,35 @@ func (s *Server) enrichInboxItems(items []store.InboxItem) []enrichedInboxItem {
 		return []enrichedInboxItem{}
 	}
 	agentByID := map[string]store.Agent{}
+	agentBySlug := map[string]store.Agent{}
 	if agents, err := s.store.ListAgents(""); err == nil {
 		for _, a := range agents {
 			agentByID[a.ID] = a
+			if sl := store.AgentSlug(a.CanonicalName); sl != "" {
+				if _, exists := agentBySlug[sl]; !exists {
+					agentBySlug[sl] = a
+				}
+			}
 		}
 	}
 	out := make([]enrichedInboxItem, 0, len(items))
 	for _, it := range items {
 		ag, hasAg := agentByID[it.AgentID]
 		row := enrichedInboxItem{
-			InboxItem: it,
-			AgentName: ag.CanonicalName,
-			AgentHeld: hasAg && (ag.Status == "held" || isRunningInPeerlink(ag)),
+			InboxItem:      it,
+			AgentName:      ag.CanonicalName,
+			AgentAvatarURL: ag.AvatarURL,
+			AgentHeld:      hasAg && (ag.Status == "held" || isRunningInPeerlink(ag)),
 		}
 		if meta, ok := parsePeerlinkMirrorMeta(it.PayloadJSON); ok {
 			row.ViaPeerlink = true
 			if row.AgentName == "" {
 				row.AgentName = meta.PeerlinkWho
+			}
+		}
+		if row.AgentAvatarURL == "" && row.AgentName != "" {
+			if bySlug, ok := agentBySlug[store.AgentSlug(row.AgentName)]; ok && bySlug.AvatarURL != "" {
+				row.AgentAvatarURL = bySlug.AvatarURL
 			}
 		}
 		if it.Kind == "schedule_approval" && it.RefID != "" {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -182,10 +183,26 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 		Model              *string `json:"model"`
 		Effort             *string `json:"effort"`
 		PermissionMode     *string `json:"permission_mode"`
+		Avatar             *string `json:"avatar"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
+	if err := dec.Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	var avatarBytes []byte
+	clearAvatar := false
+	if body.Avatar != nil {
+		if strings.TrimSpace(*body.Avatar) == "" {
+			clearAvatar = true
+		} else {
+			var err error
+			avatarBytes, _, err = store.DecodeAvatarInput(*body.Avatar)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 	}
 	if body.RunStyle != nil && !ondemand.ValidRunStyle(*body.RunStyle) {
 		writeErr(w, http.StatusBadRequest, "invalid run_style (workday|always-on|wake-on-message|scheduled|one-shot)")
@@ -269,6 +286,21 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if clearAvatar {
+		if delErr := s.store.DeleteAgentAvatar(r.Context(), id); delErr != nil {
+			writeErr(w, http.StatusInternalServerError, delErr.Error())
+			return
+		}
+		updated.AvatarHash = ""
+		updated.AvatarURL = ""
+	} else if len(avatarBytes) > 0 {
+		withAv, avErr := s.store.SetAgentAvatar(r.Context(), id, avatarBytes)
+		if avErr != nil {
+			writeErr(w, http.StatusInternalServerError, avErr.Error())
+			return
+		}
+		updated = withAv
 	}
 	if permChanged {
 		s.log.Info("agent.permission_mode", "agent", updated.ID, "name", updated.CanonicalName, "from", oldPerm, "to", updated.PermissionMode, "actor", "owner")

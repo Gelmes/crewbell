@@ -152,6 +152,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routesInboxAsk()
 	s.routesInboxHistory()
 	s.routesSchedules()
+	s.routesAvatars()
 	return s
 }
 
@@ -304,14 +305,28 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	if !s.requireOwner(w, r) {
 		return
 	}
-	var a store.Agent
-	if err := readJSON(r, &a); err != nil {
+	var body struct {
+		store.Agent
+		Avatar string `json:"avatar"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
+	if err := dec.Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	a := body.Agent
 	if strings.TrimSpace(a.CanonicalName) == "" {
 		writeErr(w, http.StatusBadRequest, "canonical_name is required")
 		return
+	}
+	var avatarBytes []byte
+	if strings.TrimSpace(body.Avatar) != "" {
+		var err error
+		avatarBytes, _, err = store.DecodeAvatarInput(body.Avatar)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	pm := strings.ToLower(strings.TrimSpace(a.PermissionMode))
 	if pm == "" {
@@ -330,6 +345,11 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if len(avatarBytes) > 0 {
+		if withAv, avErr := s.store.SetAgentAvatar(r.Context(), created.ID, avatarBytes); avErr == nil {
+			created = withAv
+		}
 	}
 	s.log.Info("agent.create", "agent", created.ID, "name", created.CanonicalName, "space", created.Space)
 	if created.PermissionMode == "full_auto" {

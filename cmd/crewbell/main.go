@@ -62,6 +62,8 @@ func main() {
 		runAutostart(args)
 	case "import":
 		runImport(args)
+	case "import-avatars":
+		runImportAvatars(args)
 	case "exec":
 		runExec(args)
 	case "hook":
@@ -73,7 +75,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|supervise|open|web|pair|stop|restart|autostart|import|mcp|exec|hook|status|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|supervise|open|web|pair|stop|restart|autostart|import|import-avatars|mcp|exec|hook|status|version> [flags]")
 }
 
 func defaultHome() string {
@@ -525,6 +527,34 @@ func runImport(args []string) {
 	rep, err := migrate.ImportV09(context.Background(), *from, st, *dryRun)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crewbell import: %v\n", err)
+		os.Exit(1)
+	}
+	b, _ := json.MarshalIndent(rep, "", "  ")
+	fmt.Println(string(b))
+}
+
+func runImportAvatars(args []string) {
+	fs := flag.NewFlagSet("import-avatars", flag.ExitOnError)
+	from := fs.String("from", "", "directory containing <slug>.png agent avatar images")
+	home := fs.String("home", defaultHome(), "target Crewbell data directory")
+	overwrite := fs.Bool("overwrite", false, "overwrite avatars that are already set")
+	dryRun := fs.Bool("dry-run", false, "preview matches without writing to the database")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*from) == "" {
+		fmt.Fprintln(os.Stderr, "crewbell import-avatars: --from <dir> is required")
+		os.Exit(2)
+	}
+	st, err := store.Open(filepath.Join(*home, "crewbell.db"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell import-avatars: open store: %v\n", err)
+		os.Exit(1)
+	}
+	defer st.Close()
+
+	rep, err := st.ImportAvatarsFromDir(context.Background(), *from, *overwrite, *dryRun)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell import-avatars: %v\n", err)
 		os.Exit(1)
 	}
 	b, _ := json.MarshalIndent(rep, "", "  ")

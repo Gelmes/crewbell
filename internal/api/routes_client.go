@@ -635,6 +635,11 @@ func (s *Server) handleClientAgents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range list {
+		if list[i].AvatarHash != "" {
+			list[i].AvatarURL = store.ClientAvatarURL(list[i].ID, list[i].AvatarHash)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"agents": nonNil(list)})
 }
 

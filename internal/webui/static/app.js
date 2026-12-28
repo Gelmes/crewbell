@@ -9,6 +9,114 @@ function fmtTok(n) {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
 }
 
+// Agent avatar helpers (image with deterministic initials + colour fallback)
+const AVATAR_PALETTE = [
+  '#c84b24', '#0369a1', '#15803d', '#6d28d9',
+  '#b45309', '#0f766e', '#4338ca', '#be185d',
+  '#1d4ed8', '#166534', '#9a3412', '#7e22ce',
+];
+let agentAvatarById = {};
+let agentAvatarBySlug = {};
+
+function agentSlug(name) {
+  return String(name ?? '').trim().toLowerCase().replace(/\s+/g, '-');
+}
+
+function updateAgentAvatarIndex(agents) {
+  const byId = {};
+  const bySlug = {};
+  for (const a of (agents || [])) {
+    if (!a || !a.avatar_url) continue;
+    byId[a.id] = a.avatar_url;
+    const sl = agentSlug(a.canonical_name);
+    if (sl && !bySlug[sl]) bySlug[sl] = a.avatar_url;
+  }
+  agentAvatarById = byId;
+  agentAvatarBySlug = bySlug;
+}
+
+function avatarInitials(name) {
+  const clean = String(name ?? '').trim();
+  if (!clean) return '?';
+  if (clean.toLowerCase() === 'user' || clean.toLowerCase() === 'you') return 'U';
+  const parts = clean.split(/[\s\-_]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return (parts[0][0] + parts[1][0]).toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase();
+}
+
+function avatarColor(seed) {
+  const s = String(seed ?? '').trim().toLowerCase();
+  if (!s || s === 'user' || s === 'you') return '#4b5563';
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return AVATAR_PALETTE[(h >>> 0) % AVATAR_PALETTE.length];
+}
+
+function resolveAvatarUrl(agentId, name, explicitUrl) {
+  if (explicitUrl) return explicitUrl;
+  if (agentId && agentAvatarById[agentId]) return agentAvatarById[agentId];
+  const sl = agentSlug(name);
+  if (sl && agentAvatarBySlug[sl]) return agentAvatarBySlug[sl];
+  return '';
+}
+
+function avatarHTML({ name, agentId, avatarUrl, size = 'md', editable = false }) {
+  const label = name || agentId || 'Agent';
+  const url = resolveAvatarUrl(agentId, name, avatarUrl);
+  const bg = avatarColor(name || agentId);
+  const init = avatarInitials(label);
+  const img = url ? `<img src="${esc(url)}" alt="${esc(label)}" loading="lazy" onerror="this.remove()">` : '';
+  const inner = `<span class="avatar avatar-${esc(size)}" style="background:${bg}" title="${esc(label)}"><span>${esc(init)}</span>${img}</span>`;
+  if (!editable || !agentId) return inner;
+  return `<button type="button" class="avatar-btn" data-upload-avatar="${esc(agentId)}" data-avatar-name="${esc(label)}" title="Upload profile picture for ${esc(label)}">${inner}<span class="avatar-overlay">Edit</span></button>`;
+}
+
+let avatarFileInput = null;
+let avatarUploadTarget = null;
+function triggerAvatarUpload(agentId, name) {
+  if (!avatarFileInput) {
+    avatarFileInput = document.createElement('input');
+    avatarFileInput.type = 'file';
+    avatarFileInput.accept = 'image/png,image/jpeg,image/webp,image/gif';
+    avatarFileInput.style.display = 'none';
+    document.body.appendChild(avatarFileInput);
+    avatarFileInput.addEventListener('change', () => {
+      const file = avatarFileInput.files && avatarFileInput.files[0];
+      avatarFileInput.value = '';
+      if (!file || !avatarUploadTarget) return;
+      if (file.size > 2 * 1024 * 1024) {
+        showToast('Avatar image must be 2 MB or smaller');
+        return;
+      }
+      const target = avatarUploadTarget;
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          await api('PUT', `/v1/agents/${encodeURIComponent(target.id)}/avatar`, { data: String(reader.result || '') });
+          showToast(`Updated avatar for ${target.name || target.id}`);
+          refreshAll(false);
+        } catch (e) { showToast(e.message); }
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+  avatarUploadTarget = { id: agentId, name };
+  avatarFileInput.click();
+}
+
+async function deleteAgentAvatar(agentId, name) {
+  try {
+    await api('DELETE', `/v1/agents/${encodeURIComponent(agentId)}/avatar`);
+    showToast(`Removed avatar for ${name || agentId}`);
+    refreshAll(false);
+  } catch (e) { showToast(e.message); }
+}
+
 let toastTimer;
 function showToast(msg) {
   const el = $('toast');
@@ -347,9 +455,17 @@ function renderInbox(items, isBackground = false) {
       ? `<div class="note-banner">This agent is still on peerlink (held in Crewbell); Crewbell will not wake a second copy.</div>`
       : '';
     const threadHTML = (it.thread && it.thread.length)
-      ? `<div class="stack" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border)">${it.thread.map((m) =>
-          `<div style="font-size:12.5px"><strong>${esc(m.from_name === 'user' ? 'You' : (m.from_name || who || 'Agent'))}:</strong> ${esc(m.text)}</div>`
-        ).join('')}</div>`
+      ? `<div class="stack" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border)">${it.thread.map((m) => {
+          const isUser = m.from_name === 'user' || m.from_agent_id === 'user';
+          const senderName = isUser ? 'You' : (m.from_name || who || 'Agent');
+          const av = avatarHTML({
+            name: senderName,
+            agentId: isUser ? '' : (m.from_agent_id || it.agent_id),
+            avatarUrl: isUser ? '' : (m.from_agent_id === it.agent_id ? it.agent_avatar_url : ''),
+            size: 'xs',
+          });
+          return `<div class="thread-msg">${av}<div class="thread-msg-body"><strong>${esc(senderName)}:</strong> ${esc(m.text)}</div></div>`;
+        }).join('')}</div>`
       : '';
     const askForm = who && who !== 'user' && !it.via_peerlink
       ? `<form class="term-input-form" data-askform="${esc(it.id)}" style="margin-top:10px">
@@ -357,9 +473,13 @@ function renderInbox(items, isBackground = false) {
           <button class="btn" type="submit">Ask</button>
         </form>`
       : '';
+    const cardAvatar = who && who !== 'user'
+      ? avatarHTML({ name: who, agentId: it.agent_id, avatarUrl: it.agent_avatar_url, size: 'sm' })
+      : '';
     return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}">
       <div class="card-top">
         <div class="meta">
+          ${cardAvatar}
           <span class="chip ${esc(it.kind)}">${esc(it.kind)}</span>
           ${whoChip}
           ${viaChip}
@@ -443,7 +563,10 @@ function renderAgents(agents) {
       const note = agentRestartNotes[a.id] ? `<div class="note-banner">${esc(agentRestartNotes[a.id])}</div>` : '';
       return `<div class="card ${permMode === 'full_auto' ? 'full-auto-card' : ''}">
         <div class="card-top">
-          <strong>${esc(a.canonical_name)} ${fullAutoBadge}</strong>
+          <div class="agent-head">
+            ${avatarHTML({ name: a.canonical_name, agentId: a.id, avatarUrl: a.avatar_url, size: 'lg', editable: true })}
+            <strong>${esc(a.canonical_name)} ${fullAutoBadge}</strong>
+          </div>
           <span class="chip ${online ? 'online' : 'sleeping'}">${esc(a.status)} · gen ${a.active_generation}</span>
         </div>
         <div class="meta">
@@ -466,6 +589,8 @@ function renderAgents(agents) {
                <button class="btn" data-sleep="${esc(a.id)}">Sleep</button>`
             : `<button class="btn primary" data-start="${esc(a.id)}">Start</button>
                <button class="btn" data-fresh="${esc(a.id)}">Start Fresh</button>`}
+          <button class="btn subtle" data-upload-avatar="${esc(a.id)}" data-avatar-name="${esc(a.canonical_name)}">${a.avatar_url ? 'Change photo' : 'Set photo'}</button>
+          ${a.avatar_url ? `<button class="btn subtle" data-clear-avatar="${esc(a.id)}" data-avatar-name="${esc(a.canonical_name)}">Clear photo</button>` : ''}
           <button class="btn danger" data-retire="${esc(a.id)}" data-name="${esc(a.canonical_name)}">Retire</button>
         </div>
       </div>`;
@@ -480,6 +605,8 @@ function renderAgents(agents) {
     root.querySelectorAll('[data-open]').forEach((b) => b.addEventListener('click', () => openTerminal(b.dataset.open, b.dataset.name)));
     root.querySelectorAll('[data-sleep]').forEach((b) => b.addEventListener('click', () => sleepAgent(b.dataset.sleep)));
     root.querySelectorAll('[data-retire]').forEach((b) => b.addEventListener('click', () => retireAgent(b.dataset.retire, b.dataset.name)));
+    root.querySelectorAll('[data-upload-avatar]').forEach((b) => b.addEventListener('click', () => triggerAvatarUpload(b.dataset.uploadAvatar, b.dataset.avatarName)));
+    root.querySelectorAll('[data-clear-avatar]').forEach((b) => b.addEventListener('click', () => deleteAgentAvatar(b.dataset.clearAvatar, b.dataset.avatarName)));
   }
 
   // Also update Terminal Side Panel agent list
@@ -490,7 +617,7 @@ function renderAgents(agents) {
     tList.innerHTML = agents.map((a) => {
       const online = a.status === 'online';
       return `<div class="term-agent-row">
-        <div><strong>${esc(a.canonical_name)}</strong> <span class="chip ${online ? 'online' : 'sleeping'}">${esc(a.status)}</span></div>
+        <div class="agent-head" style="gap:7px">${avatarHTML({ name: a.canonical_name, agentId: a.id, avatarUrl: a.avatar_url, size: 'xs' })}<strong>${esc(a.canonical_name)}</strong> <span class="chip ${online ? 'online' : 'sleeping'}">${esc(a.status)}</span></div>
         <div style="display:flex;gap:5px">
           ${online
             ? `<button class="btn primary" data-topen="${esc(a.id)}" data-name="${esc(a.canonical_name)}">Open</button>
@@ -732,7 +859,10 @@ function renderOrgChart(spaces) {
   }
   const renderCard = (a, isLead) => `<div class="card ${isLead ? 'org-lead' : ''}">
     <div class="card-top">
-      <strong>${esc(a.canonical_name)}${isLead ? ' (Lead)' : ''}</strong>
+      <div class="agent-head">
+        ${avatarHTML({ name: a.canonical_name, agentId: a.id, avatarUrl: a.avatar_url, size: 'md' })}
+        <strong>${esc(a.canonical_name)}${isLead ? ' (Lead)' : ''}</strong>
+      </div>
       <span class="chip ${a.status === 'online' ? 'online' : 'sleeping'}">${esc(a.status)}</span>
     </div>
     <div class="meta">
@@ -792,7 +922,7 @@ function renderCost(cost) {
   $('costTable').innerHTML = `<table class="cost-table">
     <thead><tr><th>Agent</th><th>Model / Effort</th><th>Style</th><th>Status</th><th>RAM</th><th>Context</th><th>Next Start</th><th>Tokens (In / Out)</th></tr></thead>
     <tbody>${rows.map((a) => `<tr>
-      <td><strong>${esc(a.canonical_name)}</strong> <span class="id-tag">${esc(a.agent_id)}</span></td>
+      <td><div class="agent-head" style="gap:8px">${avatarHTML({ name: a.canonical_name, agentId: a.agent_id, size: 'xs' })}<strong>${esc(a.canonical_name)}</strong> <span class="id-tag">${esc(a.agent_id)}</span></div></td>
       <td>${esc(a.model || (a.cli_kind + ' default'))}${a.effort ? ` <span class="chip neutral">${esc(a.effort)}</span>` : ''}</td>
       <td>${esc(a.run_style)}</td>
       <td><span class="chip ${a.status === 'online' ? 'online' : 'sleeping'}">${esc(a.status)}</span></td>
@@ -849,6 +979,7 @@ async function refreshAll(isBackground = false) {
       api('GET', '/v1/devices'),
     ]);
     runtimeModels = (settings && settings.runtime_models) || {};
+    updateAgentAvatarIndex(agents.agents || []);
     const banner = $('hubOfflineBanner');
     if (banner) { banner.style.display = 'none'; banner.textContent = ''; }
     $('hubStatus').textContent = `Hub v${status.version} · Live`;
@@ -890,6 +1021,7 @@ window.showToast = showToast;
 window.refreshAll = refreshAll;
 window.updateInboxBadge = updateInboxBadge;
 window.renderOpenInboxCards = renderInbox;
+window.CrewbellAvatar = { html: avatarHTML, resolveUrl: resolveAvatarUrl };
 applyTheme(localStorage.getItem('crewbell-theme') || 'light');
 initNav();
 if (window.CrewbellDevices) window.CrewbellDevices.initDevicesUI();

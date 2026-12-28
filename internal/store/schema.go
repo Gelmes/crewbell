@@ -309,3 +309,15 @@ CREATE TABLE IF NOT EXISTS inbox_embeddings (
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_embeddings_model ON inbox_embeddings(model);
 `
+
+const schemaV11 = `
+ALTER TABLE agents ADD COLUMN avatar_hash TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS agent_avatars (
+	agent_id     TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+	content_type TEXT NOT NULL,
+	data         BLOB NOT NULL,
+	sha256       TEXT NOT NULL,
+	updated_at   INTEGER NOT NULL
+);
+`

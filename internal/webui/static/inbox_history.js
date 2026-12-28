@@ -134,6 +134,9 @@
     root.innerHTML = items.map((it) => {
       const who = it.agent_name || it.agent_id;
       const whoChip = who && who !== 'user' ? `<span class="chip question">${esc(who)}</span>` : '';
+      const avHTML = (who && who !== 'user' && global.CrewbellAvatar)
+        ? global.CrewbellAvatar.html({ name: who, agentId: it.agent_id, avatarUrl: it.agent_avatar_url, size: 'sm' })
+        : '';
       const viaChip = it.via_peerlink ? '<span class="chip neutral">via peerlink</span>' : '';
       const taskChip = it.task_id ? `<span class="chip neutral" title="${esc(it.task_title || '')}">Task ${esc(it.task_id)}</span>` : '';
       const statusChip = it.status === 'open'
@@ -149,6 +152,7 @@
       return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}">
         <div class="card-top">
           <div class="meta">
+            ${avHTML}
             <span class="chip ${esc(it.kind)}">${esc(it.kind)}</span>
             ${statusChip}
             ${whoChip}

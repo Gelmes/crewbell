@@ -293,6 +293,7 @@ func (s *Server) handleOrgChart(w http.ResponseWriter, r *http.Request) {
 			card := map[string]any{
 				"id":             a.ID,
 				"canonical_name": a.CanonicalName,
+				"avatar_url":     a.AvatarURL,
 				"role":           a.Role,
 				"cli_kind":       a.CLIKind,
 				"model":          a.Model,

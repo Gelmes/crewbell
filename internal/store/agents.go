@@ -55,6 +55,8 @@ type Agent struct {
 	TotalTokensIn      int64  `json:"total_tokens_in"`
 	TotalTokensOut     int64  `json:"total_tokens_out"`
 	LastActivityAt     int64  `json:"last_activity_at"`
+	AvatarHash         string `json:"avatar_hash,omitempty"`
+	AvatarURL          string `json:"avatar_url,omitempty"`
 	CreatedAt          int64  `json:"created_at"`
 	LastSeenAt         int64  `json:"last_seen_at"`
 	RetiredAt          int64  `json:"retired_at,omitempty"`
@@ -63,7 +65,7 @@ type Agent struct {
 const agentSelectCols = `id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
 	muted, active_generation, last_conversation_id, terminal_ref, status, busy, model, effort, permission_mode, branch, capabilities_json,
 	run_style, idle_timeout_hours, schedule_expr, last_session_day, context_tokens, context_source,
-	context_limit_tokens, total_tokens_in, total_tokens_out, last_activity_at, created_at, last_seen_at, retired_at`
+	context_limit_tokens, total_tokens_in, total_tokens_out, last_activity_at, avatar_hash, created_at, last_seen_at, retired_at`
 
 func (s *Store) UpsertSpace(ctx context.Context, sp Space) error {
 	sp.Name = strings.ToLower(strings.TrimSpace(sp.Name))
@@ -236,9 +238,12 @@ func scanAgent(r rowScanner) (Agent, error) {
 		&isW, &a.HiredBy, &muted, &a.ActiveGeneration, &a.LastConversationID, &a.TerminalRef, &a.Status, &busy,
 		&a.Model, &a.Effort, &a.PermissionMode, &a.Branch, &a.CapabilitiesJSON,
 		&a.RunStyle, &a.IdleTimeoutHours, &a.ScheduleExpr, &a.LastSessionDay, &a.ContextTokens, &a.ContextSource,
-		&a.ContextLimitTokens, &a.TotalTokensIn, &a.TotalTokensOut, &a.LastActivityAt,
+		&a.ContextLimitTokens, &a.TotalTokensIn, &a.TotalTokensOut, &a.LastActivityAt, &a.AvatarHash,
 		&a.CreatedAt, &a.LastSeenAt, &a.RetiredAt)
 	a.IsWorker, a.Muted, a.Busy = isW != 0, muted != 0, busy != 0
+	if a.AvatarHash != "" {
+		a.AvatarURL = OwnerAvatarURL(a.ID, a.AvatarHash)
+	}
 	return a, err
 }
 
