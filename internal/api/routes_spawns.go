@@ -115,11 +115,11 @@ func (s *Server) SetLauncher(b launcher.Backend, baseURL string) {
 					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 					_, _ = s.StartAgent(ctx, agentID, false, false)
 					cancel()
+					ref = s.getTerminal(agentID)
 				}
 			}
-			return
 		}
-		if !hasWaker {
+		if ref == "" || !hasWaker {
 			return
 		}
 		from := msg.FromName
