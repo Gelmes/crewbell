@@ -28,6 +28,7 @@ import (
 	"github.com/crewbell/crewbell/internal/migrate"
 	"github.com/crewbell/crewbell/internal/ondemand"
 	"github.com/crewbell/crewbell/internal/openui"
+	"github.com/crewbell/crewbell/internal/projectrename"
 	"github.com/crewbell/crewbell/internal/store"
 	"github.com/crewbell/crewbell/internal/version"
 )
@@ -64,6 +65,8 @@ func main() {
 		runImport(args)
 	case "import-avatars":
 		runImportAvatars(args)
+	case "project":
+		runProject(args)
 	case "exec":
 		runExec(args)
 	case "hook":
@@ -75,7 +78,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|supervise|open|web|pair|stop|restart|autostart|import|import-avatars|mcp|exec|hook|status|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|supervise|open|web|pair|stop|restart|autostart|import|import-avatars|project|mcp|exec|hook|status|version> [flags]")
 }
 
 func defaultHome() string {
@@ -559,6 +562,88 @@ func runImportAvatars(args []string) {
 	}
 	b, _ := json.MarshalIndent(rep, "", "  ")
 	fmt.Println(string(b))
+}
+
+// reorderFlagsFirst moves -flag / --flag (and their values) ahead of positional arguments
+// so callers can pass flags either before or after `<old> <new>`.
+func reorderFlagsFirst(args []string, valueFlags map[string]bool) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			name := strings.TrimLeft(a, "-")
+			if !strings.Contains(name, "=") && valueFlags[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
+}
+
+func runProject(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: crewbell project <rename|undo> [flags]")
+		os.Exit(2)
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "rename":
+		fs := flag.NewFlagSet("project rename", flag.ExitOnError)
+		home := fs.String("home", defaultHome(), "Crewbell data directory (default ~/.crewbell)")
+		dryRun := fs.Bool("dry-run", false, "print every planned change without modifying anything")
+		force := fs.Bool("force", false, "proceed even if blockers (online/running agents) are detected")
+		undoFile := fs.String("undo-file", "", "path to write the rollback undo manifest JSON")
+		_ = fs.Parse(reorderFlagsFirst(rest, map[string]bool{"home": true, "undo-file": true}))
+		if fs.NArg() != 2 {
+			fmt.Fprintln(os.Stderr, "usage: crewbell project rename <old> <new> [--dry-run] [--undo-file <path>] [--home <dir>]")
+			os.Exit(2)
+		}
+		plan, err := projectrename.Execute(context.Background(), projectrename.Options{
+			OldPath:  fs.Arg(0),
+			NewPath:  fs.Arg(1),
+			HomeDir:  *home,
+			DryRun:   *dryRun,
+			Force:    *force,
+			UndoFile: *undoFile,
+		})
+		if plan != nil {
+			b, _ := json.MarshalIndent(plan, "", "  ")
+			fmt.Println(string(b))
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "crewbell project rename: %v\n", err)
+			os.Exit(1)
+		}
+	case "undo":
+		fs := flag.NewFlagSet("project undo", flag.ExitOnError)
+		dryRun := fs.Bool("dry-run", false, "preview rollback manifest without modifying anything")
+		_ = fs.Parse(reorderFlagsFirst(rest, map[string]bool{}))
+		if fs.NArg() != 1 {
+			fmt.Fprintln(os.Stderr, "usage: crewbell project undo <undo-file> [--dry-run]")
+			os.Exit(2)
+		}
+		m, err := projectrename.Undo(context.Background(), fs.Arg(0), *dryRun)
+		if m != nil {
+			b, _ := json.MarshalIndent(m, "", "  ")
+			fmt.Println(string(b))
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "crewbell project undo: %v\n", err)
+			os.Exit(1)
+		}
+	default:
+		fmt.Fprintln(os.Stderr, "usage: crewbell project <rename|undo> [flags]")
+		os.Exit(2)
+	}
 }
 
 // runExec runs `<prog> [args]` with K=V env vars set cleanly without shell quoting:

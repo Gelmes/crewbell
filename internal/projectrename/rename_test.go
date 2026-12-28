@@ -1,0 +1,256 @@
+package projectrename
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/crewbell/crewbell/internal/store"
+)
+
+func TestEscapeClaudeProjectPath(t *testing.T) {
+	got := EscapeClaudeProjectPath(`C:\Users\you\Documents\Personal\Projects\Sample App`)
+	want := "C--Users-you-Documents-Personal-Projects-Sample-App"
+	if got != want {
+		t.Fatalf("EscapeClaudeProjectPath = %q, want %q", got, want)
+	}
+}
+
+func TestProjectRenameDryRunExecuteAndUndo(t *testing.T) {
+	tmp := t.TempDir()
+	userHome := filepath.Join(tmp, "home")
+	cbHome := filepath.Join(userHome, ".crewbell")
+	projectsRoot := filepath.Join(tmp, "Projects")
+	oldDir := filepath.Join(projectsRoot, "Sample App")
+	newDir := filepath.Join(projectsRoot, "Renamed App")
+	siblingDir := filepath.Join(projectsRoot, "Sample App-extra")
+
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(siblingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldDir, "README.md"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Setup ~/.claude/projects with main dir, child worktree dir, and sibling dir (must NOT be renamed)
+	claudeProj := filepath.Join(userHome, ".claude", "projects")
+	oldEsc := EscapeClaudeProjectPath(oldDir)
+	childEsc := oldEsc + "--claude-worktrees-wt1"
+	sibEsc := EscapeClaudeProjectPath(siblingDir)
+	for _, d := range []string{oldEsc, childEsc, sibEsc} {
+		if err := os.MkdirAll(filepath.Join(claudeProj, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(claudeProj, oldEsc, "sessions-index.json"),
+		[]byte(`{"entries":[{"projectPath":`+mustJSON(oldDir)+`}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Setup Crewbell DB with offline agent + schedule referencing oldDir
+	st, err := store.Open(filepath.Join(cbHome, "crewbell.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	ag, err := st.CreateAgent(ctx, store.Agent{
+		CanonicalName: "Stella-Gazer",
+		Space:         "cave",
+		Cwd:           oldDir,
+		Status:        "offline",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := st.CreateSchedule(ctx, store.Schedule{
+		ID:         "c99",
+		TargetName: "Stella-Gazer",
+		Cwd:        oldDir,
+		Kind:       "cron",
+		CronExpr:   "0 9 * * *",
+		GateCmd:    `cmd /c "cd /d ` + oldDir + ` && check.py"`,
+		PromptFile: filepath.Join(oldDir, "prompt.md"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Setup ~/.railway/config.json with both parent PROD link and project link
+	railDir := filepath.Join(userHome, ".railway")
+	if err := os.MkdirAll(railDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	railPath := filepath.Join(railDir, "config.json")
+	railOrig := map[string]any{
+		"user": map[string]any{"token": "keep-secret-token"},
+		"projects": map[string]any{
+			projectsRoot: map[string]any{"name": "Parent-PROD", "projectPath": projectsRoot},
+			oldDir:       map[string]any{"name": "renamed-app", "projectPath": oldDir},
+		},
+	}
+	railBytes, _ := json.MarshalIndent(railOrig, "", "  ")
+	if err := os.WriteFile(railPath, railBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Setup ~/.peerlink/agents.json (read-only check; must NEVER be modified)
+	plDir := filepath.Join(userHome, ".peerlink")
+	if err := os.MkdirAll(plDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plAgentsBytes := []byte(`{"agents":[{"id":"a49","name":"Stella-Gazer","cwd":` + mustJSON(oldDir) + `}]}`)
+	if err := os.WriteFile(filepath.Join(plDir, "agents.json"), plAgentsBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	undoFile := filepath.Join(cbHome, "undo", "test-undo.json")
+
+	// 1. Dry-run: must report every planned change and touch nothing
+	dryPlan, err := Execute(ctx, Options{
+		OldPath:  oldDir,
+		NewPath:  "Renamed App", // bare sibling name
+		HomeDir:  cbHome,
+		UserHome: userHome,
+		DryRun:   true,
+		UndoFile: undoFile,
+	})
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+	if dryPlan.NewPath != newDir {
+		t.Fatalf("expected bare name resolved to %s, got %s", newDir, dryPlan.NewPath)
+	}
+	if len(dryPlan.ClaudeDirs) != 2 {
+		t.Fatalf("expected 2 claude dirs (exact + child, excluding sibling), got %+v", dryPlan.ClaudeDirs)
+	}
+	if len(dryPlan.Agents) != 1 || len(dryPlan.Schedules) != 1 || len(dryPlan.RailwayKeys) != 1 {
+		t.Fatalf("unexpected dry-run counts: agents=%d scheds=%d rail=%d", len(dryPlan.Agents), len(dryPlan.Schedules), len(dryPlan.RailwayKeys))
+	}
+	if len(dryPlan.PeerlinkWarnings) != 1 {
+		t.Fatalf("expected 1 peerlink warning, got %+v", dryPlan.PeerlinkWarnings)
+	}
+	if _, err := os.Stat(oldDir); err != nil {
+		t.Fatalf("dry-run must not move oldDir")
+	}
+
+	// 2. Execute real rename
+	execPlan, err := Execute(ctx, Options{
+		OldPath:  oldDir,
+		NewPath:  "Renamed App",
+		HomeDir:  cbHome,
+		UserHome: userHome,
+		DryRun:   false,
+		UndoFile: undoFile,
+	})
+	if err != nil {
+		t.Fatalf("execute failed: %v (plan=%+v)", err, execPlan)
+	}
+	if _, err := os.Stat(newDir); err != nil {
+		t.Fatalf("expected newDir to exist: %v", err)
+	}
+	newEsc := EscapeClaudeProjectPath(newDir)
+	if _, err := os.Stat(filepath.Join(claudeProj, newEsc)); err != nil {
+		t.Fatalf("expected renamed claude dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(claudeProj, newEsc+"--claude-worktrees-wt1")); err != nil {
+		t.Fatalf("expected renamed child claude dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(claudeProj, sibEsc)); err != nil {
+		t.Fatalf("sibling claude dir must remain untouched: %v", err)
+	}
+
+	// Verify Crewbell DB updated
+	st2, err := store.Open(filepath.Join(cbHome, "crewbell.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotAg, _ := st2.GetAgent(ag.ID)
+	gotSc, _ := st2.GetSchedule(sc.ID)
+	st2.Close()
+	if gotAg.Cwd != newDir {
+		t.Fatalf("agent cwd = %q, want %q", gotAg.Cwd, newDir)
+	}
+	if gotSc.Cwd != newDir || !strings.Contains(gotSc.GateCmd, newDir) || gotSc.PromptFile != filepath.Join(newDir, "prompt.md") {
+		t.Fatalf("schedule not rewritten: %+v", gotSc)
+	}
+
+	// Verify Railway config updated (both key and projectPath, keeping user token & parent)
+	railAfterRaw, _ := os.ReadFile(railPath)
+	var railAfter map[string]any
+	_ = json.Unmarshal(railAfterRaw, &railAfter)
+	projs := railAfter["projects"].(map[string]any)
+	if _, hasOld := projs[oldDir]; hasOld {
+		t.Fatalf("old railway key still present")
+	}
+	newEntry, hasNew := projs[newDir].(map[string]any)
+	if !hasNew || newEntry["projectPath"] != newDir {
+		t.Fatalf("new railway entry missing or wrong projectPath: %+v", newEntry)
+	}
+	if railAfter["user"].(map[string]any)["token"] != "keep-secret-token" {
+		t.Fatalf("railway user token was not preserved")
+	}
+
+	// Verify ~/.peerlink/agents.json was NEVER modified
+	plAfter, _ := os.ReadFile(filepath.Join(plDir, "agents.json"))
+	if string(plAfter) != string(plAgentsBytes) {
+		t.Fatalf("~/.peerlink/agents.json was modified!")
+	}
+
+	// 3. Undo must restore everything
+	if _, err := Undo(ctx, undoFile, false); err != nil {
+		t.Fatalf("undo failed: %v", err)
+	}
+	if _, err := os.Stat(oldDir); err != nil {
+		t.Fatalf("expected oldDir restored after undo: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(claudeProj, oldEsc)); err != nil {
+		t.Fatalf("expected old claude dir restored: %v", err)
+	}
+	st3, _ := store.Open(filepath.Join(cbHome, "crewbell.db"))
+	restoredAg, _ := st3.GetAgent(ag.ID)
+	restoredSc, _ := st3.GetSchedule(sc.ID)
+	st3.Close()
+	if restoredAg.Cwd != oldDir || restoredSc.Cwd != oldDir || !strings.Contains(restoredSc.GateCmd, oldDir) {
+		t.Fatalf("Crewbell DB not restored: ag=%+v sc=%+v", restoredAg, restoredSc)
+	}
+	railRestored, _ := os.ReadFile(railPath)
+	if string(railRestored) != string(railBytes) {
+		t.Fatalf("railway config not restored byte-for-byte")
+	}
+}
+
+func TestProjectRenameBlocksWhenAgentRunning(t *testing.T) {
+	tmp := t.TempDir()
+	userHome := filepath.Join(tmp, "home")
+	cbHome := filepath.Join(userHome, ".crewbell")
+	oldDir := filepath.Join(tmp, "Projects", "Demo")
+	_ = os.MkdirAll(oldDir, 0o755)
+	_ = os.MkdirAll(filepath.Join(userHome, ".peerlink"), 0o755)
+
+	// Peerlink running.json has active agent in oldDir
+	_ = os.WriteFile(filepath.Join(userHome, ".peerlink", "running.json"),
+		[]byte(`{"agents":[{"agent":"a49","name":"Stella-Gazer","cwd":`+mustJSON(oldDir)+`,"terminal":"hc:t2b"}]}`), 0o644)
+
+	plan, err := Execute(context.Background(), Options{
+		OldPath:  oldDir,
+		NewPath:  "Demo2",
+		HomeDir:  cbHome,
+		UserHome: userHome,
+		DryRun:   false,
+	})
+	if err == nil || len(plan.Blockers) == 0 {
+		t.Fatalf("expected blocker error when agent is in peerlink running.json, got err=%v plan=%+v", err, plan)
+	}
+}
+
+func mustJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
