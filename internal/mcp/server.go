@@ -111,6 +111,10 @@ func (s *Server) Tools() []ToolDef {
 				"id": str, "name": str, "target": str, "cron_expr": str, "at_unix": map[string]any{"type": "integer"},
 				"prompt": str, "prompt_file": str, "gate_cmd": str, "start_if_offline": b,
 			})},
+		{Name: "search_decisions", Description: "Search past owner decisions and resolved Inbox items by keyword before asking the owner again.",
+			InputSchema: obj(map[string]any{
+				"query": str, "space": str, "limit": map[string]any{"type": "integer"},
+			}, "query")},
 	}
 }
 
@@ -668,6 +672,42 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 		default:
 			return "unknown schedule action (list|add|pause|resume|delete)", true
 		}
+
+	case "search_decisions":
+		q := strArg("query")
+		if q == "" {
+			return "query is required", true
+		}
+		limit := 20
+		if v, ok := args["limit"].(float64); ok && int(v) > 0 && int(v) <= 50 {
+			limit = int(v)
+		}
+		hits, err := s.store.SearchInbox(store.InboxSearchFilter{
+			Tab:   "decisions",
+			Query: q,
+			Space: strArg("space"),
+			Limit: limit,
+		})
+		if err != nil {
+			return "search failed: " + err.Error(), true
+		}
+		if len(hits) == 0 {
+			return fmt.Sprintf("No past decisions matched %q.", q), false
+		}
+		var sb strings.Builder
+		for _, h := range hits {
+			ts := time.Unix(h.Item.ResolvedAt, 0).UTC().Format("2006-01-02")
+			if h.Item.ResolvedAt == 0 {
+				ts = time.Unix(h.Item.CreatedAt, 0).UTC().Format("2006-01-02")
+			}
+			taskNote := ""
+			if h.TaskID != "" {
+				taskNote = fmt.Sprintf(" [task %s]", h.TaskID)
+			}
+			sb.WriteString(fmt.Sprintf("- %s (%s, %s%s): %s -> Decision: %s\n",
+				h.Item.ID, ts, h.Item.Space, taskNote, h.Item.Title, h.Item.Resolution))
+		}
+		return strings.TrimSpace(sb.String()), false
 
 	default:
 		return fmt.Sprintf("unknown tool %q", name), true

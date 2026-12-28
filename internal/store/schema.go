@@ -276,3 +276,25 @@ CREATE TABLE IF NOT EXISTS owner_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_owner_sessions_exp ON owner_sessions(expires_at);
 `
+
+const schemaV9 = `
+CREATE VIRTUAL TABLE IF NOT EXISTS inbox_fts USING fts5(
+	title,
+	body,
+	resolution,
+	content='inbox_items',
+	content_rowid='rowid',
+	tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS trg_inbox_fts_ai AFTER INSERT ON inbox_items BEGIN
+	INSERT INTO inbox_fts(rowid, title, body, resolution) VALUES (new.rowid, new.title, new.body, new.resolution);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_inbox_fts_ad AFTER DELETE ON inbox_items BEGIN
+	INSERT INTO inbox_fts(inbox_fts, rowid, title, body, resolution) VALUES ('delete', old.rowid, old.title, old.body, old.resolution);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_inbox_fts_au AFTER UPDATE ON inbox_items BEGIN
+	INSERT INTO inbox_fts(inbox_fts, rowid, title, body, resolution) VALUES ('delete', old.rowid, old.title, old.body, old.resolution);
+	INSERT INTO inbox_fts(rowid, title, body, resolution) VALUES (new.rowid, new.title, new.body, new.resolution);
+END;
+INSERT INTO inbox_fts(inbox_fts) VALUES('rebuild');
+`

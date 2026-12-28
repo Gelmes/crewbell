@@ -147,6 +147,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routesPush()
 	s.routesWebAuthn()
 	s.routesInboxAsk()
+	s.routesInboxHistory()
 	s.routesSchedules()
 	return s
 }

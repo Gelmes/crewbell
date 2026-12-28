@@ -307,8 +307,23 @@ async function askInbox(id, text) {
   } catch (e) { showToast(e.message); }
 }
 
+function updateInboxBadge(count) {
+  const n = Math.max(0, Number(count) || 0);
+  $('navInboxCount').textContent = String(n);
+  if (typeof navigator !== 'undefined') {
+    if (n > 0 && typeof navigator.setAppBadge === 'function') {
+      navigator.setAppBadge(n).catch(() => {});
+    } else if (n === 0 && typeof navigator.clearAppBadge === 'function') {
+      navigator.clearAppBadge().catch(() => {});
+    }
+  }
+}
+
 function renderInbox(items, isBackground = false) {
-  $('navInboxCount').textContent = String(items.filter((i) => i.kind !== 'fyi').length);
+  updateInboxBadge(items.length);
+  if (window.CrewbellInboxHistory && window.CrewbellInboxHistory.isHistoryMode()) {
+    return;
+  }
   const root = $('inboxList');
   if (isBackground && root && root.contains(document.activeElement)) return;
   if (!items.length) {
@@ -839,6 +854,9 @@ async function refreshAll(isBackground = false) {
     $('hubStatus').textContent = `Hub v${status.version} · Live`;
     $('hubMeta').textContent = `${status.agents} agents · ${status.inbox_open} in Inbox`;
     renderInbox(inbox.items || [], isBackground);
+    if (window.CrewbellInboxHistory) {
+      window.CrewbellInboxHistory.init(agents.agents || [], digest.spaces || [], inbox.items || [], isBackground);
+    }
     renderDigest(digest.spaces || []);
     renderAgents(agents.agents || []);
     renderTasks(tasks.tasks || []);
@@ -867,6 +885,11 @@ async function refreshAll(isBackground = false) {
   }
 }
 
+window.api = api;
+window.showToast = showToast;
+window.refreshAll = refreshAll;
+window.updateInboxBadge = updateInboxBadge;
+window.renderOpenInboxCards = renderInbox;
 applyTheme(localStorage.getItem('crewbell-theme') || 'light');
 initNav();
 if (window.CrewbellDevices) window.CrewbellDevices.initDevicesUI();
