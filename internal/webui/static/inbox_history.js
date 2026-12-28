@@ -148,7 +148,11 @@
       const snipHTML = it.snippet
         ? `<div style="margin-top:6px;font-size:13px;opacity:.92">${renderSnippet(it.snippet)}</div>`
         : (it.body ? `<div style="white-space:pre-wrap;margin-top:6px">${esc(it.body)}</div>` : '');
-      const timing = `Asked: ${fmtTs(it.created_at)}${it.resolved_at ? ` · Answered: ${fmtTs(it.resolved_at)}` : ''}`;
+      const topTime = global.CrewbellTime ? global.CrewbellTime.badge(it.created_at) : esc(fmtTs(it.created_at));
+      const askedBadge = global.CrewbellTime ? global.CrewbellTime.badge(it.created_at, 'Asked') : `Asked: ${esc(fmtTs(it.created_at))}`;
+      const answeredBadge = it.resolved_at
+        ? (global.CrewbellTime ? ` · ${global.CrewbellTime.badge(it.resolved_at, 'Answered')}` : ` · Answered: ${esc(fmtTs(it.resolved_at))}`)
+        : '';
       return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}">
         <div class="card-top">
           <div class="meta">
@@ -162,10 +166,11 @@
             <span class="chip neutral">${esc(it.space || 'default')}</span>
             <span class="id-tag">${esc(it.id)}</span>
           </div>
+          ${topTime}
         </div>
         ${snipHTML}
         ${resBanner}
-        <div class="subtitle" style="margin-top:8px">${esc(timing)}</div>
+        <div class="subtitle" style="margin-top:8px">${askedBadge}${answeredBadge}</div>
       </article>`;
     }).join('');
   }

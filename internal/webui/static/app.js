@@ -9,6 +9,55 @@ function fmtTok(n) {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
 }
 
+// Relative + full local date/time helpers for Inbox items and threads
+function formatShortTime(unix) {
+  if (!unix) return '';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const diff = nowSec - Number(unix);
+  if (diff >= -30 && diff < 60) return 'just now';
+  if (diff >= 60 && diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff >= 3600 && diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  try {
+    const d = new Date(Number(unix) * 1000);
+    const sameYear = d.getFullYear() === new Date().getFullYear();
+    return d.toLocaleString([], sameYear
+      ? { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }
+      : { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  } catch {
+    return String(unix);
+  }
+}
+
+function formatFullTime(unix) {
+  if (!unix) return '';
+  try {
+    return new Date(Number(unix) * 1000).toLocaleString([], {
+      weekday: 'short', year: 'numeric', month: 'short', day: 'numeric',
+      hour: 'numeric', minute: '2-digit', second: '2-digit',
+    });
+  } catch {
+    return String(unix);
+  }
+}
+
+function timeBadgeHTML(unix, prefix = '') {
+  if (!unix) return '';
+  const shortTxt = formatShortTime(unix);
+  const fullTxt = formatFullTime(unix);
+  const iso = new Date(Number(unix) * 1000).toISOString();
+  const label = prefix ? `${prefix} ${shortTxt}` : shortTxt;
+  return `<time class="ts-badge" datetime="${esc(iso)}" title="${esc(fullTxt)}" data-short="${esc(shortTxt)}" data-full="${esc(fullTxt)}" data-prefix="${esc(prefix)}">${esc(label)}</time>`;
+}
+
+document.addEventListener('click', (ev) => {
+  const el = ev.target && ev.target.closest ? ev.target.closest('.ts-badge') : null;
+  if (!el) return;
+  const expanded = el.classList.toggle('expanded');
+  const prefix = el.dataset.prefix || '';
+  const val = expanded ? el.dataset.full : el.dataset.short;
+  el.textContent = prefix ? `${prefix} ${val}` : val;
+});
+
 // Agent avatar helpers (image with deterministic initials + colour fallback)
 const AVATAR_PALETTE = [
   '#c84b24', '#0369a1', '#15803d', '#6d28d9',
@@ -464,7 +513,7 @@ function renderInbox(items, isBackground = false) {
             avatarUrl: isUser ? '' : (m.from_agent_id === it.agent_id ? it.agent_avatar_url : ''),
             size: 'xs',
           });
-          return `<div class="thread-msg">${av}<div class="thread-msg-body"><strong>${esc(senderName)}:</strong> ${esc(m.text)}</div></div>`;
+          return `<div class="thread-msg">${av}<div class="thread-msg-body"><strong>${esc(senderName)}:</strong> ${esc(m.text)} ${m.ts ? timeBadgeHTML(m.ts) : ''}</div></div>`;
         }).join('')}</div>`
       : '';
     const askForm = who && who !== 'user' && !it.via_peerlink
@@ -476,6 +525,7 @@ function renderInbox(items, isBackground = false) {
     const cardAvatar = who && who !== 'user'
       ? avatarHTML({ name: who, agentId: it.agent_id, avatarUrl: it.agent_avatar_url, size: 'sm' })
       : '';
+    const timeEl = timeBadgeHTML(it.created_at);
     return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}">
       <div class="card-top">
         <div class="meta">
@@ -487,6 +537,7 @@ function renderInbox(items, isBackground = false) {
           <span class="chip neutral">${esc(it.space || 'default')}</span>
           <span class="id-tag">${esc(it.id)}</span>
         </div>
+        ${timeEl}
       </div>
       ${dupWarn}
       ${heldNote}
@@ -1022,6 +1073,7 @@ window.refreshAll = refreshAll;
 window.updateInboxBadge = updateInboxBadge;
 window.renderOpenInboxCards = renderInbox;
 window.CrewbellAvatar = { html: avatarHTML, resolveUrl: resolveAvatarUrl };
+window.CrewbellTime = { short: formatShortTime, full: formatFullTime, badge: timeBadgeHTML };
 applyTheme(localStorage.getItem('crewbell-theme') || 'light');
 initNav();
 if (window.CrewbellDevices) window.CrewbellDevices.initDevicesUI();
