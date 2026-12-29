@@ -119,8 +119,67 @@ func TestSchedulePeerlinkGuardAndInboxAskThread(t *testing.T) {
 	_ = json.Unmarshal(rrInb.Body.Bytes(), &inbResp)
 	if len(inbResp.Items) != 1 || inbResp.Items[0].AgentName != "Insta-Graham" || !inbResp.Items[0].AgentHeld || !inbResp.Items[0].PeerlinkActive ||
 		len(inbResp.Items[0].Thread) != 1 ||
-		!strings.HasPrefix(inbResp.Items[0].Thread[0].Text, "The owner asks about Inbox item ") ||
-		!strings.Contains(inbResp.Items[0].Thread[0].Text, "What does c19 post?") {
-		t.Fatalf("unexpected enriched inbox item: %+v", inbResp.Items)
+		inbResp.Items[0].Thread[0].Text != "What does c19 post?" {
+		t.Fatalf("unexpected enriched inbox item (expected clean unwrapped owner text): %+v", inbResp.Items)
+	}
+
+	// 3. Online Crewbell agent that ALSO appears in peerlink's running.json (dual-homed Option D):
+	// must NOT be treated as held, must deliver with wake=true, and must show NO held banner.
+	onlineAg, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName:      "Landon-Page",
+		Space:              "cave",
+		Status:             "online",
+		LastConversationID: "sid-landon",
+	})
+	runPath := filepath.Join(plDir, "running.json")
+	_ = os.WriteFile(runPath, []byte(`{"agents":[{"agent":"`+onlineAg.ID+`","name":"Landon-Page","sid":"sid-landon"}]}`), 0o644)
+	t.Setenv("CREWBELL_PEERLINK_RUNNING_JSON", runPath)
+
+	itOnline, _ := st.CreateInboxItem(context.Background(), store.InboxItem{
+		Kind:    "question",
+		AgentID: onlineAg.ID,
+		Space:   "cave",
+		Title:   "Affirm wording check?",
+	})
+	rrAsk2 := do("POST", "/v1/inbox/"+itOnline.ID+"/ask", `{"text":"Keep the shorter version"}`)
+	if rrAsk2.Code != http.StatusCreated {
+		t.Fatalf("inbox ask on online dual-homed agent failed: %d %s", rrAsk2.Code, rrAsk2.Body.String())
+	}
+	var askResp2 struct {
+		HeldInPeerlink bool   `json:"held_in_peerlink"`
+		Notice         string `json:"notice"`
+		Message        struct {
+			Wake bool `json:"wake"`
+		} `json:"message"`
+	}
+	_ = json.Unmarshal(rrAsk2.Body.Bytes(), &askResp2)
+	if askResp2.HeldInPeerlink || !askResp2.Message.Wake || askResp2.Notice != "" {
+		t.Fatalf("online Crewbell agent in peerlink running.json must NOT be treated as held; got %+v", askResp2)
+	}
+	rrInb2 := do("GET", "/v1/inbox?status=open", "")
+	var inbResp2 struct {
+		Items []struct {
+			ID        string `json:"id"`
+			AgentHeld bool   `json:"agent_held"`
+			Thread    []struct {
+				Text string `json:"text"`
+			} `json:"thread"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(rrInb2.Body.Bytes(), &inbResp2)
+	foundOnline := false
+	for _, item := range inbResp2.Items {
+		if item.ID == itOnline.ID {
+			foundOnline = true
+			if item.AgentHeld {
+				t.Fatalf("expected agent_held=false for online Crewbell agent")
+			}
+			if len(item.Thread) != 1 || item.Thread[0].Text != "Keep the shorter version" {
+				t.Fatalf("expected clean unwrapped thread text, got %+v", item.Thread)
+			}
+		}
+	}
+	if !foundOnline {
+		t.Fatalf("online inbox item %s not found", itOnline.ID)
 	}
 }
