@@ -25,6 +25,7 @@ func TestSchedulePeerlinkGuardAndInboxAskThread(t *testing.T) {
 	defer st.Close()
 	log, _ := events.Open("")
 	srv := api.New(st, log)
+	srv.SetPeerlinkProbeForTest(func() bool { return true })
 	rec := &launcher.RecordBackend{}
 	srv.SetLauncher(rec, "http://127.0.0.1:7901")
 	ownerKey := srv.HubKey()
