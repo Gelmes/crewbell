@@ -854,8 +854,8 @@ function renderInbox(items, isBackground = false) {
     const composerHTML = `<div class="inbox-composer" data-composer="${esc(it.id)}" data-kind="${esc(it.kind)}">
         <textarea class="inbox-draft" rows="1" placeholder="Add details, ask ${esc(who || 'the agent')} a question, or write your own answer…">${esc(savedDraft)}</textarea>
         <div class="inbox-composer-actions">
-          ${who && who !== 'user' ? `<button class="btn" type="button" data-ask-btn="${esc(it.id)}">Ask (keeps open)</button>` : ''}
-          <button class="btn primary" type="button" data-custom-answer="${esc(it.id)}" data-kind="${esc(it.kind)}">Send as my answer (closes)</button>
+          ${who && who !== 'user' ? `<button class="btn" type="button" data-ask-btn="${esc(it.id)}" title="Ask a follow-up (keeps this card open)" aria-label="Ask (keeps this card open)">Ask</button>` : ''}
+          <button class="btn primary" type="button" data-custom-answer="${esc(it.id)}" data-kind="${esc(it.kind)}" title="Send as your answer (closes this card)" aria-label="Send and close (closes this card)">Send &amp; Close</button>
           <span class="inbox-composer-hint">Typing here + tapping a button above sends your note with that choice.</span>
         </div>
       </div>`;
