@@ -306,6 +306,19 @@ func (s *Store) GetInboxItem(id string) (InboxItem, error) {
 	return it, nil
 }
 
+func (s *Store) UpdateInboxItemPayload(ctx context.Context, id, payloadJSON string) error {
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE inbox_items SET payload_json = ? WHERE id = ?`, payloadJSON, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
 func (s *Store) ListInbox(status string) ([]InboxItem, error) {
 	q := `SELECT id, kind, agent_id, space, ref_id, title, body, payload_json, options_json,
 		default_value, default_at, status, resolution, created_at, resolved_at FROM inbox_items`

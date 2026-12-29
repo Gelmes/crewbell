@@ -66,6 +66,32 @@ func stripInboxAskWrapper(text string) string {
 	return strings.TrimSpace(s)
 }
 
+// findReleasedCrewbellAgent returns the non-retired Crewbell agent if it has moved off
+// peerlink (status != "held"), matching either it.AgentID or peerlinkWho by name/slug.
+func (s *Server) findReleasedCrewbellAgent(it store.InboxItem, peerlinkWho string) (store.Agent, bool) {
+	if id := strings.TrimSpace(it.AgentID); id != "" && id != "user" {
+		if ag, err := s.store.GetAgent(id); err == nil && ag.RetiredAt == 0 && ag.Status != "held" {
+			return ag, true
+		}
+	}
+	want := strings.TrimSpace(peerlinkWho)
+	if want == "" {
+		return store.Agent{}, false
+	}
+	wantSlug := store.AgentSlug(want)
+	if agents, err := s.store.ListAgents(""); err == nil {
+		for _, a := range agents {
+			if a.RetiredAt != 0 || a.Status == "held" {
+				continue
+			}
+			if strings.EqualFold(a.CanonicalName, want) || (wantSlug != "" && store.AgentSlug(a.CanonicalName) == wantSlug) {
+				return a, true
+			}
+		}
+	}
+	return store.Agent{}, false
+}
+
 func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request, asker string) {
 	id := r.PathValue("id")
 	var body struct {
@@ -84,7 +110,36 @@ func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request, asker string
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if isPeerlinkMirrored(it) {
+	if meta, isMirrored := parsePeerlinkMirrorMeta(it.PayloadJSON); isMirrored {
+		// If the agent has since moved (released) onto Crewbell (e.g. Lead-Belly a34 on i916),
+		// deliver directly to the Crewbell agent and wake it instead of sending to dead peerlink.
+		if releasedAg, ok := s.findReleasedCrewbellAgent(it, meta.PeerlinkWho); ok {
+			question := strings.TrimSpace(body.Text)
+			msgText := fmt.Sprintf("%s asks about Inbox item %s (%s): %s\n(Reply with reply_to: %q so your answer appears directly on the Inbox card.)",
+				asker, it.ID, it.Title, question, it.ID)
+			res, sendErr := s.broker.Send(r.Context(), delivery.Message{
+				FromAgentID:  "user",
+				FromName:     "user",
+				ToKind:       "agent",
+				ToRef:        releasedAg.ID,
+				Kind:         "message",
+				ReplyTo:      it.ID,
+				ExpectsReply: true,
+				Text:         msgText,
+				Wake:         true,
+			})
+			if sendErr != nil {
+				writeErr(w, http.StatusBadRequest, sendErr.Error())
+				return
+			}
+			s.log.Info("inbox.ask", "item", it.ID, "agent", releasedAg.ID, "msg", res.ID, "migrated_from_peerlink", true)
+			writeJSON(w, http.StatusCreated, map[string]any{
+				"ok":               true,
+				"message":          res,
+				"held_in_peerlink": false,
+			})
+			return
+		}
 		question := strings.TrimSpace(body.Text)
 		sentID, plNote, fwErr := s.forwardMirroredAsk(r.Context(), it, asker, question)
 		if fwErr != nil {
@@ -192,7 +247,7 @@ func (s *Server) enrichInboxItems(items []store.InboxItem) []enrichedInboxItem {
 			if row.AgentName == "" {
 				row.AgentName = meta.PeerlinkWho
 			}
-			if row.AgentName != "" && !isRunningInPeerlink(store.Agent{CanonicalName: row.AgentName}) {
+			if _, released := s.findReleasedCrewbellAgent(it, row.AgentName); !released && row.AgentName != "" && !isRunningInPeerlink(store.Agent{CanonicalName: row.AgentName}) {
 				row.PeerlinkOffline = true
 			}
 		}

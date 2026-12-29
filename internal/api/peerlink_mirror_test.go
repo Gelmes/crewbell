@@ -195,12 +195,70 @@ func TestPeerlinkInboxMirrorEndToEnd(t *testing.T) {
 		t.Fatalf("ask must NOT close the question in peerlink; expected 4 items still open, got %d", len(plInboxItems))
 	}
 
+	// 5b. The way back: when the peerlink agent replies to the Ask (reply_to: m9901),
+	// SyncPeerlinkMirror attaches the reply directly into that card's thread without creating a duplicate FYI card.
+	plMu.Lock()
+	plMessages = append(plMessages, map[string]any{
+		"id": "m9902", "ts": now + 5, "from_name": "Convene", "from_space": "cave",
+		"text": "Staging only, zero prod changes.", "reply_to": "m9901",
+		"options": []string{}, "kind": "info", "needs_answer": false, "state": "unread",
+	})
+	plMu.Unlock()
+	if err := srv.SyncPeerlinkMirror(context.Background()); err != nil {
+		t.Fatalf("sync after peerlink reply failed: %v", err)
+	}
+	if list, _ := st.ListInbox("open"); len(list) != 3 {
+		t.Fatalf("peerlink reply to Ask must attach to thread, not create a 4th FYI card; got %d open", len(list))
+	}
+	rrInboxCheck := doOwner("GET", "/v1/inbox?status=open", "")
+	var inboxAfterReply struct {
+		Items []struct {
+			ID     string `json:"id"`
+			Thread []struct {
+				FromName string `json:"from_name"`
+				Text     string `json:"text"`
+			} `json:"thread"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(rrInboxCheck.Body.Bytes(), &inboxAfterReply)
+	foundThreadReply := false
+	for _, item := range inboxAfterReply.Items {
+		if item.ID == byKind["question"] {
+			for _, tm := range item.Thread {
+				if tm.FromName == "Convene" && tm.Text == "Staging only, zero prod changes." {
+					foundThreadReply = true
+				}
+			}
+		}
+	}
+	if !foundThreadReply {
+		t.Fatalf("expected peerlink agent reply in card %s thread; got %+v", byKind["question"], inboxAfterReply.Items)
+	}
+
+	// 5c. Mirrored item whose agent has SINCE been released onto Crewbell (like Lead-Belly a34 on i916):
+	// Ask must deliver directly to the Crewbell agent and wake it, NOT forward to peerlink.
+	lbAg, _ := st.CreateAgent(context.Background(), store.Agent{CanonicalName: "Lead-Belly", Space: "cave", Status: "offline"})
+	if rr := doOwner("POST", "/v1/inbox/"+byKind["task"]+"/ask", `{"text":"status on draft?"}`); rr.Code != http.StatusCreated {
+		t.Fatalf("ask on migrated agent mirrored item failed: %d %s", rr.Code, rr.Body.String())
+	}
+	// OnDeliver runs asynchronously in broker.Send; poll briefly for the Crewbell wake launch.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if len(rec.Launched) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(rec.Launched) != 1 || rec.Launched[0].AgentID != lbAg.ID {
+		t.Fatalf("expected Ask on migrated Lead-Belly card to wake Crewbell agent %s, got launches=%+v", lbAg.ID, rec.Launched)
+	}
+
 	// Answering the dummy question in Crewbell (with an optional note) forwards to peerlink and NEVER wakes the held Crewbell agent.
 	if rr := doOwner("POST", "/v1/inbox/"+byKind["question"]+"/resolve", `{"resolution":"Deploy it","note":"staging only"}`); rr.Code != http.StatusOK {
 		t.Fatalf("resolve mirrored question failed: %d %s", rr.Code, rr.Body.String())
 	}
-	if len(rec.Launched) != 0 {
-		t.Fatalf("resolving mirrored question must never wake a held Crewbell agent; got %d launches", len(rec.Launched))
+	if len(rec.Launched) != 1 {
+		t.Fatalf("resolving mirrored question for held Convene must never wake a held Crewbell agent; got %d launches", len(rec.Launched))
 	}
 	// Dismissing the mirrored FYI forwards to /api/client/messages/m9002/dismiss.
 	if rr := doOwner("POST", "/v1/inbox/"+byKind["fyi"]+"/resolve", `{"resolution":"Dismiss"}`); rr.Code != http.StatusOK {

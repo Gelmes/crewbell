@@ -24,11 +24,13 @@ const (
 )
 
 type peerlinkMirrorMeta struct {
-	Via               string `json:"via"`
-	PeerlinkKind      string `json:"peerlink_kind"` // "question" | "task" | "fyi"
-	PeerlinkID        string `json:"peerlink_id"`
-	PeerlinkWho       string `json:"peerlink_who"`
-	PeerlinkDefaultAt int64  `json:"peerlink_default_at,omitempty"`
+	Via               string   `json:"via"`
+	PeerlinkKind      string   `json:"peerlink_kind"` // "question" | "task" | "fyi"
+	PeerlinkID        string   `json:"peerlink_id"`
+	PeerlinkWho       string   `json:"peerlink_who"`
+	PeerlinkDefaultAt int64    `json:"peerlink_default_at,omitempty"`
+	AskSentIDs        []string `json:"ask_sent_ids,omitempty"`
+	SyncedReplyIDs    []string `json:"synced_reply_ids,omitempty"`
 }
 
 func (m peerlinkMirrorMeta) key() string {
@@ -139,6 +141,7 @@ type peerlinkClientMessage struct {
 	FromName    string   `json:"from_name"`
 	FromSpace   string   `json:"from_space"`
 	Text        string   `json:"text"`
+	ReplyTo     string   `json:"reply_to"`
 	Options     []string `json:"options"`
 	Kind        string   `json:"kind"`
 	NeedsAnswer bool     `json:"needs_answer"`
@@ -401,6 +404,7 @@ func (s *Server) SyncPeerlinkMirror(ctx context.Context) error {
 	}
 	seenKeys := make(map[string]bool)
 	openMirrored := make(map[string]store.InboxItem)
+	threadReplyMsgIDs := make(map[string]bool)
 	for _, it := range existing {
 		meta, ok := parsePeerlinkMirrorMeta(it.PayloadJSON)
 		if !ok {
@@ -408,17 +412,94 @@ func (s *Server) SyncPeerlinkMirror(ctx context.Context) error {
 		}
 		k := meta.key()
 		seenKeys[k] = true
+		for _, sid := range meta.SyncedReplyIDs {
+			if sid != "" {
+				threadReplyMsgIDs[sid] = true
+			}
+		}
 		if it.Status == "open" {
 			openMirrored[k] = it
 		}
 	}
 
-	// 1. Create newly arrived peerlink items (skipping moved agents and duplicates).
+	// 0. Sync peerlink agent replies to Ask messages (or to the original peerlink question)
+	//    back into the corresponding Crewbell card's thread, so the owner gets a real conversation
+	//    on the card without creating duplicate standalone FYI cards.
+	for k, it := range openMirrored {
+		meta, ok := parsePeerlinkMirrorMeta(it.PayloadJSON)
+		if !ok {
+			continue
+		}
+		watchIDs := make(map[string]bool, len(meta.AskSentIDs)+1)
+		if meta.PeerlinkID != "" {
+			watchIDs[meta.PeerlinkID] = true
+		}
+		for _, aid := range meta.AskSentIDs {
+			if aid != "" {
+				watchIDs[aid] = true
+			}
+		}
+		synced := make(map[string]bool, len(meta.SyncedReplyIDs))
+		for _, sid := range meta.SyncedReplyIDs {
+			synced[sid] = true
+		}
+		metaDirty := false
+		for _, m := range msgResp.Messages {
+			rt := strings.TrimSpace(m.ReplyTo)
+			if rt == "" || !watchIDs[rt] || m.ID == meta.PeerlinkID {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(m.FromName), "user") || strings.TrimSpace(m.Text) == "" {
+				continue
+			}
+			threadReplyMsgIDs[m.ID] = true
+			if synced[m.ID] {
+				continue
+			}
+			ts := int64(m.Ts)
+			if ts <= 0 {
+				ts = now
+			}
+			who := strings.TrimSpace(m.FromName)
+			if who == "" {
+				who = meta.PeerlinkWho
+			}
+			mv, err := s.store.CreateMirroredUserMessage(ctx, store.MessageView{
+				Ts:          ts,
+				FromAgentID: it.AgentID,
+				FromName:    who,
+				Kind:        "message",
+				Text:        strings.TrimSpace(m.Text),
+				ReplyTo:     it.ID,
+			}, "", 0)
+			if err != nil {
+				s.log.Warn("peerlink.mirror_thread_reply_failed", "item", it.ID, "peerlink_msg", m.ID, "error", err.Error())
+				continue
+			}
+			s.clientBus.Publish("message", mv.ID, mv)
+			meta.SyncedReplyIDs = append(meta.SyncedReplyIDs, m.ID)
+			synced[m.ID] = true
+			metaDirty = true
+			s.log.Info("peerlink.mirror_thread_reply", "item", it.ID, "peerlink_msg", m.ID, "reply_to", rt, "from", who)
+		}
+		if metaDirty {
+			if rawMeta, err := json.Marshal(meta); err == nil {
+				_ = s.store.UpdateInboxItemPayload(ctx, it.ID, string(rawMeta))
+				it.PayloadJSON = string(rawMeta)
+				openMirrored[k] = it
+			}
+		}
+	}
+
+	// 1. Create newly arrived peerlink items (skipping moved agents, thread replies, and duplicates).
 	for _, k := range order {
 		if seenKeys[k] {
 			continue
 		}
 		c := live[k]
+		if c.Kind == "fyi" && threadReplyMsgIDs[c.ID] {
+			continue
+		}
 		whoLower := strings.ToLower(strings.TrimSpace(c.Who))
 		if whoLower != "" && movedAgents[whoLower] {
 			continue
@@ -648,6 +729,12 @@ func (s *Server) forwardMirroredAsk(ctx context.Context, it store.InboxItem, ask
 		Note string `json:"note"`
 	}
 	_ = json.Unmarshal([]byte(body), &resp)
+	if resp.ID != "" {
+		meta.AskSentIDs = append(meta.AskSentIDs, resp.ID)
+		if rawMeta, mErr := json.Marshal(meta); mErr == nil {
+			_ = s.store.UpdateInboxItemPayload(ctx, it.ID, string(rawMeta))
+		}
+	}
 	s.log.Info("peerlink.mirror_asked", "item", it.ID, "peerlink_id", meta.PeerlinkID, "to", target, "sent_id", resp.ID)
 	return resp.ID, resp.Note, nil
 }
