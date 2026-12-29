@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/crewbell/crewbell/internal/schedules"
 	"github.com/crewbell/crewbell/internal/store"
 )
 
@@ -79,6 +81,35 @@ func (s *Server) TickSchedules(ctx context.Context) {
 	}
 }
 
+type scheduleView struct {
+	store.Schedule
+	NextRunUnix    int64  `json:"next_run_unix,omitempty"`
+	State          string `json:"state"` // on | paused | waiting_approval | done | cancelled
+	PeerlinkActive bool   `json:"peerlink_active,omitempty"`
+}
+
+func formatScheduleView(sc store.Schedule, now time.Time) scheduleView {
+	st := strings.ToLower(strings.TrimSpace(sc.LastStatus))
+	ap := strings.ToLower(strings.TrimSpace(sc.ApprovalStatus))
+	state := "paused"
+	switch {
+	case st == "done" || ap == "done":
+		state = "done"
+	case st == "cancelled" || ap == "cancelled":
+		state = "cancelled"
+	case ap == "pending_approval":
+		state = "waiting_approval"
+	case sc.Enabled:
+		state = "on"
+	}
+	return scheduleView{
+		Schedule:       sc,
+		NextRunUnix:    schedules.NextRunUnix(sc, now),
+		State:          state,
+		PeerlinkActive: isActiveInPeerlinkSchedules(sc.ID),
+	}
+}
+
 func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 	if !s.requireOwner(w, r) {
 		return
@@ -88,7 +119,12 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"schedules": nonNil(list)})
+	now := time.Now()
+	views := make([]scheduleView, len(list))
+	for i, sc := range list {
+		views[i] = formatScheduleView(sc, now)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"schedules": views})
 }
 
 func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {

@@ -145,9 +145,10 @@
       const resBanner = it.resolution
         ? `<div class="note-banner" style="margin-top:8px"><strong>Decision / Resolution:</strong> ${esc(it.resolution)}</div>`
         : '';
+      const linkSched = (s) => (global.CrewbellSchedules ? global.CrewbellSchedules.linkify(s) : s);
       const snipHTML = it.snippet
-        ? `<div style="margin-top:6px;font-size:13px;opacity:.92">${renderSnippet(it.snippet)}</div>`
-        : (it.body ? `<div style="white-space:pre-wrap;margin-top:6px">${esc(it.body)}</div>` : '');
+        ? `<div style="margin-top:6px;font-size:13px;opacity:.92">${linkSched(renderSnippet(it.snippet))}</div>`
+        : (it.body ? `<div style="white-space:pre-wrap;margin-top:6px">${linkSched(esc(it.body))}</div>` : '');
       const topTime = global.CrewbellTime ? global.CrewbellTime.badge(it.created_at) : esc(fmtTs(it.created_at));
       const askedBadge = global.CrewbellTime ? global.CrewbellTime.badge(it.created_at, 'Asked') : `Asked: ${esc(fmtTs(it.created_at))}`;
       const answeredBadge = it.resolved_at
@@ -162,7 +163,7 @@
             ${whoChip}
             ${viaChip}
             ${taskChip}
-            <strong>${esc(it.title)}</strong>
+            <strong>${linkSched(esc(it.title))}</strong>
             <span class="chip neutral">${esc(it.space || 'default')}</span>
             <span class="id-tag">${esc(it.id)}</span>
           </div>

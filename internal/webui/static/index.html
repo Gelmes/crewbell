@@ -14,6 +14,7 @@
     <button class="nav-btn" data-view="digest"><span>Where Things Stand</span><span class="chip neutral" id="navSpaceCount">0</span></button>
     <button class="nav-btn" data-view="agents"><span>Agents &amp; Spaces</span><span class="chip neutral" id="navAgentCount">0</span></button>
     <button class="nav-btn" data-view="tasks"><span>Tasks</span><span class="chip neutral" id="navTaskCount">0</span></button>
+    <button class="nav-btn" data-view="schedules"><span>Schedules</span><span class="chip neutral" id="navScheduleCount">0</span></button>
     <button class="nav-btn" data-view="workflows"><span>Workflows &amp; Org</span><span class="chip neutral" id="navPipeCount">0</span></button>
     <button class="nav-btn" data-view="cost"><span>Cost &amp; RAM</span><span class="chip neutral" id="navCostRam">0 MB</span></button>
     <button class="nav-btn" data-view="devices"><span>Devices</span><span class="chip neutral" id="navDeviceCount">0</span></button>
@@ -58,6 +59,32 @@
         <button class="btn primary" id="newTaskBtn">+ New Task</button>
       </header>
       <div id="taskList" class="stack"></div>
+    </section>
+
+    <section id="view-schedules" class="view">
+      <header>
+        <div>
+          <h1>Schedules</h1>
+          <div class="subtitle">Schedule IDs (c19, c41…), plain titles, agents, next local run times, and states.</div>
+        </div>
+      </header>
+      <div class="card wf-toolbar">
+        <input id="schedSearchInput" class="inline-input" style="flex:1;min-width:220px" type="search" placeholder="Search by ID (e.g. c41), title, agent, or prompt…" autocomplete="off">
+        <select id="schedStateFilter" class="inline-select">
+          <option value="active_paused">Active, Paused &amp; Waiting</option>
+          <option value="all">All (including Done/Cancelled)</option>
+          <option value="on">On</option>
+          <option value="paused">Paused</option>
+          <option value="waiting_approval">Waiting for approval</option>
+          <option value="done">Done / Cancelled</option>
+        </select>
+      </div>
+      <div class="sched-layout">
+        <div id="scheduleList" class="stack"></div>
+        <aside id="scheduleDetail" class="card sched-detail">
+          <div class="subtitle">Select a schedule to inspect its ID, next run, prompt, gate command, and controls.</div>
+        </aside>
+      </div>
     </section>
 
     <section id="view-workflows" class="view">

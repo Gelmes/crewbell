@@ -312,3 +312,43 @@ func matchField(spec string, val, minV, maxV int) bool {
 	}
 	return false
 }
+
+// NextRunUnix returns the next scheduled run timestamp (unix seconds) in from's local timezone,
+// or 0 if the schedule is finished or has no upcoming run within 35 days.
+func NextRunUnix(sc store.Schedule, from time.Time) int64 {
+	st := strings.ToLower(strings.TrimSpace(sc.LastStatus))
+	ap := strings.ToLower(strings.TrimSpace(sc.ApprovalStatus))
+	if st == "done" || st == "cancelled" || ap == "done" || ap == "cancelled" {
+		return 0
+	}
+	if sc.Kind == "at" {
+		if sc.AtUnix > 0 && sc.LastRunAt == 0 {
+			return sc.AtUnix
+		}
+		return 0
+	}
+	fields := strings.Fields(strings.TrimSpace(sc.CronExpr))
+	if len(fields) != 5 {
+		return 0
+	}
+	cur := from.In(time.Local).Truncate(time.Minute).Add(time.Minute)
+	limit := cur.Add(35 * 24 * time.Hour)
+	for cur.Before(limit) {
+		if !matchField(fields[3], int(cur.Month()), 1, 12) ||
+			!matchField(fields[2], cur.Day(), 1, 31) ||
+			!matchField(fields[4], int(cur.Weekday()), 0, 7) {
+			// Skip to start of next day
+			cur = time.Date(cur.Year(), cur.Month(), cur.Day()+1, 0, 0, 0, 0, cur.Location())
+			continue
+		}
+		if !matchField(fields[1], cur.Hour(), 0, 23) {
+			cur = time.Date(cur.Year(), cur.Month(), cur.Day(), cur.Hour()+1, 0, 0, 0, cur.Location())
+			continue
+		}
+		if matchField(fields[0], cur.Minute(), 0, 59) {
+			return cur.Unix()
+		}
+		cur = cur.Add(time.Minute)
+	}
+	return 0
+}

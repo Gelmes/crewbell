@@ -192,9 +192,19 @@ body.hub-disconnected [data-askform] button { opacity: .5; pointer-events: none;
 .skel-btn { height: 30px; width: 92px; border-radius: 8px; }
 .skel-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
+/* Schedules view & clickable schedule ID links */
+.sched-layout { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr); gap: 12px; align-items: start; }
+.sched-row { cursor: pointer; transition: border-color .12s, box-shadow .12s; padding: 12px 14px; }
+.sched-row:hover, .sched-row.selected { border-color: var(--copper); box-shadow: 0 0 0 2px var(--copper-soft); }
+.sched-id-btn { display: inline-flex; align-items: center; gap: 4px; font-family: ui-monospace, Consolas, Menlo, monospace; font-size: 12px; font-weight: 700; padding: 2px 7px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text); cursor: pointer; }
+.sched-id-btn:hover { border-color: var(--copper); color: var(--copper); }
+.sched-link { display: inline-flex; align-items: center; font-family: ui-monospace, Consolas, Menlo, monospace; font-size: 12px; font-weight: 700; padding: 0 5px; border-radius: 5px; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--copper); cursor: pointer; vertical-align: baseline; }
+.sched-link:hover { background: var(--copper-soft); border-color: var(--copper); }
+.sched-detail { display: flex; flex-direction: column; gap: 10px; position: sticky; top: 18px; }
+
 @media (prefers-reduced-motion: reduce) {
   .card.card-exiting { transition: none !important; transform: none !important; }
   .skel { animation: none !important; opacity: 0.6; }
 }
 
-@media (max-width: 960px) { aside.sidebar { display: none; } main { padding: 18px; } .term-panel { position: fixed; right: 0; top: 0; z-index: 30; } .wf-layout { grid-template-columns: 1fr; } }
+@media (max-width: 960px) { aside.sidebar { display: none; } main { padding: 18px; } .term-panel { position: fixed; right: 0; top: 0; z-index: 30; } .wf-layout, .sched-layout { grid-template-columns: 1fr; } }

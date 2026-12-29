@@ -260,6 +260,9 @@ async function retireAgent(id, name) {
 let runtimeModels = {};
 let allWorkflows = [];
 let allWorkflowRuns = [];
+let allSchedules = [];
+let allSchedulesById = {};
+let selectedScheduleId = null;
 let selectedWorkflowId = null;
 let selectedRunId = null;
 let selectedNodeId = null;
@@ -303,6 +306,29 @@ function initNav() {
   window.addEventListener('resize', () => {
     if ($('view-workflows')?.classList.contains('active')) requestAnimationFrame(drawWorkflowEdges);
   });
+  document.addEventListener('click', (ev) => {
+    const copyBtn = ev.target && ev.target.closest ? ev.target.closest('[data-copy-sched]') : null;
+    if (copyBtn) {
+      ev.stopPropagation();
+      const id = copyBtn.dataset.copySched;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(id).then(() => showToast(`Copied ${id}`)).catch(() => showToast(id));
+      } else {
+        showToast(id);
+      }
+      return;
+    }
+    const jumpBtn = ev.target && ev.target.closest ? ev.target.closest('[data-jump-sched]') : null;
+    if (jumpBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openScheduleById(jumpBtn.dataset.jumpSched);
+    }
+  });
+  const schedSearch = $('schedSearchInput');
+  if (schedSearch) schedSearch.addEventListener('input', () => renderSchedules(allSchedules));
+  const schedState = $('schedStateFilter');
+  if (schedState) schedState.addEventListener('change', () => renderSchedules(allSchedules));
   $('themeBtn').addEventListener('click', () => {
     applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
   });
@@ -726,7 +752,7 @@ function renderInbox(items, isBackground = false) {
             avatarUrl: isUser ? '' : (m.from_agent_id === it.agent_id ? it.agent_avatar_url : ''),
             size: 'xs',
           });
-          return `<div class="thread-msg">${av}<div class="thread-msg-body"><strong>${esc(senderName)}:</strong> ${esc(m.text)} ${m.ts ? timeBadgeHTML(m.ts) : ''}</div></div>`;
+          return `<div class="thread-msg">${av}<div class="thread-msg-body"><strong>${esc(senderName)}:</strong> ${linkifyScheduleIds(esc(m.text))} ${m.ts ? timeBadgeHTML(m.ts) : ''}</div></div>`;
         }).join('')}</div>`
       : '';
     const askForm = who && who !== 'user' && !it.via_peerlink
@@ -738,15 +764,19 @@ function renderInbox(items, isBackground = false) {
     const cardAvatar = who && who !== 'user'
       ? avatarHTML({ name: who, agentId: it.agent_id, avatarUrl: it.agent_avatar_url, size: 'sm' })
       : '';
+    const schedRefChip = (it.ref_id && /^c\d+$/i.test(it.ref_id))
+      ? `<button type="button" class="sched-link" data-jump-sched="${esc(it.ref_id)}" title="Open schedule ${esc(it.ref_id)}">${esc(it.ref_id)}</button>`
+      : '';
     const timeEl = timeBadgeHTML(it.created_at);
     return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}" data-inbox-id="${esc(it.id)}">
       <div class="card-top">
         <div class="meta">
           ${cardAvatar}
           <span class="chip ${esc(it.kind)}">${esc(it.kind)}</span>
+          ${schedRefChip}
           ${whoChip}
           ${viaChip}
-          <strong>${esc(it.title)}</strong>
+          <strong>${linkifyScheduleIds(esc(it.title))}</strong>
           <span class="chip neutral">${esc(it.space || 'default')}</span>
           <span class="id-tag">${esc(it.id)}</span>
         </div>
@@ -754,7 +784,7 @@ function renderInbox(items, isBackground = false) {
       </div>
       ${dupWarn}
       ${heldNote}
-      ${it.body ? `<div style="white-space:pre-wrap">${esc(it.body)}</div>` : ''}
+      ${it.body ? `<div style="white-space:pre-wrap">${linkifyScheduleIds(esc(it.body))}</div>` : ''}
       ${threadHTML}
       <div class="card-actions">${opts}${fallback}</div>
       ${askForm}
@@ -910,6 +940,197 @@ function renderTasks(tasks) {
     </div>
     <div class="subtitle">Space: ${esc(t.space)} · Owner: ${esc(t.owner_agent_id || 'unassigned')}</div>
   </div>`).join('');
+}
+
+function schedulePlainTitle(sc) {
+  const nm = String(sc.name || '').trim();
+  if (nm && nm.toLowerCase() !== String(sc.id || '').toLowerCase()) return nm;
+  const pr = String(sc.prompt || '').trim();
+  if (pr) {
+    const first = pr.split(/\r?\n/)[0].trim();
+    return first.length > 72 ? first.slice(0, 71) + '…' : first;
+  }
+  if (sc.prompt_file) {
+    const parts = String(sc.prompt_file).split(/[\\/]/);
+    return parts[parts.length - 1] || sc.id;
+  }
+  return sc.cron_expr ? `Cron (${sc.cron_expr})` : (sc.id || 'Schedule');
+}
+
+function scheduleStateBadge(state) {
+  switch (state) {
+    case 'on': return '<span class="chip online">on</span>';
+    case 'waiting_approval': return '<span class="chip warn">waiting for approval</span>';
+    case 'done': return '<span class="chip neutral">done</span>';
+    case 'cancelled': return '<span class="chip neutral">cancelled</span>';
+    default: return '<span class="chip sleeping">paused</span>';
+  }
+}
+
+function fmtLocalScheduleTime(unix) {
+  if (!unix) return '—';
+  try {
+    return new Date(Number(unix) * 1000).toLocaleString([], {
+      weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+    });
+  } catch {
+    return String(unix);
+  }
+}
+
+function linkifyScheduleIds(escapedHtml) {
+  if (!escapedHtml) return '';
+  return String(escapedHtml).replace(/\b(c\d+)\b/g, (m, id) => {
+    const key = id.toLowerCase();
+    if (!allSchedulesById[key]) return m;
+    return `<button type="button" class="sched-link" data-jump-sched="${esc(allSchedulesById[key].id)}" title="Open schedule ${esc(allSchedulesById[key].id)}">${esc(id)}</button>`;
+  });
+}
+
+function openScheduleById(id) {
+  if (!id) return;
+  const sc = allSchedulesById[String(id).toLowerCase()];
+  selectedScheduleId = sc ? sc.id : id;
+  // Ensure the schedule isn't hidden by the state filter
+  const flt = $('schedStateFilter');
+  if (flt && sc && (sc.state === 'done' || sc.state === 'cancelled') && flt.value === 'active_paused') {
+    flt.value = 'all';
+  }
+  const navBtn = document.querySelector('.nav-btn[data-view="schedules"]');
+  if (navBtn) navBtn.click();
+  renderSchedules(allSchedules);
+  const row = document.querySelector(`[data-sched-id="${CSS.escape(selectedScheduleId)}"]`);
+  if (row) row.scrollIntoView({ block: 'nearest' });
+}
+
+function renderScheduleDetail(sc) {
+  const box = $('scheduleDetail');
+  if (!box) return;
+  if (!sc) {
+    box.innerHTML = '<div class="subtitle">Select a schedule to inspect its ID, next run, prompt, gate command, and controls.</div>';
+    return;
+  }
+  const who = sc.target_name || sc.target_agent_id || 'Unassigned';
+  const nextLocal = sc.next_run_unix ? fmtLocalScheduleTime(sc.next_run_unix) : (sc.state === 'done' || sc.state === 'cancelled' ? 'Finished' : '—');
+  const spec = sc.kind === 'at' ? `One-off at ${fmtLocalScheduleTime(sc.at_unix)}` : `Cron: ${sc.cron_expr || '—'}`;
+  const plWarn = sc.peerlink_active
+    ? '<div class="note-banner">Still active in peerlink (~/.peerlink/schedules.json). Cancel/disable it in peerlink before enabling in Crewbell.</div>'
+    : '';
+  const actions = [];
+  if (sc.state === 'waiting_approval') {
+    actions.push(`<button class="btn primary" data-sched-approve="${esc(sc.id)}" data-enable="0">Approve (keep paused)</button>`);
+    actions.push(`<button class="btn" data-sched-approve="${esc(sc.id)}" data-enable="1">Approve &amp; Turn On</button>`);
+  } else if (sc.state === 'paused') {
+    actions.push(`<button class="btn primary" data-sched-toggle="${esc(sc.id)}" data-enable="1">Turn On</button>`);
+  } else if (sc.state === 'on') {
+    actions.push(`<button class="btn" data-sched-toggle="${esc(sc.id)}" data-enable="0">Pause</button>`);
+  }
+  box.innerHTML = `
+    <div class="card-top">
+      <div class="meta">
+        <button type="button" class="sched-id-btn" data-copy-sched="${esc(sc.id)}" title="Click to copy schedule ID ${esc(sc.id)}">${esc(sc.id)} ⧉</button>
+        ${scheduleStateBadge(sc.state)}
+      </div>
+      <span class="chip neutral">${esc(sc.space || 'default')}</span>
+    </div>
+    <div><strong>${esc(schedulePlainTitle(sc))}</strong></div>
+    <div class="agent-head" style="gap:8px">
+      ${avatarHTML({ name: who, agentId: sc.target_agent_id, size: 'xs' })}
+      <span>${esc(who)}</span>
+      <span class="id-tag">${esc(sc.target_agent_id || '')}</span>
+    </div>
+    <div class="subtitle"><strong>Next run (local):</strong> ${esc(nextLocal)}</div>
+    <div class="subtitle"><strong>Schedule:</strong> ${esc(spec)}</div>
+    ${sc.cwd ? `<div class="subtitle"><strong>Folder:</strong> <code>${esc(sc.cwd)}</code></div>` : ''}
+    ${plWarn}
+    ${sc.prompt ? `<div class="subtitle"><strong>Prompt:</strong></div><pre class="wf-pre">${esc(sc.prompt)}</pre>` : ''}
+    ${sc.prompt_file ? `<div class="subtitle"><strong>Prompt file:</strong> <code>${esc(sc.prompt_file)}</code></div>` : ''}
+    ${sc.gate_cmd ? `<div class="subtitle"><strong>Gate command:</strong></div><pre class="wf-pre">${esc(sc.gate_cmd)}</pre>` : ''}
+    ${sc.last_run_at || sc.last_status ? `<div class="subtitle">Last run: ${esc(sc.last_status || '—')} ${sc.last_run_at ? `(${fmtLocalScheduleTime(sc.last_run_at)})` : ''} ${sc.last_note ? `· ${esc(sc.last_note)}` : ''}</div>` : ''}
+    ${actions.length ? `<div class="card-actions">${actions.join('')}</div>` : ''}
+  `;
+  box.querySelectorAll('[data-sched-toggle]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        await api('PATCH', `/v1/schedules/${encodeURIComponent(b.dataset.schedToggle)}`, { enabled: b.dataset.enable === '1' });
+        showToast(`${b.dataset.enable === '1' ? 'Enabled' : 'Paused'} ${b.dataset.schedToggle}`);
+        refreshAll(false);
+      } catch (e) { showToast(e.message); }
+    });
+  });
+  box.querySelectorAll('[data-sched-approve]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        await api('POST', `/v1/schedules/${encodeURIComponent(b.dataset.schedApprove)}/approve`, { enable: b.dataset.enable === '1' });
+        showToast(`Approved ${b.dataset.schedApprove}`);
+        refreshAll(false);
+      } catch (e) { showToast(e.message); }
+    });
+  });
+}
+
+function renderSchedules(schedules) {
+  allSchedules = schedules || [];
+  allSchedulesById = {};
+  for (const sc of allSchedules) {
+    if (sc && sc.id) allSchedulesById[String(sc.id).toLowerCase()] = sc;
+  }
+  const activeCount = allSchedules.filter((s) => s.state !== 'done' && s.state !== 'cancelled').length;
+  const cntEl = $('navScheduleCount');
+  if (cntEl) cntEl.textContent = String(activeCount);
+
+  const root = $('scheduleList');
+  if (!root) return;
+  const q = String($('schedSearchInput')?.value || '').trim().toLowerCase();
+  const flt = $('schedStateFilter')?.value || 'active_paused';
+
+  const filtered = allSchedules.filter((sc) => {
+    if (flt === 'active_paused' && (sc.state === 'done' || sc.state === 'cancelled')) return false;
+    if (flt === 'on' && sc.state !== 'on') return false;
+    if (flt === 'paused' && sc.state !== 'paused') return false;
+    if (flt === 'waiting_approval' && sc.state !== 'waiting_approval') return false;
+    if (flt === 'done' && sc.state !== 'done' && sc.state !== 'cancelled') return false;
+    if (q) {
+      const hay = `${sc.id} ${schedulePlainTitle(sc)} ${sc.target_name || ''} ${sc.target_agent_id || ''} ${sc.prompt || ''} ${sc.gate_cmd || ''} ${sc.state || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    root.innerHTML = `<div class="empty">${q ? `No schedules matching "${esc(q)}".` : 'No schedules in this view.'}</div>`;
+    renderScheduleDetail(selectedScheduleId ? allSchedulesById[String(selectedScheduleId).toLowerCase()] : null);
+    return;
+  }
+  if (!selectedScheduleId || !allSchedulesById[String(selectedScheduleId).toLowerCase()]) {
+    selectedScheduleId = filtered[0].id;
+  }
+
+  root.innerHTML = filtered.map((sc) => {
+    const who = sc.target_name || sc.target_agent_id || 'Unassigned';
+    const nextLocal = sc.next_run_unix ? fmtLocalScheduleTime(sc.next_run_unix) : (sc.state === 'done' || sc.state === 'cancelled' ? 'Finished' : '—');
+    return `<div class="card sched-row ${selectedScheduleId === sc.id ? 'selected' : ''}" data-sched-id="${esc(sc.id)}">
+      <div class="card-top" style="margin-bottom:4px">
+        <div class="meta">
+          <button type="button" class="sched-id-btn" data-copy-sched="${esc(sc.id)}" title="Copy ${esc(sc.id)}">${esc(sc.id)} ⧉</button>
+          <strong>${esc(schedulePlainTitle(sc))}</strong>
+        </div>
+        ${scheduleStateBadge(sc.state)}
+      </div>
+      <div class="meta" style="justify-content:space-between">
+        <span class="agent-head" style="gap:6px">${avatarHTML({ name: who, agentId: sc.target_agent_id, size: 'xs' })}<span>${esc(who)}</span></span>
+        <span class="subtitle" style="margin:0;font-size:12px">Next: <strong>${esc(nextLocal)}</strong></span>
+      </div>
+    </div>`;
+  }).join('');
+
+  root.querySelectorAll('[data-sched-id]').forEach((el) => {
+    el.addEventListener('click', () => {
+      selectedScheduleId = el.dataset.schedId;
+      renderSchedules(allSchedules);
+    });
+  });
+  renderScheduleDetail(allSchedulesById[String(selectedScheduleId).toLowerCase()] || filtered[0]);
 }
 
 function drawWorkflowEdges() {
@@ -1230,12 +1451,13 @@ async function refreshAll(isBackground = false) {
   if (!hasLoadedOnce) renderInitialSkeletons();
   try {
     // Fast core endpoints first — never block Inbox/Agents on /v1/cost!
-    const [status, inbox, digest, agents, tasks, rules, wfs, wfRuns, org, settings, devices] = await Promise.all([
+    const [status, inbox, digest, agents, tasks, schedulesResp, rules, wfs, wfRuns, org, settings, devices] = await Promise.all([
       api('GET', '/v1/status'),
       api('GET', '/v1/inbox?status=open'),
       api('GET', '/v1/digest'),
       api('GET', '/v1/agents'),
       api('GET', '/v1/tasks'),
+      api('GET', '/v1/schedules'),
       api('GET', '/v1/rules'),
       api('GET', '/v1/workflows'),
       api('GET', '/v1/workflow-runs'),
@@ -1247,6 +1469,7 @@ async function refreshAll(isBackground = false) {
     setHubConnectionState(true);
     runtimeModels = (settings && settings.runtime_models) || {};
     updateAgentAvatarIndex(agents.agents || []);
+    renderSchedules((schedulesResp && schedulesResp.schedules) || []);
     $('hubStatus').textContent = `Hub v${status.version} · Live`;
     $('hubMeta').textContent = `${status.agents} agents · ${status.inbox_open} in Inbox`;
     renderInbox(inbox.items || [], isBackground);
@@ -1285,6 +1508,7 @@ window.updateInboxBadge = updateInboxBadge;
 window.renderOpenInboxCards = renderInbox;
 window.CrewbellAvatar = { html: avatarHTML, resolveUrl: resolveAvatarUrl };
 window.CrewbellTime = { short: formatShortTime, full: formatFullTime, badge: timeBadgeHTML };
+window.CrewbellSchedules = { linkify: linkifyScheduleIds, open: openScheduleById };
 applyTheme(localStorage.getItem('crewbell-theme') || 'light');
 initNav();
 if (window.CrewbellDevices) window.CrewbellDevices.initDevicesUI();
