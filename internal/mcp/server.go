@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -371,6 +372,12 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 		if text == "" {
 			return "text is required", true
 		}
+		fromName := agentID
+		callerSpace := ""
+		if a, err := s.store.GetAgent(agentID); err == nil {
+			fromName = a.CanonicalName
+			callerSpace = a.Space
+		}
 		to := strArg("to")
 		toKind, toRef := "agent", to
 		if strings.EqualFold(to, "user") || to == "" {
@@ -378,19 +385,14 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 		} else if strings.HasPrefix(strings.ToLower(to), "space:") {
 			toKind, toRef = "space", strings.TrimPrefix(to, "space:")
 		} else {
-			// Resolve peer by canonical name in caller's space if not an agent id.
-			if agents, err := s.store.ListAgents(""); err == nil {
-				for _, a := range agents {
-					if strings.EqualFold(a.CanonicalName, to) || a.ID == to {
-						toRef = a.ID
-						break
-					}
-				}
+			// Resolve peer by exact ID or canonical name, preferring live agents over held copies.
+			resolved, err := s.store.ResolveAgentRef(to, callerSpace)
+			if errors.Is(err, store.ErrAmbiguousAgent) {
+				return err.Error(), true
 			}
-		}
-		fromName := agentID
-		if a, err := s.store.GetAgent(agentID); err == nil {
-			fromName = a.CanonicalName
+			if err == nil {
+				toRef = resolved.ID
+			}
 		}
 		expects, _ := args["expects_reply"].(bool)
 		var opts []string

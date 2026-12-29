@@ -129,3 +129,50 @@ func TestMCPToolParityAdditions(t *testing.T) {
 		t.Fatalf("unexpected clear_context callback: %q", got)
 	}
 }
+
+func TestMCPSendMessageResolvesLiveOverHeldAndRejectsAmbiguous(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	broker := delivery.NewBroker(st, log)
+
+	ctx := context.Background()
+	caller, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Ken Johnson", Space: "cave", Status: "online"})
+	held, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Linc-Neon", Space: "cave", Status: "held"})
+	live, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "linc-neon", Space: "projects", Status: "online"})
+	dup1, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Twin", Space: "alpha", Status: "online"})
+	dup2, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Twin", Space: "beta", Status: "online"})
+
+	srv := NewWithServices(st, broker, nil)
+
+	// 1. Sending by name hits live a3 (projects) instead of held a2 (cave).
+	out, _ := srv.HandleRequest(ctx, caller.ID, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_message","arguments":{"to":"linc-neon","text":"hello live"}}}`))
+	if strings.Contains(string(out), "still on peerlink (held)") {
+		t.Fatalf("should not have routed to held copy: %s", out)
+	}
+	dueLive, _ := broker.PullDue(ctx, live.ID)
+	dueHeld, _ := broker.PullDue(ctx, held.ID)
+	if len(dueLive) != 1 || len(dueHeld) != 0 {
+		t.Fatalf("expected 1 delivery to live (%d) and 0 to held (%d)", len(dueLive), len(dueHeld))
+	}
+
+	// 2. Sending by explicit held ID still queues for held copy.
+	out, _ = srv.HandleRequest(ctx, caller.ID, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_message","arguments":{"to":"`+held.ID+`","text":"explicit held"}}}`))
+	if !strings.Contains(string(out), "still on peerlink (held)") {
+		t.Fatalf("expected held notice when targeting by explicit ID: %s", out)
+	}
+
+	// 3. Ambiguous live name returns isError with both IDs and sends nothing.
+	out, _ = srv.HandleRequest(ctx, caller.ID, []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send_message","arguments":{"to":"Twin","text":"which one?"}}}`))
+	if !strings.Contains(string(out), `"isError":true`) || !strings.Contains(string(out), dup1.ID) || !strings.Contains(string(out), dup2.ID) {
+		t.Fatalf("expected ambiguity error listing %s and %s, got: %s", dup1.ID, dup2.ID, out)
+	}
+	due1, _ := broker.PullDue(ctx, dup1.ID)
+	due2, _ := broker.PullDue(ctx, dup2.ID)
+	if len(due1) != 0 || len(due2) != 0 {
+		t.Fatalf("ambiguous send should not deliver to either agent (got %d, %d)", len(due1), len(due2))
+	}
+}

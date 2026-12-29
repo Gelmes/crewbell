@@ -170,9 +170,9 @@ func (r *Runner) OnTaskUpdated(ctx context.Context, task store.Task) {
 
 func (r *Runner) dispatchStep(ctx context.Context, p store.Pipeline, run *store.PipelineRun, stepIdx int, prevOutput string) error {
 	step := p.Steps[stepIdx]
-	targetID := r.resolveAgent(step.AgentRef)
-	if targetID == "" {
-		return fmt.Errorf("step %d agent %q not found", stepIdx+1, step.AgentRef)
+	targetID, err := r.resolveAgent(step.AgentRef, p.Space)
+	if err != nil {
+		return fmt.Errorf("step %d agent %q: %w", stepIdx+1, step.AgentRef, err)
 	}
 	title := fmt.Sprintf("[Pipeline %s · Step %d/%d] %s", p.Name, stepIdx+1, len(p.Steps), step.Name)
 	task, err := r.store.CreateTask(ctx, store.Task{
@@ -234,20 +234,10 @@ func (r *Runner) promoteNextQueued(ctx context.Context, p store.Pipeline) {
 	}
 }
 
-func (r *Runner) resolveAgent(ref string) string {
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return ""
+func (r *Runner) resolveAgent(ref, space string) (string, error) {
+	a, err := r.store.ResolveAgentRef(ref, space)
+	if err != nil {
+		return "", err
 	}
-	if a, err := r.store.GetAgent(ref); err == nil {
-		return a.ID
-	}
-	if agents, err := r.store.ListAgents(""); err == nil {
-		for _, a := range agents {
-			if strings.EqualFold(a.CanonicalName, ref) {
-				return a.ID
-			}
-		}
-	}
-	return ""
+	return a.ID, nil
 }

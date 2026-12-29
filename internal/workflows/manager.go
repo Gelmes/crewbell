@@ -620,18 +620,17 @@ func (m *Manager) dispatchNode(ctx context.Context, wf Workflow, run *Run, n Nod
 }
 
 func (m *Manager) resolveNodeAgent(space string, n Node) (store.Agent, error) {
+	if strings.TrimSpace(n.Agent) != "" {
+		ref := strings.TrimSpace(n.Agent)
+		ag, err := m.store.ResolveAgentRef(ref, space)
+		if err != nil {
+			return store.Agent{}, fmt.Errorf("node %q: agent %q: %w", n.ID, ref, err)
+		}
+		return ag, nil
+	}
 	agents, err := m.store.ListAgents("")
 	if err != nil {
 		return store.Agent{}, err
-	}
-	if strings.TrimSpace(n.Agent) != "" {
-		ref := strings.TrimSpace(n.Agent)
-		for _, a := range agents {
-			if a.ID == ref || strings.EqualFold(a.CanonicalName, ref) {
-				return a, nil
-			}
-		}
-		return store.Agent{}, fmt.Errorf("node %q: agent %q not found", n.ID, ref)
 	}
 	if strings.TrimSpace(n.Role) != "" {
 		role := strings.TrimSpace(n.Role)

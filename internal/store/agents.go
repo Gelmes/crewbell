@@ -4,13 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
 
 var (
-	ErrNotFound  = errors.New("not found")
-	ErrNameTaken = errors.New("agent name already taken in this space")
+	ErrNotFound       = errors.New("not found")
+	ErrNameTaken      = errors.New("agent name already taken in this space")
+	ErrAmbiguousAgent = errors.New("ambiguous agent reference")
 )
 
 // Space is a declared team boundary.
@@ -194,6 +197,109 @@ func (s *Store) ListAgents(space string) ([]Agent, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+func agentStatusTier(status string) int {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "online":
+		return 0
+	case "sleeping":
+		return 1
+	case "held":
+		return 3
+	default:
+		return 2
+	}
+}
+
+// ResolveAgentRef resolves an agent by exact ID or case-insensitive CanonicalName.
+// Exact ID matches immediately (including held agents, so explicit ID targeting works).
+// For name matches across non-retired agents:
+//  1. Live agents beat held copies, ranked by status tier:
+//     online > sleeping > other non-held (offline/stuck/etc.) > held.
+//  2. Within the best status tier, agents in preferSpace beat other spaces.
+//  3. If multiple live agents remain tied (same tier and same space match),
+//     ResolveAgentRef returns ErrAmbiguousAgent listing their IDs rather than
+//     silently picking one.
+//  4. If multiple held copies remain tied (no live match exists), tie-break
+//     deterministically by LastSeenAt descending, then ID ascending.
+func (s *Store) ResolveAgentRef(ref, preferSpace string) (Agent, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return Agent{}, ErrNotFound
+	}
+	if a, err := s.GetAgent(ref); err == nil {
+		return a, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return Agent{}, err
+	}
+	agents, err := s.ListAgents("")
+	if err != nil {
+		return Agent{}, err
+	}
+	var matches []Agent
+	for _, a := range agents {
+		if strings.EqualFold(strings.TrimSpace(a.CanonicalName), ref) {
+			matches = append(matches, a)
+		}
+	}
+	if len(matches) == 0 {
+		return Agent{}, ErrNotFound
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+
+	minTier := agentStatusTier(matches[0].Status)
+	for _, a := range matches[1:] {
+		if t := agentStatusTier(a.Status); t < minTier {
+			minTier = t
+		}
+	}
+	var best []Agent
+	for _, a := range matches {
+		if agentStatusTier(a.Status) == minTier {
+			best = append(best, a)
+		}
+	}
+	if len(best) == 1 {
+		return best[0], nil
+	}
+
+	pref := strings.ToLower(strings.TrimSpace(preferSpace))
+	if pref != "" {
+		var inSpace []Agent
+		for _, a := range best {
+			if strings.ToLower(strings.TrimSpace(a.Space)) == pref {
+				inSpace = append(inSpace, a)
+			}
+		}
+		if len(inSpace) == 1 {
+			return inSpace[0], nil
+		}
+		if len(inSpace) > 1 {
+			best = inSpace
+		}
+	}
+
+	// Multiple live agents share this name in the same tier and cannot be disambiguated by space.
+	if minTier < 3 {
+		sort.Slice(best, func(i, j int) bool { return best[i].ID < best[j].ID })
+		parts := make([]string, 0, len(best))
+		for _, a := range best {
+			parts = append(parts, fmt.Sprintf("%s (%s, %s)", a.ID, a.Space, a.Status))
+		}
+		return Agent{}, fmt.Errorf("%w %q: multiple live agents match (%s); specify an agent ID", ErrAmbiguousAgent, ref, strings.Join(parts, ", "))
+	}
+
+	// Held-only tie-break: most recently seen, then lowest ID.
+	sort.Slice(best, func(i, j int) bool {
+		if best[i].LastSeenAt != best[j].LastSeenAt {
+			return best[i].LastSeenAt > best[j].LastSeenAt
+		}
+		return best[i].ID < best[j].ID
+	})
+	return best[0], nil
 }
 
 func (s *Store) UpdateAgentFields(ctx context.Context, id string, fn func(a *Agent)) (Agent, error) {
