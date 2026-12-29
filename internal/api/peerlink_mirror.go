@@ -259,10 +259,18 @@ func mirrorFirstLine(s string, maxRunes int) string {
 		line = strings.TrimSpace(line[:idx])
 	}
 	r := []rune(line)
-	if len(r) > maxRunes {
-		return string(r[:maxRunes-1]) + "…"
+	if len(r) <= maxRunes {
+		return line
 	}
-	return line
+	cut := maxRunes - 1
+	// Cut at the last whitespace boundary in the back half so we never slice mid-word.
+	for i := cut; i >= maxRunes/2; i-- {
+		if r[i] == ' ' || r[i] == '\t' {
+			cut = i
+			break
+		}
+	}
+	return strings.TrimRight(string(r[:cut]), " \t,;:.-") + "…"
 }
 
 // SyncPeerlinkMirror polls the local peerlink daemon's client HTTP API when enabled,
@@ -571,6 +579,20 @@ func (s *Server) forwardMirroredResolution(ctx context.Context, it store.InboxIt
 		payload := map[string]any{"kind": "task", "id": meta.PeerlinkID, "action": action, "text": note}
 		status, body, err = peerlinkPostJSON(ctx, baseURL, tok, "/api/client/inbox", payload)
 	case "fyi":
+		if !isDismissResolution(res) && meta.PeerlinkWho != "" {
+			// Custom answer on a mirrored FYI: deliver the owner's words to the peerlink agent, then dismiss the FYI.
+			sendBody := map[string]any{
+				"to":   meta.PeerlinkWho,
+				"text": fmt.Sprintf("Reply to %s (%s): %s", meta.PeerlinkID, it.Title, res),
+			}
+			sStatus, sBody, sErr := peerlinkPostJSON(ctx, baseURL, tok, "/api/client/send", sendBody)
+			if sErr != nil {
+				return true, fmt.Errorf("peerlink daemon unreachable: %w", sErr)
+			}
+			if sStatus < 200 || sStatus >= 300 {
+				return true, fmt.Errorf("peerlink rejected reply (%d): %s", sStatus, truncateRunes(sBody, 240))
+			}
+		}
 		status, body, err = peerlinkPostJSON(ctx, baseURL, tok, "/api/client/messages/"+url.PathEscape(meta.PeerlinkID)+"/dismiss", map[string]any{})
 	default:
 		return true, fmt.Errorf("unsupported mirrored peerlink kind %q", meta.PeerlinkKind)
@@ -587,4 +609,45 @@ func (s *Server) forwardMirroredResolution(ctx context.Context, it store.InboxIt
 		return true, nil
 	}
 	return true, fmt.Errorf("peerlink rejected reply (%d): %s", status, truncateRunes(body, 240))
+}
+
+// forwardMirroredAsk sends a follow-up question for a mirrored peerlink Inbox item via
+// peerlink's POST /api/client/send, which sets reply_to=None and therefore NEVER closes
+// the original question in peerlink.
+func (s *Server) forwardMirroredAsk(ctx context.Context, it store.InboxItem, asker, question string) (string, string, error) {
+	meta, ok := parsePeerlinkMirrorMeta(it.PayloadJSON)
+	if !ok {
+		return "", "", nil
+	}
+	tok := s.peerlinkMirrorToken()
+	if tok == "" {
+		return "", "", fmt.Errorf("peerlink mirror token is not configured")
+	}
+	target := strings.TrimSpace(meta.PeerlinkWho)
+	if target == "" {
+		return "", "", fmt.Errorf("mirrored peerlink item has no target agent")
+	}
+	baseURL := s.peerlinkMirrorURL()
+	msgText := fmt.Sprintf("%s asks about %s (%s): %s\n(Your original Inbox item %s stays open — reply to %s with your answer.)",
+		asker, meta.PeerlinkID, it.Title, question, meta.PeerlinkID, asker)
+	status, body, err := peerlinkPostJSON(ctx, baseURL, tok, "/api/client/send", map[string]any{
+		"to":   target,
+		"text": msgText,
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("peerlink daemon unreachable: %w", err)
+	}
+	if status == http.StatusNotFound {
+		return "", "", fmt.Errorf("%s is not running in peerlink (%s)", target, truncateRunes(body, 160))
+	}
+	if status < 200 || status >= 300 {
+		return "", "", fmt.Errorf("peerlink rejected ask (%d): %s", status, truncateRunes(body, 240))
+	}
+	var resp struct {
+		ID   string `json:"id"`
+		Note string `json:"note"`
+	}
+	_ = json.Unmarshal([]byte(body), &resp)
+	s.log.Info("peerlink.mirror_asked", "item", it.ID, "peerlink_id", meta.PeerlinkID, "to", target, "sent_id", resp.ID)
+	return resp.ID, resp.Note, nil
 }

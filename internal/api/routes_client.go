@@ -592,11 +592,25 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 	}
 	var body struct {
 		Resolution string `json:"resolution"`
+		Note       string `json:"note"`
 	}
-	if err := readJSON(r, &body); err != nil || strings.TrimSpace(body.Resolution) == "" {
+	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "resolution is required")
 		return
 	}
+	resText := strings.TrimSpace(body.Resolution)
+	if note := strings.TrimSpace(body.Note); note != "" {
+		if resText == "" {
+			resText = note
+		} else {
+			resText = resText + "\n\nNote: " + note
+		}
+	}
+	if resText == "" {
+		writeErr(w, http.StatusBadRequest, "resolution is required")
+		return
+	}
+	body.Resolution = resText
 	id := r.PathValue("id")
 	existing, existErr := s.store.GetInboxItem(id)
 	if existErr == nil && !isOwner && isOwnerOnlyInboxKind(existing.Kind) {

@@ -454,11 +454,21 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var body struct {
 		Resolution string `json:"resolution"`
+		Note       string `json:"note"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	resText := strings.TrimSpace(body.Resolution)
+	if note := strings.TrimSpace(body.Note); note != "" {
+		if resText == "" {
+			resText = note
+		} else {
+			resText = resText + "\n\nNote: " + note
+		}
+	}
+	body.Resolution = resText
 	// Pre-check schedule_approval guard BEFORE resolving so a blocked schedule stays open.
 	curItem, curErr := s.store.GetInboxItem(id)
 	if curErr == nil && curItem.Kind == "schedule_approval" &&

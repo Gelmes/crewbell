@@ -161,6 +161,13 @@ h1 { font-size: 24px; font-weight: 800; letter-spacing: -.03em; }
 .btn[disabled] { opacity: .55; cursor: not-allowed; }
 .card-error { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; padding: 7px 10px; border-radius: 8px; background: var(--red-soft); color: var(--red); font-size: 12.5px; font-weight: 500; }
 
+/* Inbox custom response / Ask + Send as answer composer */
+.inbox-composer { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.inbox-draft { width: 100%; min-height: 36px; max-height: 180px; resize: vertical; border: 1px solid var(--border); background: var(--bg); color: var(--text); border-radius: 8px; padding: 7px 10px; font-size: 13px; font-family: inherit; line-height: 1.4; overflow-y: auto; }
+.inbox-draft:focus { outline: none; border-color: var(--copper); box-shadow: 0 0 0 2px var(--copper-soft); }
+.inbox-composer-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.inbox-composer-hint { font-size: 11.5px; color: var(--muted); margin-left: auto; }
+
 /* Prominent top Reconnecting banner */
 .reconnect-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;

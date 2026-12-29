@@ -480,6 +480,43 @@ let hasLoadedOnce = false;
 let hubDisconnected = false;
 const resolvingIds = new Set();
 const dismissedPendingIds = new Set();
+const inboxDrafts = {}; // itemId -> unsent custom response text (preserved across polls)
+
+function autoGrowTextarea(ta) {
+  if (!ta) return;
+  ta.style.height = 'auto';
+  ta.style.height = `${Math.min(180, Math.max(36, ta.scrollHeight))}px`;
+}
+
+function trimWords(s, maxLen) {
+  const str = String(s || '').trim();
+  if (str.length <= maxLen) return str;
+  let cut = maxLen - 1;
+  const sp = str.lastIndexOf(' ', cut);
+  if (sp >= Math.floor(maxLen / 2)) cut = sp;
+  return str.slice(0, cut).replace(/[\s,;:.-]+$/, '') + '…';
+}
+
+function dedupeTitleAndBody(rawTitle, rawBody) {
+  const title = String(rawTitle || '').trim();
+  const body = String(rawBody || '').trim();
+  if (!body) return { title: trimWords(title, 90), body: '' };
+  if (!title) return { title: '', body };
+  // Exact match: show once in body (or title), never twice.
+  if (body === title) return { title: trimWords(title, 90), body: '' };
+  // If title is a truncated prefix of body's start (e.g. "D:\Family Photos fro…"), don't show the cut-off snippet above the full body.
+  if (title.endsWith('…')) {
+    const prefix = title.slice(0, -1).trim();
+    if (prefix.length >= 12 && body.startsWith(prefix)) {
+      return { title: '', body };
+    }
+  }
+  // If body starts with the full title followed by newline(s), strip the repeated first line from body.
+  if (body.startsWith(title + '\n')) {
+    return { title, body: body.slice(title.length + 1).trim() };
+  }
+  return { title: trimWords(title, 90), body };
+}
 
 function prefersReducedMotion() {
   return typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -591,7 +628,7 @@ function animateCardExit(card, onDone) {
 function setCardLocked(card, locked, activeBtn) {
   if (!card) return;
   card.classList.toggle('card-pending', locked);
-  card.querySelectorAll('button, input').forEach((el) => {
+  card.querySelectorAll('button, input, textarea').forEach((el) => {
     el.disabled = locked;
   });
   if (activeBtn) {
@@ -620,7 +657,7 @@ function showCardError(card, msg, onRetry) {
   card.appendChild(box);
 }
 
-async function resolveInbox(id, resolution, cardEl, btnEl, itemKind) {
+async function resolveInbox(id, resolution, cardEl, btnEl, itemKind, extraNote) {
   if (hubDisconnected) {
     showToast('Hub disconnected — waiting to reconnect before sending.');
     return;
@@ -629,7 +666,10 @@ async function resolveInbox(id, resolution, cardEl, btnEl, itemKind) {
   resolvingIds.add(id);
 
   const card = cardEl || document.querySelector(`article.card[data-inbox-id="${CSS.escape(id)}"]`);
-  const isDismiss = itemKind === 'fyi' || /^(dismiss|dismissed)$/i.test(String(resolution || '').trim());
+  const draftText = extraNote !== undefined ? String(extraNote || '').trim() : String(inboxDrafts[id] || '').trim();
+  const isCustomAnswer = extraNote === '__CUSTOM__';
+  const noteToSend = isCustomAnswer ? '' : draftText;
+  const isDismiss = !isCustomAnswer && !noteToSend && (itemKind === 'fyi' || /^(dismiss|dismissed)$/i.test(String(resolution || '').trim()));
 
   setCardLocked(card, true, btnEl);
 
@@ -645,6 +685,7 @@ async function resolveInbox(id, resolution, cardEl, btnEl, itemKind) {
     animateCardExit(card);
     try {
       await api('POST', `/v1/inbox/${encodeURIComponent(id)}/resolve`, { resolution });
+      delete inboxDrafts[id];
       showToast(`Dismissed ${id}`);
       resolvingIds.delete(id);
       dismissedPendingIds.delete(id);
@@ -665,20 +706,44 @@ async function resolveInbox(id, resolution, cardEl, btnEl, itemKind) {
     return;
   }
 
-  // Approvals & answers: keep card locked with "Sending..." until server accepts; never look done if it fails.
+  // Approvals & answers (including button + typed note or custom answer): keep card locked with "Sending..." until server accepts.
   try {
-    await api('POST', `/v1/inbox/${encodeURIComponent(id)}/resolve`, { resolution });
+    const payload = noteToSend ? { resolution, note: noteToSend } : { resolution };
+    await api('POST', `/v1/inbox/${encodeURIComponent(id)}/resolve`, payload);
+    delete inboxDrafts[id];
     lastOpenInboxItems = lastOpenInboxItems.filter((x) => x.id !== id);
     updateInboxBadge(lastOpenInboxItems.length);
     animateCardExit(card, () => {
       resolvingIds.delete(id);
       refreshInboxOnly();
     });
-    showToast(`Resolved ${id}: ${resolution}`);
+    showToast(`Resolved ${id}: ${noteToSend ? `${resolution} (+ note)` : resolution}`);
   } catch (e) {
     resolvingIds.delete(id);
     setCardLocked(card, false, btnEl);
-    showCardError(card, `Couldn't send: ${e.message}`, () => resolveInbox(id, resolution, card, btnEl, itemKind));
+    showCardError(card, `Couldn't send: ${e.message}`, () => resolveInbox(id, resolution, card, btnEl, itemKind, extraNote));
+    showToast(e.message);
+  }
+}
+
+async function askInbox(id, text, cardEl, btnEl) {
+  if (hubDisconnected) {
+    showToast('Hub disconnected — waiting to reconnect before sending.');
+    return;
+  }
+  const card = cardEl || document.querySelector(`article.card[data-inbox-id="${CSS.escape(id)}"]`);
+  setCardLocked(card, true, btnEl);
+  try {
+    const res = await api('POST', `/v1/inbox/${encodeURIComponent(id)}/ask`, { text });
+    delete inboxDrafts[id];
+    const ta = card ? card.querySelector('.inbox-draft') : null;
+    if (ta) { ta.value = ''; autoGrowTextarea(ta); }
+    setCardLocked(card, false, btnEl);
+    showToast((res && res.notice) ? res.notice : `Sent question for ${id} (item stays open)`);
+    refreshInboxOnly();
+  } catch (e) {
+    setCardLocked(card, false, btnEl);
+    showCardError(card, `Couldn't ask: ${e.message}`, () => askInbox(id, text, card, btnEl));
     showToast(e.message);
   }
 }
@@ -691,13 +756,7 @@ async function refreshInboxOnly() {
   } catch { /* next background poll handles reconnect banner */ }
 }
 
-async function askInbox(id, text) {
-  try {
-    const res = await api('POST', `/v1/inbox/${encodeURIComponent(id)}/ask`, { text });
-    showToast((res && res.notice) ? res.notice : `Sent question to agent for ${id}`);
-    refreshAll(false);
-  } catch (e) { showToast(e.message); }
-}
+// askInbox is defined alongside resolveInbox above.
 
 function updateInboxBadge(count) {
   const n = Math.max(0, Number(count) || 0);
@@ -739,8 +798,11 @@ function renderInbox(items, isBackground = false) {
     const dupWarn = it.peerlink_active
       ? `<div class="note-banner">Warning: this schedule is still active in peerlink. Pause it in peerlink first to avoid double runs.</div>`
       : '';
-    const heldNote = it.agent_held
+    const heldNote = it.agent_held && !it.via_peerlink
       ? `<div class="note-banner">This agent is still on peerlink (held in Crewbell); Crewbell will not wake a second copy.</div>`
+      : '';
+    const offlinePeerlinkNote = it.peerlink_offline
+      ? `<div class="note-banner">${esc(who || 'This agent')} is not currently running in peerlink.</div>`
       : '';
     const threadHTML = (it.thread && it.thread.length)
       ? `<div class="stack" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border)">${it.thread.map((m) => {
@@ -755,12 +817,15 @@ function renderInbox(items, isBackground = false) {
           return `<div class="thread-msg">${av}<div class="thread-msg-body"><strong>${esc(senderName)}:</strong> ${linkifyScheduleIds(esc(m.text))} ${m.ts ? timeBadgeHTML(m.ts) : ''}</div></div>`;
         }).join('')}</div>`
       : '';
-    const askForm = who && who !== 'user' && !it.via_peerlink
-      ? `<form class="term-input-form" data-askform="${esc(it.id)}" style="margin-top:10px">
-          <input type="text" placeholder="Reply / ask ${esc(who)} about this…" autocomplete="off">
-          <button class="btn" type="submit">Ask</button>
-        </form>`
-      : '';
+    const savedDraft = inboxDrafts[it.id] || '';
+    const composerHTML = `<div class="inbox-composer" data-composer="${esc(it.id)}" data-kind="${esc(it.kind)}">
+        <textarea class="inbox-draft" rows="1" placeholder="Add details, ask ${esc(who || 'the agent')} a question, or write your own answer…">${esc(savedDraft)}</textarea>
+        <div class="inbox-composer-actions">
+          ${who && who !== 'user' ? `<button class="btn" type="button" data-ask-btn="${esc(it.id)}">Ask (keeps open)</button>` : ''}
+          <button class="btn primary" type="button" data-custom-answer="${esc(it.id)}" data-kind="${esc(it.kind)}">Send as my answer (closes)</button>
+          <span class="inbox-composer-hint">Typing here + tapping a button above sends your note with that choice.</span>
+        </div>
+      </div>`;
     const cardAvatar = who && who !== 'user'
       ? avatarHTML({ name: who, agentId: it.agent_id, avatarUrl: it.agent_avatar_url, size: 'sm' })
       : '';
@@ -768,6 +833,7 @@ function renderInbox(items, isBackground = false) {
       ? `<button type="button" class="sched-link" data-jump-sched="${esc(it.ref_id)}" title="Open schedule ${esc(it.ref_id)}">${esc(it.ref_id)}</button>`
       : '';
     const timeEl = timeBadgeHTML(it.created_at);
+    const { title: displayTitle, body: displayBody } = dedupeTitleAndBody(it.title, it.body);
     return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}" data-inbox-id="${esc(it.id)}">
       <div class="card-top">
         <div class="meta">
@@ -776,7 +842,7 @@ function renderInbox(items, isBackground = false) {
           ${schedRefChip}
           ${whoChip}
           ${viaChip}
-          <strong>${linkifyScheduleIds(esc(it.title))}</strong>
+          ${displayTitle ? `<strong>${linkifyScheduleIds(esc(displayTitle))}</strong>` : ''}
           <span class="chip neutral">${esc(it.space || 'default')}</span>
           <span class="id-tag">${esc(it.id)}</span>
         </div>
@@ -784,23 +850,42 @@ function renderInbox(items, isBackground = false) {
       </div>
       ${dupWarn}
       ${heldNote}
-      ${it.body ? `<div style="white-space:pre-wrap">${linkifyScheduleIds(esc(it.body))}</div>` : ''}
+      ${offlinePeerlinkNote}
+      ${displayBody ? `<div style="white-space:pre-wrap">${linkifyScheduleIds(esc(displayBody))}</div>` : ''}
       ${threadHTML}
       <div class="card-actions">${opts}${fallback}</div>
-      ${askForm}
+      ${composerHTML}
     </article>`;
   }).join('');
   root.querySelectorAll('[data-resolve]').forEach((b) => {
     b.addEventListener('click', () => resolveInbox(b.dataset.resolve, b.dataset.val, b.closest('article.card'), b, b.dataset.kind));
   });
-  root.querySelectorAll('[data-askform]').forEach((form) => {
-    form.addEventListener('submit', (ev) => {
-      ev.preventDefault();
-      const inp = form.querySelector('input');
-      const txt = inp ? inp.value.trim() : '';
-      if (!txt) return;
-      inp.value = '';
-      askInbox(form.dataset.askform, txt);
+  root.querySelectorAll('.inbox-draft').forEach((ta) => {
+    const id = ta.closest('[data-composer]')?.dataset.composer;
+    autoGrowTextarea(ta);
+    ta.addEventListener('input', () => {
+      if (id) inboxDrafts[id] = ta.value;
+      autoGrowTextarea(ta);
+    });
+  });
+  root.querySelectorAll('[data-ask-btn]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const id = b.dataset.askBtn;
+      const card = b.closest('article.card');
+      const ta = card ? card.querySelector('.inbox-draft') : null;
+      const txt = ta ? ta.value.trim() : '';
+      if (!txt) { showToast('Type a question first'); if (ta) ta.focus(); return; }
+      askInbox(id, txt, card, b);
+    });
+  });
+  root.querySelectorAll('[data-custom-answer]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const id = b.dataset.customAnswer;
+      const card = b.closest('article.card');
+      const ta = card ? card.querySelector('.inbox-draft') : null;
+      const txt = ta ? ta.value.trim() : '';
+      if (!txt) { showToast('Type your answer first'); if (ta) ta.focus(); return; }
+      resolveInbox(id, txt, card, b, b.dataset.kind, '__CUSTOM__');
     });
   });
 }

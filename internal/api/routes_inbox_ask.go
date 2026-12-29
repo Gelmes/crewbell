@@ -39,6 +39,33 @@ func (s *Server) handleClientInboxAsk(w http.ResponseWriter, r *http.Request) {
 	s.doInboxAsk(w, r, asker)
 }
 
+// isHeldOrPeerlinkOnly returns true when an agent is still held on peerlink, or when a
+// non-online agent is running in peerlink. An agent with a live Crewbell session (status == "online")
+// also appears in peerlink's running.json under Option D dual-homing because its session loads the
+// peerlink plugin, so online Crewbell agents must never be treated as held.
+func isHeldOrPeerlinkOnly(ag store.Agent) bool {
+	if ag.Status == "online" {
+		return false
+	}
+	return ag.Status == "held" || isRunningInPeerlink(ag)
+}
+
+// stripInboxAskWrapper removes Crewbell's agent-facing prompt framing so thread views show
+// only what the owner actually typed.
+func stripInboxAskWrapper(text string) string {
+	s := strings.TrimSpace(text)
+	if idx := strings.Index(s, " asks about Inbox item "); idx >= 0 {
+		rest := s[idx+len(" asks about Inbox item "):]
+		if closeParen := strings.Index(rest, "): "); closeParen >= 0 {
+			s = rest[closeParen+3:]
+		}
+	}
+	if tail := strings.Index(s, "\n(Reply with reply_to:"); tail >= 0 {
+		s = s[:tail]
+	}
+	return strings.TrimSpace(s)
+}
+
 func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request, asker string) {
 	id := r.PathValue("id")
 	var body struct {
@@ -58,7 +85,28 @@ func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request, asker string
 		return
 	}
 	if isPeerlinkMirrored(it) {
-		writeErr(w, http.StatusConflict, "mirrored peerlink items cannot use Crewbell ask; answer or reply in peerlink")
+		question := strings.TrimSpace(body.Text)
+		sentID, plNote, fwErr := s.forwardMirroredAsk(r.Context(), it, asker, question)
+		if fwErr != nil {
+			writeErr(w, http.StatusBadGateway, fwErr.Error())
+			return
+		}
+		// Record the owner's ask locally on the card's thread so it appears immediately.
+		msg, _ := s.store.CreateMirroredUserMessage(r.Context(), store.MessageView{
+			FromAgentID: "user",
+			FromName:    "user",
+			Kind:        "message",
+			Text:        question,
+			ReplyTo:     it.ID,
+		}, "", 0)
+		s.log.Info("inbox.ask", "item", it.ID, "via", "peerlink", "peerlink_sent_id", sentID)
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"ok":               true,
+			"via_peerlink":     true,
+			"peerlink_sent_id": sentID,
+			"message":          msg,
+			"notice":           plNote,
+		})
 		return
 	}
 	target := strings.TrimSpace(it.AgentID)
@@ -69,7 +117,7 @@ func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request, asker string
 	question := strings.TrimSpace(body.Text)
 	heldOrPeerlink := false
 	if ag, err := s.store.GetAgent(target); err == nil {
-		if ag.Status == "held" || isRunningInPeerlink(ag) {
+		if isHeldOrPeerlinkOnly(ag) {
 			heldOrPeerlink = true
 		}
 	}
@@ -105,12 +153,13 @@ func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request, asker string
 
 type enrichedInboxItem struct {
 	store.InboxItem
-	AgentName      string              `json:"agent_name,omitempty"`
-	AgentAvatarURL string              `json:"agent_avatar_url,omitempty"`
-	AgentHeld      bool                `json:"agent_held,omitempty"`
-	ViaPeerlink    bool                `json:"via_peerlink,omitempty"`
-	PeerlinkActive bool                `json:"peerlink_active,omitempty"`
-	Thread         []store.MessageView `json:"thread,omitempty"`
+	AgentName       string              `json:"agent_name,omitempty"`
+	AgentAvatarURL  string              `json:"agent_avatar_url,omitempty"`
+	AgentHeld       bool                `json:"agent_held,omitempty"`
+	ViaPeerlink     bool                `json:"via_peerlink,omitempty"`
+	PeerlinkOffline bool                `json:"peerlink_offline,omitempty"`
+	PeerlinkActive  bool                `json:"peerlink_active,omitempty"`
+	Thread          []store.MessageView `json:"thread,omitempty"`
 }
 
 func (s *Server) enrichInboxItems(items []store.InboxItem) []enrichedInboxItem {
@@ -136,12 +185,15 @@ func (s *Server) enrichInboxItems(items []store.InboxItem) []enrichedInboxItem {
 			InboxItem:      it,
 			AgentName:      ag.CanonicalName,
 			AgentAvatarURL: ag.AvatarURL,
-			AgentHeld:      hasAg && (ag.Status == "held" || isRunningInPeerlink(ag)),
+			AgentHeld:      hasAg && isHeldOrPeerlinkOnly(ag),
 		}
 		if meta, ok := parsePeerlinkMirrorMeta(it.PayloadJSON); ok {
 			row.ViaPeerlink = true
 			if row.AgentName == "" {
 				row.AgentName = meta.PeerlinkWho
+			}
+			if row.AgentName != "" && !isRunningInPeerlink(store.Agent{CanonicalName: row.AgentName}) {
+				row.PeerlinkOffline = true
 			}
 		}
 		if row.AgentAvatarURL == "" && row.AgentName != "" {
@@ -153,6 +205,11 @@ func (s *Server) enrichInboxItems(items []store.InboxItem) []enrichedInboxItem {
 			row.PeerlinkActive = isActiveInPeerlinkSchedules(it.RefID)
 		}
 		if msgs, err := s.store.ListMessagesByReplyTo(it.ID, 20); err == nil && len(msgs) > 0 {
+			for i := range msgs {
+				if msgs[i].FromAgentID == "user" || msgs[i].FromName == "user" {
+					msgs[i].Text = stripInboxAskWrapper(msgs[i].Text)
+				}
+			}
 			row.Thread = msgs
 		}
 		out = append(out, row)

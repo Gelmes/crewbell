@@ -63,6 +63,11 @@ func TestPeerlinkInboxMirrorEndToEnd(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": plInboxItems, "user": "owner"})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/client/messages":
 			_ = json.NewEncoder(w).Encode(map[string]any{"messages": plMessages})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/client/send":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			plCalls = append(plCalls, map[string]any{"path": r.URL.Path, "body": body})
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "m9901", "to": body["to"]})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/client/inbox":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -182,13 +187,16 @@ func TestPeerlinkInboxMirrorEndToEnd(t *testing.T) {
 		t.Fatalf("expected still 3 open items after second sync, got %d", len(list))
 	}
 
-	// 5. Asking on a mirrored item returns 409 Conflict (never sends to held Crewbell copy).
-	if rr := doOwner("POST", "/v1/inbox/"+byKind["question"]+"/ask", `{"text":"clarify?"}`); rr.Code != http.StatusConflict {
-		t.Fatalf("expected 409 for ask on mirrored item, got %d %s", rr.Code, rr.Body.String())
+	// 5. Asking on a mirrored item forwards via POST /api/client/send and keeps the peerlink question OPEN.
+	if rr := doOwner("POST", "/v1/inbox/"+byKind["question"]+"/ask", `{"text":"clarify?"}`); rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for ask on mirrored item, got %d %s", rr.Code, rr.Body.String())
+	}
+	if len(plInboxItems) != 4 {
+		t.Fatalf("ask must NOT close the question in peerlink; expected 4 items still open, got %d", len(plInboxItems))
 	}
 
-	// Answering the dummy question in Crewbell forwards to peerlink and NEVER wakes the held Crewbell agent.
-	if rr := doOwner("POST", "/v1/inbox/"+byKind["question"]+"/resolve", `{"resolution":"Deploy it"}`); rr.Code != http.StatusOK {
+	// Answering the dummy question in Crewbell (with an optional note) forwards to peerlink and NEVER wakes the held Crewbell agent.
+	if rr := doOwner("POST", "/v1/inbox/"+byKind["question"]+"/resolve", `{"resolution":"Deploy it","note":"staging only"}`); rr.Code != http.StatusOK {
 		t.Fatalf("resolve mirrored question failed: %d %s", rr.Code, rr.Body.String())
 	}
 	if len(rec.Launched) != 0 {
@@ -202,8 +210,8 @@ func TestPeerlinkInboxMirrorEndToEnd(t *testing.T) {
 	plMu.Lock()
 	gotCalls := len(plCalls)
 	plMu.Unlock()
-	if gotCalls != 2 {
-		t.Fatalf("expected 2 forwarded calls to peerlink (question reply + fyi dismiss), got %d: %+v", gotCalls, plCalls)
+	if gotCalls != 3 {
+		t.Fatalf("expected 3 forwarded calls to peerlink (ask send + question reply + fyi dismiss), got %d: %+v", gotCalls, plCalls)
 	}
 
 	// 6. First-answer-wins: requires two consecutive misses before closing, so a transient empty poll never mass-closes.
