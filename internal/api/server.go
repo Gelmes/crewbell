@@ -61,8 +61,9 @@ type Server struct {
 	pushSender    *webpush.Sender
 	webauthnMu    sync.Mutex
 	waChallenges  map[string]webAuthnChallengeEntry
-	mirrorMu      sync.Mutex
-	mirrorMisses  map[string]int
+	mirrorMu                  sync.Mutex
+	mirrorMisses              map[string]int
+	peerlinkProbeFn           func() bool // optional test override for :7899 reachability
 	embedMu       sync.Mutex
 	embedder      embed.Embedder
 	ramCacheMu    sync.Mutex
@@ -218,6 +219,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/rules", s.handleListRules)
 	s.mux.HandleFunc("POST /v1/rules", s.handleCreateRule)
 	s.mux.HandleFunc("GET /v1/inbox", s.handleListInbox)
+	s.mux.HandleFunc("POST /v1/inbox/adopt-peerlink", s.handleAdoptPeerlinkInbox)
 	s.mux.HandleFunc("POST /v1/inbox/{id}/resolve", s.handleResolveInbox)
 	s.mux.HandleFunc("POST /v1/mcp", s.handleMCP)
 }
@@ -503,13 +505,23 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	mirrored := false
+	var mirrorFallbackMeta *peerlinkMirrorMeta
 	if curErr == nil && curItem.Status == "open" {
-		handled, fwErr := s.forwardMirroredResolution(r.Context(), curItem, body.Resolution)
-		if handled {
-			mirrored = true
-			if fwErr != nil {
-				writeErr(w, http.StatusBadGateway, fwErr.Error())
-				return
+		if meta, isMir := parsePeerlinkMirrorMeta(curItem.PayloadJSON); isMir {
+			if s.peerlinkMirrorEnabled() {
+				handled, fwErr := s.forwardMirroredResolution(r.Context(), curItem, body.Resolution)
+				if handled {
+					mirrored = true
+					if fwErr != nil {
+						writeErr(w, http.StatusBadGateway, fwErr.Error())
+						return
+					}
+				}
+			} else {
+				// Mirror is off: resolve locally and deliver directly to the released Crewbell agent.
+				mirrored = true
+				mCopy := meta
+				mirrorFallbackMeta = &mCopy
 			}
 		}
 	}
@@ -531,7 +543,9 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("inbox.resolve", "item", resolved.ID, "resolution", resolved.Resolution)
-	if !mirrored && resolved.Kind == "question" && resolved.AgentID != "" && resolved.AgentID != "user" {
+	if mirrorFallbackMeta != nil {
+		s.deliverLocalMirroredFallback(r.Context(), resolved, *mirrorFallbackMeta)
+	} else if !mirrored && resolved.Kind == "question" && resolved.AgentID != "" && resolved.AgentID != "user" {
 		_, _ = s.broker.Send(r.Context(), delivery.Message{
 			FromAgentID: "user",
 			FromName:    "user",

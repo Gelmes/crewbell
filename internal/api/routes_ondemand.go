@@ -194,6 +194,7 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 		Model              *string `json:"model"`
 		Effort             *string `json:"effort"`
 		PermissionMode     *string `json:"permission_mode"`
+		LastConversationID *string `json:"last_conversation_id"`
 		Avatar             *string `json:"avatar"`
 	}
 	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
@@ -233,6 +234,29 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		*body.PermissionMode = pm
+	}
+	if body.LastConversationID != nil {
+		cur, gErr := s.store.GetAgent(id)
+		if errors.Is(gErr, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "agent not found")
+			return
+		}
+		if gErr != nil {
+			writeErr(w, http.StatusInternalServerError, gErr.Error())
+			return
+		}
+		if cur.Status == "online" || cur.Status == "stuck" {
+			writeErr(w, http.StatusConflict, fmt.Sprintf("cannot change last_conversation_id while agent %s is %s", cur.ID, cur.Status))
+			return
+		}
+		norm := normalizeConversationID(*body.LastConversationID)
+		if norm != "" {
+			if cErr := s.checkConversationAvailable(r.Context(), norm, id); cErr != nil {
+				writeErr(w, http.StatusConflict, cErr.Error())
+				return
+			}
+		}
+		*body.LastConversationID = norm
 	}
 	runtimeChanged := false
 	permChanged := false
@@ -288,6 +312,9 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 				permChanged = true
 				runtimeChanged = true
 			}
+		}
+		if body.LastConversationID != nil {
+			a.LastConversationID = *body.LastConversationID
 		}
 	})
 	if errors.Is(err, store.ErrNotFound) {
@@ -539,7 +566,7 @@ func (s *Server) handleReleaseAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !body.Force && isRunningInPeerlink(cur) {
+	if !body.Force && !s.isPeerlinkRetired() && isRunningInPeerlink(cur) {
 		writeErr(w, http.StatusConflict, fmt.Sprintf("agent %s (%s) is still running in peerlink (~/.peerlink/running.json); stop it in peerlink first or pass force=true", cur.CanonicalName, cur.ID))
 		return
 	}
@@ -579,7 +606,7 @@ func (s *Server) handleReleaseBatch(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
-		if !body.Force && isRunningInPeerlink(cur) {
+		if !body.Force && !s.isPeerlinkRetired() && isRunningInPeerlink(cur) {
 			blocked = append(blocked, fmt.Sprintf("%s (%s)", cur.CanonicalName, cur.ID))
 			continue
 		}

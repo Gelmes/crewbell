@@ -60,7 +60,7 @@ func (s *Server) checkScheduleEnableAllowed(id string) error {
 	if st == "done" || st == "cancelled" || ap == "done" || ap == "cancelled" {
 		return fmt.Errorf("schedule %s is already %s and cannot be enabled", sc.ID, st+ap)
 	}
-	if isActiveInPeerlinkSchedules(sc.ID) {
+	if !s.isPeerlinkRetired() && isActiveInPeerlinkSchedules(sc.ID) {
 		return fmt.Errorf("schedule %s is still active in peerlink (~/.peerlink/schedules.json) — pause it in peerlink before enabling in Crewbell", sc.ID)
 	}
 	return nil
@@ -120,9 +120,14 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
+	plRetired := s.isPeerlinkRetired()
 	views := make([]scheduleView, len(list))
 	for i, sc := range list {
-		views[i] = formatScheduleView(sc, now)
+		v := formatScheduleView(sc, now)
+		if plRetired {
+			v.PeerlinkActive = false
+		}
+		views[i] = v
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"schedules": views})
 }
@@ -161,6 +166,9 @@ func (s *Server) handlePatchSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Name           *string `json:"name"`
+		TargetAgentID  *string `json:"target_agent_id"`
+		TargetName     *string `json:"target_name"`
+		Cwd            *string `json:"cwd"`
 		CronExpr       *string `json:"cron_expr"`
 		AtUnix         *int64  `json:"at_unix"`
 		Prompt         *string `json:"prompt"`
@@ -185,9 +193,31 @@ func (s *Server) handlePatchSchedule(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	autoTargetName := ""
+	if body.TargetAgentID != nil {
+		tid := strings.TrimSpace(*body.TargetAgentID)
+		*body.TargetAgentID = tid
+		if tid != "" && body.TargetName == nil {
+			if ag, aErr := s.store.GetAgent(tid); aErr == nil && ag.CanonicalName != "" {
+				autoTargetName = ag.CanonicalName
+			}
+		}
+	}
 	updated, err := s.store.UpdateSchedule(r.Context(), id, func(sc *store.Schedule) {
 		if body.Name != nil {
 			sc.Name = strings.TrimSpace(*body.Name)
+		}
+		if body.TargetAgentID != nil {
+			sc.TargetAgentID = *body.TargetAgentID
+			if autoTargetName != "" {
+				sc.TargetName = autoTargetName
+			}
+		}
+		if body.TargetName != nil {
+			sc.TargetName = strings.TrimSpace(*body.TargetName)
+		}
+		if body.Cwd != nil {
+			sc.Cwd = strings.TrimSpace(*body.Cwd)
 		}
 		if body.CronExpr != nil {
 			sc.CronExpr = strings.TrimSpace(*body.CronExpr)

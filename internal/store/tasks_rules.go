@@ -319,6 +319,21 @@ func (s *Store) UpdateInboxItemPayload(ctx context.Context, id, payloadJSON stri
 	})
 }
 
+// AdoptInboxItem updates only agent_id and payload_json on an open Inbox item,
+// preserving its id, kind, options, defaults, timers, and body untouched.
+func (s *Store) AdoptInboxItem(ctx context.Context, id, agentID, payloadJSON string) error {
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE inbox_items SET agent_id = ?, payload_json = ? WHERE id = ? AND status = 'open'`, agentID, payloadJSON, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
 func (s *Store) ListInbox(status string) ([]InboxItem, error) {
 	q := `SELECT id, kind, agent_id, space, ref_id, title, body, payload_json, options_json,
 		default_value, default_at, status, resolution, created_at, resolved_at FROM inbox_items`

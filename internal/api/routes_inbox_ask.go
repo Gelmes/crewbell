@@ -40,14 +40,18 @@ func (s *Server) handleClientInboxAsk(w http.ResponseWriter, r *http.Request) {
 }
 
 // isHeldOrPeerlinkOnly returns true when an agent is still held on peerlink, or when a
-// non-online agent is running in peerlink. An agent with a live Crewbell session (status == "online")
-// also appears in peerlink's running.json under Option D dual-homing because its session loads the
-// peerlink plugin, so online Crewbell agents must never be treated as held.
-func isHeldOrPeerlinkOnly(ag store.Agent) bool {
+// non-online agent is running in peerlink (unless peerlink is retired: mirror off + :7899 down).
+func (s *Server) isHeldOrPeerlinkOnly(ag store.Agent) bool {
 	if ag.Status == "online" {
 		return false
 	}
-	return ag.Status == "held" || isRunningInPeerlink(ag)
+	if ag.Status == "held" {
+		return true
+	}
+	if s.isPeerlinkRetired() {
+		return false
+	}
+	return isRunningInPeerlink(ag)
 }
 
 // stripInboxAskWrapper removes Crewbell's agent-facing prompt framing so thread views show
@@ -172,7 +176,7 @@ func (s *Server) doInboxAsk(w http.ResponseWriter, r *http.Request, asker string
 	question := strings.TrimSpace(body.Text)
 	heldOrPeerlink := false
 	if ag, err := s.store.GetAgent(target); err == nil {
-		if isHeldOrPeerlinkOnly(ag) {
+		if s.isHeldOrPeerlinkOnly(ag) {
 			heldOrPeerlink = true
 		}
 	}
@@ -233,6 +237,7 @@ func (s *Server) enrichInboxItems(items []store.InboxItem) []enrichedInboxItem {
 			}
 		}
 	}
+	plRetired := s.isPeerlinkRetired()
 	out := make([]enrichedInboxItem, 0, len(items))
 	for _, it := range items {
 		ag, hasAg := agentByID[it.AgentID]
@@ -240,14 +245,14 @@ func (s *Server) enrichInboxItems(items []store.InboxItem) []enrichedInboxItem {
 			InboxItem:      it,
 			AgentName:      ag.CanonicalName,
 			AgentAvatarURL: ag.AvatarURL,
-			AgentHeld:      hasAg && isHeldOrPeerlinkOnly(ag),
+			AgentHeld:      hasAg && s.isHeldOrPeerlinkOnly(ag),
 		}
 		if meta, ok := parsePeerlinkMirrorMeta(it.PayloadJSON); ok {
 			row.ViaPeerlink = true
 			if row.AgentName == "" {
 				row.AgentName = meta.PeerlinkWho
 			}
-			if _, released := s.findReleasedCrewbellAgent(it, row.AgentName); !released && row.AgentName != "" && !isRunningInPeerlink(store.Agent{CanonicalName: row.AgentName}) {
+			if _, released := s.findReleasedCrewbellAgent(it, row.AgentName); !released && row.AgentName != "" && (plRetired || !isRunningInPeerlink(store.Agent{CanonicalName: row.AgentName})) {
 				row.PeerlinkOffline = true
 			}
 		}
@@ -257,7 +262,7 @@ func (s *Server) enrichInboxItems(items []store.InboxItem) []enrichedInboxItem {
 			}
 		}
 		if it.Kind == "schedule_approval" && it.RefID != "" {
-			row.PeerlinkActive = isActiveInPeerlinkSchedules(it.RefID)
+			row.PeerlinkActive = !plRetired && isActiveInPeerlinkSchedules(it.RefID)
 		}
 		if msgs, err := s.store.ListMessagesByReplyTo(it.ID, 20); err == nil && len(msgs) > 0 {
 			for i := range msgs {

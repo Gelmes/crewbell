@@ -144,3 +144,61 @@ func TestImportV09RealPeerlink09170Shapes(t *testing.T) {
 		t.Fatalf("unexpected idempotent re-run: %+v err=%v", rep2, err)
 	}
 }
+
+func TestImportSafeOnlyTouchesHeldAgentsAndSkipsMirroredInbox(t *testing.T) {
+	src := t.TempDir()
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(src, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("config.json", `{"sessions":{},"agent_spaces":{"a3":"cave","a63":"cave"}}`)
+	write("agents.json", `{
+		"a3":  {"id":"a3","name":"Levee Loop","cwd":"/proj","sid":"old-levee-sid"},
+		"a63": {"id":"a63","name":"Cal-Ender","cwd":"/cal","sid":"new-cal-sid"}
+	}`)
+	write("messages.jsonl", `{"id":"m2001","from":"a63","to":"user","text":"Open PL question","expects_reply":true,"ts":1798000000}`+"\n")
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// Pre-existing sleeping (non-held) agent a3 with a newer Crewbell conv ID, plus held agent a63.
+	_, _ = st.CreateAgent(ctx, store.Agent{ID: "a3", CanonicalName: "Levee Loop", Space: "cave", Status: "sleeping", LastConversationID: "crewbell-live-sid"})
+	_, _ = st.CreateAgent(ctx, store.Agent{ID: "a63", CanonicalName: "Cal-Ender", Space: "cave", Status: "held", LastConversationID: "stale-cal-sid"})
+	// Pre-existing mirrored peerlink card in Inbox.
+	_, _ = st.CreateInboxItem(ctx, store.InboxItem{
+		Kind:        "question",
+		AgentID:     "a63",
+		Space:       "cave",
+		Title:       "Mirrored Q",
+		PayloadJSON: `{"via":"peerlink","peerlink_kind":"question","peerlink_id":"m2001","peerlink_who":"Cal-Ender"}`,
+	})
+
+	rep, err := ImportV09(ctx, src, st, false)
+	if err != nil {
+		t.Fatalf("ImportV09 failed: %v", err)
+	}
+
+	// Non-held sleeping agent a3 MUST NOT be overwritten!
+	gotA3, _ := st.GetAgent("a3")
+	if gotA3.LastConversationID != "crewbell-live-sid" {
+		t.Fatalf("non-held agent a3 was overwritten: got conv=%q", gotA3.LastConversationID)
+	}
+	// Held agent a63 SHOULD be updated.
+	gotA63, _ := st.GetAgent("a63")
+	if gotA63.LastConversationID != "new-cal-sid" {
+		t.Fatalf("held agent a63 was not updated: got conv=%q", gotA63.LastConversationID)
+	}
+	// Mirrored cards exist -> Inbox import MUST be skipped (no duplicate open Inbox items).
+	if rep.SkippedInboxMirrored != 1 {
+		t.Fatalf("expected SkippedInboxMirrored=1, got %+v", rep)
+	}
+	inbox, _ := st.ListInbox("open")
+	if len(inbox) != 1 {
+		t.Fatalf("expected 1 open inbox item (no duplicate imported), got %d: %+v", len(inbox), inbox)
+	}
+}

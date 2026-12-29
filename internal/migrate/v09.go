@@ -27,6 +27,7 @@ type Report struct {
 	SchedulesActive int              `json:"schedules_active"`
 	SchedulesDone   int              `json:"schedules_done"`
 	OpenInboxItems       int              `json:"open_inbox_items"`
+	SkippedInboxMirrored int              `json:"skipped_inbox_mirrored,omitempty"`
 	ResolvedInboxHistory int              `json:"resolved_inbox_history,omitempty"`
 	Counters        map[string]int64 `json:"counters,omitempty"`
 	ResumableID       int              `json:"resumable_conversation_ids"`
@@ -349,15 +350,16 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		}
 	}
 
-	// Preload existing online Crewbell agents so live pilots (e.g. linc-neon) are never duplicated or turned into held.
-	onlineByName := map[string]bool{}
-	onlineBySID := map[string]bool{}
+	// Preload existing non-held Crewbell agents so already-moved agents (online, offline, sleeping, stuck, retired)
+	// are NEVER duplicated, held, or overwritten by a re-import.
+	protectedByName := map[string]bool{}
+	protectedBySID := map[string]bool{}
 	if existingAgents, err := st.ListAgents(""); err == nil {
 		for _, ea := range existingAgents {
-			if ea.Status == "online" {
-				onlineByName[strings.ToLower(strings.TrimSpace(ea.CanonicalName))] = true
+			if ea.RetiredAt == 0 && !strings.EqualFold(strings.TrimSpace(ea.Status), "held") {
+				protectedByName[strings.ToLower(strings.TrimSpace(ea.CanonicalName))] = true
 				if ea.LastConversationID != "" {
-					onlineBySID[ea.LastConversationID] = true
+					protectedBySID[ea.LastConversationID] = true
 				}
 			}
 		}
@@ -381,15 +383,17 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 		if strings.HasPrefix(a.SID, "agy-") {
 			cli = "agy"
 		}
-		// Never duplicate or hold an agent that is already live/online on Crewbell (by ID, name, or SID).
-		if !retiredDup[a.ID] && (onlineByName[strings.ToLower(strings.TrimSpace(nm))] || (a.SID != "" && onlineBySID[a.SID])) {
+		// Never duplicate or clobber an agent that is already moved off held on Crewbell (by ID, name, or SID).
+		if !retiredDup[a.ID] && (protectedByName[strings.ToLower(strings.TrimSpace(nm))] || (a.SID != "" && protectedBySID[a.SID])) {
 			rep.SkippedOnline++
 			continue
 		}
-		// Idempotent re-import: never clobber an already-online Crewbell agent.
+		// Idempotent re-import: ONLY touch existing agents whose status is still "held".
 		if existing, err := st.GetAgent(a.ID); err == nil {
-			if existing.Status == "online" {
-				rep.SkippedOnline++
+			if !strings.EqualFold(strings.TrimSpace(existing.Status), "held") {
+				if existing.Status == "online" {
+					rep.SkippedOnline++
+				}
 				continue
 			}
 			_, _ = st.UpdateAgentFields(ctx, a.ID, func(ag *store.Agent) {
@@ -597,12 +601,22 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 	}
 
 	// Open Inbox items with timers (default/default_at) and linked task_id.
+	// Skip importing Inbox items whenever mirrored peerlink cards already exist, so re-import never duplicates them.
 	existingInbox, _ := st.ListInbox("")
 	seenRef := map[string]bool{}
+	hasMirroredCards := false
 	for _, it := range existingInbox {
 		if it.RefID != "" {
 			seenRef[it.RefID] = true
 		}
+		if strings.Contains(it.PayloadJSON, `"via":"peerlink"`) || strings.Contains(it.PayloadJSON, `"via": "peerlink"`) {
+			hasMirroredCards = true
+		}
+	}
+	if hasMirroredCards {
+		rep.SkippedInboxMirrored = len(openInboxMsgs)
+		openInboxMsgs = nil
+		closedInboxMsgs = nil
 	}
 	for _, m := range openInboxMsgs {
 		ref := nonEmpty(m.ID, m.TaskID)

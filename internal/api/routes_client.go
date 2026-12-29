@@ -617,10 +617,21 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusForbidden, "owner-only approval item cannot be resolved by a remote client")
 		return
 	}
+	mirrored := false
+	var mirrorFallbackMeta *peerlinkMirrorMeta
 	if existErr == nil && existing.Status == "open" {
-		if handled, fwErr := s.forwardMirroredResolution(r.Context(), existing, body.Resolution); handled && fwErr != nil {
-			writeErr(w, http.StatusBadGateway, fwErr.Error())
-			return
+		if meta, isMir := parsePeerlinkMirrorMeta(existing.PayloadJSON); isMir {
+			if s.peerlinkMirrorEnabled() {
+				if handled, fwErr := s.forwardMirroredResolution(r.Context(), existing, body.Resolution); handled && fwErr != nil {
+					writeErr(w, http.StatusBadGateway, fwErr.Error())
+					return
+				}
+				mirrored = true
+			} else {
+				mirrored = true
+				mCopy := meta
+				mirrorFallbackMeta = &mCopy
+			}
 		}
 	}
 	item, err := s.store.ResolveInboxItem(r.Context(), id, strings.TrimSpace(body.Resolution))
@@ -639,6 +650,20 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if mirrorFallbackMeta != nil {
+		s.deliverLocalMirroredFallback(r.Context(), item, *mirrorFallbackMeta)
+	} else if !mirrored && item.Kind == "question" && item.AgentID != "" && item.AgentID != "user" {
+		_, _ = s.broker.Send(r.Context(), delivery.Message{
+			FromAgentID: "user",
+			FromName:    "user",
+			ToKind:      "agent",
+			ToRef:       item.AgentID,
+			Kind:        "message",
+			ReplyTo:     item.RefID,
+			Text:        fmt.Sprintf("Owner answered (%s): %s", item.ID, item.Resolution),
+			Wake:        true,
+		})
 	}
 	s.log.Info("inbox.resolve", "item", item.ID, "kind", item.Kind, "resolution", item.Resolution, "via", "client")
 	writeJSON(w, http.StatusOK, map[string]any{"item": formatClientInboxItem(item)})

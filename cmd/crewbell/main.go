@@ -67,6 +67,8 @@ func main() {
 		runImportAvatars(args)
 	case "project":
 		runProject(args)
+	case "inbox":
+		runInbox(args)
 	case "exec":
 		runExec(args)
 	case "hook":
@@ -78,7 +80,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|supervise|open|web|pair|stop|restart|autostart|import|import-avatars|project|mcp|exec|hook|status|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|supervise|open|web|pair|stop|restart|autostart|import|import-avatars|project|inbox|mcp|exec|hook|status|version> [flags]")
 }
 
 func defaultHome() string {
@@ -924,4 +926,66 @@ func shouldAutoAllowCrewbellTool(stdinBytes []byte) bool {
 		return srv == "crewbell" || strings.HasPrefix(srv, "crewbell_")
 	}
 	return false
+}
+
+func runInbox(args []string) {
+	if len(args) == 0 || args[0] != "adopt-peerlink" {
+		fmt.Fprintln(os.Stderr, "usage: crewbell inbox adopt-peerlink [--dry-run] [--home DIR] [--port PORT] [--url URL]")
+		os.Exit(2)
+	}
+	fs := flag.NewFlagSet("inbox adopt-peerlink", flag.ExitOnError)
+	dryRun := fs.Bool("dry-run", false, "preview which mirrored cards would be adopted without writing")
+	home := fs.String("home", defaultHome(), "data directory (default ~/.crewbell)")
+	port := fs.Int("port", version.DefaultPort, "hub port")
+	baseURL := fs.String("url", "", "hub base URL (default http://127.0.0.1:<port>)")
+	_ = fs.Parse(args[1:])
+
+	targetURL := strings.TrimRight(strings.TrimSpace(*baseURL), "/")
+	if targetURL == "" {
+		targetURL = fmt.Sprintf("http://127.0.0.1:%d", *port)
+	}
+	keyBytes, keyErr := os.ReadFile(filepath.Join(*home, "hub.key"))
+	if keyErr == nil {
+		key := strings.TrimSpace(string(keyBytes))
+		reqBody, _ := json.Marshal(map[string]any{"dry_run": *dryRun})
+		req, _ := http.NewRequest(http.MethodPost, targetURL+"/v1/inbox/adopt-peerlink", bytes.NewReader(reqBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Crewbell-Key", key)
+		client := &http.Client{Timeout: 10 * time.Second}
+		if resp, err := client.Do(req); err == nil {
+			defer resp.Body.Close()
+			raw, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				var pretty bytes.Buffer
+				if json.Indent(&pretty, raw, "", "  ") == nil {
+					fmt.Println(pretty.String())
+				} else {
+					fmt.Println(string(raw))
+				}
+				return
+			}
+			fmt.Fprintf(os.Stderr, "crewbell inbox adopt-peerlink: hub returned %d: %s\n", resp.StatusCode, strings.TrimSpace(string(raw)))
+			os.Exit(1)
+		}
+	}
+
+	// Offline fallback if hub is not running: operate directly on crewbell.db.
+	st, err := store.Open(filepath.Join(*home, "crewbell.db"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell inbox adopt-peerlink: open store: %v\n", err)
+		os.Exit(1)
+	}
+	defer st.Close()
+	log, _ := events.Open(*home)
+	if log != nil {
+		defer log.Close()
+	}
+	srv := api.New(st, log)
+	rep, err := srv.AdoptPeerlinkInbox(context.Background(), *dryRun)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell inbox adopt-peerlink: %v\n", err)
+		os.Exit(1)
+	}
+	out, _ := json.MarshalIndent(rep, "", "  ")
+	fmt.Println(string(out))
 }
