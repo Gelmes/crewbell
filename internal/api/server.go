@@ -157,6 +157,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routesInboxHistory()
 	s.routesSchedules()
 	s.routesAvatars()
+	s.routesFiles()
 	return s
 }
 

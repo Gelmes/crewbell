@@ -167,6 +167,9 @@ h1 { font-size: 24px; font-weight: 800; letter-spacing: -.03em; }
 .inbox-draft:focus { outline: none; border-color: var(--copper); box-shadow: 0 0 0 2px var(--copper-soft); }
 .inbox-composer-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .inbox-composer-hint { font-size: 11.5px; color: var(--muted); margin-left: auto; }
+.inbox-thumbs { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.inbox-thumb { display: inline-block; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); background: var(--surface-2); max-width: 180px; max-height: 120px; }
+.inbox-thumb img { display: block; max-width: 180px; max-height: 120px; object-fit: cover; }
 
 /* Prominent top Reconnecting banner */
 .reconnect-banner {

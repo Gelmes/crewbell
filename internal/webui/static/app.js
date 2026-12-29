@@ -497,6 +497,33 @@ function trimWords(s, maxLen) {
   return str.slice(0, cut).replace(/[\s,;:.-]+$/, '') + '…';
 }
 
+function extractImagePaths(text) {
+  if (!text) return [];
+  const found = [];
+  const seen = new Set();
+  const re = /(?:[A-Za-z]:\\[^\r\n"'`<>|]+?\.(?:png|jpe?g|webp|gif))|(?:\/[^\s"'`<>|]+?\.(?:png|jpe?g|webp|gif))/gi;
+  let m;
+  while ((m = re.exec(String(text))) !== null && found.length < 4) {
+    const p = m[0].replace(/[.,;:)\]]+$/, '');
+    if (p && !seen.has(p)) {
+      seen.add(p);
+      found.push(p);
+    }
+  }
+  return found;
+}
+
+function inboxImageThumbsHTML(it) {
+  const paths = extractImagePaths(it.body || '');
+  if (!paths.length) return '';
+  const ag = it.agent_id || it.agent_name || '';
+  return `<div class="inbox-thumbs">${paths.map((p) => {
+    const url = `/v1/files/raw?path=${encodeURIComponent(p)}${ag ? `&agent=${encodeURIComponent(ag)}` : ''}`;
+    const name = p.split(/[\\/]/).pop() || 'image';
+    return `<a class="inbox-thumb" href="${esc(url)}" target="_blank" rel="noopener" title="${esc(p)}"><img src="${esc(url)}" alt="${esc(name)}" loading="lazy" onerror="this.closest('.inbox-thumb').remove()"></a>`;
+  }).join('')}</div>`;
+}
+
 function dedupeTitleAndBody(rawTitle, rawBody) {
   const title = String(rawTitle || '').trim();
   const body = String(rawBody || '').trim();
@@ -852,6 +879,7 @@ function renderInbox(items, isBackground = false) {
       ${heldNote}
       ${offlinePeerlinkNote}
       ${displayBody ? `<div style="white-space:pre-wrap">${linkifyScheduleIds(esc(displayBody))}</div>` : ''}
+      ${inboxImageThumbsHTML(it)}
       ${threadHTML}
       <div class="card-actions">${opts}${fallback}</div>
       ${composerHTML}
