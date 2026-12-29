@@ -501,11 +501,17 @@ function extractImagePaths(text) {
   if (!text) return [];
   const found = [];
   const seen = new Set();
-  const re = /(?:[A-Za-z]:\\[^\r\n"'`<>|]+?\.(?:png|jpe?g|webp|gif))|(?:\/[^\s"'`<>|]+?\.(?:png|jpe?g|webp|gif))/gi;
+  // Strip URLs (http/https/file/ftp/smb) and UNC/double-slash paths before matching so
+  // neither https://host/a/x.png nor //host/share/x.png nor \\host\share\x.png ever becomes an <img>.
+  const scrubbed = String(text)
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>|]+/gi, ' ')
+    .replace(/(?:^|[\s"'`(<])(?:\/\/|\\\\)[^\s"'`<>|]+/g, ' ');
+  const re = /(?:^|[\s"'`(])((?:[A-Za-z]:\\[^\r\n"'`<>|]+?\.(?:png|jpe?g|webp|gif))|(?:\/(?!\/)[^\s"'`<>|]+?\.(?:png|jpe?g|webp|gif)))/gi;
   let m;
-  while ((m = re.exec(String(text))) !== null && found.length < 4) {
-    const p = m[0].replace(/[.,;:)\]]+$/, '');
-    if (p && !seen.has(p)) {
+  while ((m = re.exec(scrubbed)) !== null && found.length < 4) {
+    const p = (m[1] || '').replace(/[.,;:)\]]+$/, '');
+    if (!p || /^(\/\/|\\\\|\/\\|\\\/)/.test(p) || p.includes('://')) continue;
+    if (!seen.has(p)) {
       seen.add(p);
       found.push(p);
     }

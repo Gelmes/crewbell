@@ -84,6 +84,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"peerlink_mirror_enabled":   s.peerlinkMirrorEnabled(),
 		"peerlink_mirror_url":       s.peerlinkMirrorURL(),
 		"peerlink_mirror_token_set": s.peerlinkMirrorToken() != "",
+		"file_denied_dirs":          strings.TrimSpace(s.store.GetConfig("file_denied_dirs", "")),
+		"file_allowed_roots":        strings.TrimSpace(s.store.GetConfig("file_allowed_roots", "")),
 	}
 }
 
@@ -104,6 +106,8 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		PeerlinkMirrorEnabled *bool                                  `json:"peerlink_mirror_enabled"`
 		PeerlinkMirrorURL     *string                                `json:"peerlink_mirror_url"`
 		PeerlinkMirrorToken   *string                                `json:"peerlink_mirror_token"`
+		FileDeniedDirs        *string                                `json:"file_denied_dirs"`
+		FileAllowedRoots      *string                                `json:"file_allowed_roots"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -163,6 +167,12 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			val = "true"
 		}
 		_ = s.store.SetConfig(r.Context(), "peerlink_mirror_enabled", val)
+	}
+	if body.FileDeniedDirs != nil {
+		_ = s.store.SetConfig(r.Context(), "file_denied_dirs", strings.TrimSpace(*body.FileDeniedDirs))
+	}
+	if body.FileAllowedRoots != nil {
+		_ = s.store.SetConfig(r.Context(), "file_allowed_roots", strings.TrimSpace(*body.FileAllowedRoots))
 	}
 	writeJSON(w, http.StatusOK, s.settingsPayload())
 }

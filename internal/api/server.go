@@ -48,8 +48,9 @@ type Server struct {
 	pendingWakes     map[string][]pendingWake // agent_id -> waiting messages to deliver once ready
 	wakeDelivered    map[string]bool          // msg_id -> already delivered via waker.Send
 	recoveryWatchers map[string]string        // agent_id -> terminal_ref being watched
-	wakeTimeoutDur   time.Duration            // optional override for tests
-	recoveryPollDur  time.Duration            // optional override for tests
+	wakeTimeoutDur            time.Duration // optional override for tests
+	recoveryPollDur           time.Duration // optional override for tests
+	allowTempFileRootsForTest bool          // test-only hook so t.TempDir() under AppData\Local\Temp can be used in unit tests
 	pairMu        sync.Mutex
 	pairCodes     map[string]pairCodeEntry
 	pushMu        sync.Mutex
