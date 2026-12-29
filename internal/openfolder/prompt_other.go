@@ -1,0 +1,52 @@
+//go:build !windows
+
+package openfolder
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/mattn/go-isatty"
+)
+
+// IsInteractiveTTY reports whether f is attached to a real terminal.
+func IsInteractiveTTY(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	return isatty.IsTerminal(f.Fd())
+}
+
+func defaultPromptChoice(in *os.File, out io.Writer, title string, items []string) (int, error) {
+	if len(items) == 0 {
+		return -1, ErrCancelled
+	}
+	if title != "" {
+		fmt.Fprintln(out, title)
+	}
+	for i, item := range items {
+		fmt.Fprintf(out, "  %d. %s\n", i+1, item)
+	}
+	fmt.Fprintf(out, "Choose [1-%d] (Enter for 1, q to cancel): ", len(items))
+	br := bufio.NewReader(in)
+	line, err := br.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return -1, ErrCancelled
+	}
+	s := strings.TrimSpace(line)
+	if s == "" {
+		return 0, nil
+	}
+	if strings.EqualFold(s, "q") || strings.EqualFold(s, "quit") || strings.EqualFold(s, "cancel") || s == "\x1b" {
+		return -1, ErrCancelled
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > len(items) {
+		return -1, fmt.Errorf("invalid choice %q (expected 1-%d)", s, len(items))
+	}
+	return n - 1, nil
+}

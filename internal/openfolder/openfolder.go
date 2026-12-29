@@ -1,0 +1,766 @@
+package openfolder
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/crewbell/crewbell/internal/launcher"
+	"github.com/crewbell/crewbell/internal/store"
+)
+
+// ErrCancelled is returned internally when the user cancels an interactive prompt (Esc / Ctrl+C / q).
+var ErrCancelled = errors.New("cancelled")
+
+// DetachHintLine is printed immediately before attaching the terminal to an agent.
+const DetachHintLine = `ctrl+\ leaves the terminal and the agent keeps running.`
+
+// Options configures a `crewbell open <path>` invocation.
+type Options struct {
+	Path        string
+	BaseURL     string
+	HubKey      string
+	LoadHubKey  func() (string, error)
+	StartHub    func() error
+	AgentFilter string // --agent <name|id>
+	ForceNew    bool   // --new
+	HCPath      string
+
+	In         *os.File
+	Out        io.Writer
+	ErrOut     io.Writer
+	HTTPClient *http.Client
+
+	// Overrides for testing (nil = real environment detection / real hc).
+	IsTTY          *bool
+	InHCTerminal   *bool
+	HCTerminalID   string
+	PromptChoice   func(title string, items []string) (int, error)
+	PromptLine     func(prompt, defaultVal string) (string, error)
+	PromptConfirm  func(prompt string, defaultYes bool) (bool, error)
+	WaitTerminalUp func(ctx context.Context, terminalRef string) error
+	Attach         func(ctx context.Context, terminalRef string) error
+}
+
+// Result describes what Run did.
+type Result struct {
+	Folder        string
+	Action        string // attached | created_and_attached | listed | cancelled
+	AgentID       string
+	AgentName     string
+	TerminalRef   string
+	StartedHub    bool
+	StartedAgent  bool
+	CreatedAgent  bool
+	NearestParent string
+}
+
+// Run executes the `crewbell open <path>` flow.
+func Run(ctx context.Context, opts Options) (Result, error) {
+	if opts.In == nil {
+		opts.In = os.Stdin
+	}
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	if opts.ErrOut == nil {
+		opts.ErrOut = os.Stderr
+	}
+	if opts.HTTPClient == nil {
+		opts.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	if strings.TrimSpace(opts.HCPath) == "" {
+		opts.HCPath = launcher.NewHerdr().HCPath
+		if opts.HCPath == "" {
+			opts.HCPath = "hc"
+		}
+	}
+
+	// 1. Refuse to nest inside an existing hc terminal.
+	inHC := false
+	hcTermID := strings.TrimSpace(opts.HCTerminalID)
+	if opts.InHCTerminal != nil {
+		inHC = *opts.InHCTerminal
+	} else {
+		if id := strings.TrimSpace(os.Getenv("HC_TERMINAL_ID")); id != "" {
+			inHC = true
+			if hcTermID == "" {
+				hcTermID = id
+			}
+		} else if id := strings.TrimSpace(os.Getenv("HERDR_TERMINAL")); id != "" {
+			inHC = true
+			if hcTermID == "" {
+				hcTermID = id
+			}
+		}
+	}
+	if inHC {
+		where := "an hc terminal"
+		if hcTermID != "" {
+			where = fmt.Sprintf("hc terminal %s", hcTermID)
+		}
+		return Result{}, fmt.Errorf(`already inside %s — don't nest terminals; press ctrl+\ to leave first, then run crewbell open again`, where)
+	}
+
+	// 2. Resolve and validate target folder path.
+	folder, err := CanonicalDir(opts.Path)
+	if err != nil {
+		return Result{}, err
+	}
+	res := Result{Folder: folder}
+
+	isTTY := IsInteractiveTTY(opts.In)
+	if opts.IsTTY != nil {
+		isTTY = *opts.IsTTY
+	}
+
+	promptChoice := opts.PromptChoice
+	if promptChoice == nil {
+		promptChoice = func(title string, items []string) (int, error) {
+			return defaultPromptChoice(opts.In, opts.Out, title, items)
+		}
+	}
+	promptLine := opts.PromptLine
+	if promptLine == nil {
+		promptLine = func(prompt, defaultVal string) (string, error) {
+			return defaultPromptLine(opts.In, opts.Out, prompt, defaultVal)
+		}
+	}
+	promptConfirm := opts.PromptConfirm
+	if promptConfirm == nil {
+		promptConfirm = func(prompt string, defaultYes bool) (bool, error) {
+			return defaultPromptConfirm(opts.In, opts.Out, prompt, defaultYes)
+		}
+	}
+
+	// 3. Ensure hub is reachable (or offer to start it if interactive).
+	if !hubHealthy(ctx, opts.HTTPClient, opts.BaseURL) {
+		if !isTTY {
+			return res, fmt.Errorf("Crewbell hub is not running at %s", opts.BaseURL)
+		}
+		if opts.StartHub == nil {
+			return res, fmt.Errorf("Crewbell hub is not running at %s", opts.BaseURL)
+		}
+		ok, err := promptConfirm(fmt.Sprintf("Crewbell hub is not running at %s. Start it now?", opts.BaseURL), true)
+		if err != nil {
+			if errors.Is(err, ErrCancelled) {
+				res.Action = "cancelled"
+				return res, nil
+			}
+			return res, err
+		}
+		if !ok {
+			res.Action = "cancelled"
+			return res, nil
+		}
+		fmt.Fprintln(opts.Out, "Starting Crewbell hub…")
+		if err := opts.StartHub(); err != nil {
+			return res, fmt.Errorf("start hub: %w", err)
+		}
+		if err := waitHubHealthy(ctx, opts.HTTPClient, opts.BaseURL, 10*time.Second); err != nil {
+			return res, err
+		}
+		res.StartedHub = true
+	}
+
+	hubKey := strings.TrimSpace(opts.HubKey)
+	if hubKey == "" && opts.LoadHubKey != nil {
+		hubKey, err = opts.LoadHubKey()
+		if err != nil {
+			return res, fmt.Errorf("load hub key: %w", err)
+		}
+	}
+
+	// 4. Fetch agents from hub and filter out held & retired agents.
+	allAgents, err := fetchAgents(ctx, opts.HTTPClient, opts.BaseURL, hubKey)
+	if err != nil {
+		return res, err
+	}
+	eligible := make([]store.Agent, 0, len(allAgents))
+	for _, a := range allAgents {
+		if a.RetiredAt != 0 || strings.EqualFold(strings.TrimSpace(a.Status), "held") {
+			continue
+		}
+		eligible = append(eligible, a)
+	}
+
+	folderKey := NormalizeForCompare(folder)
+	var matches []store.Agent
+	for _, a := range eligible {
+		if NormalizeForCompare(a.Cwd) == folderKey {
+			matches = append(matches, a)
+		}
+	}
+	sortAgentsForMenu(matches)
+
+	var nearestParentDir string
+	var nearestParentAgents []store.Agent
+	if len(matches) == 0 {
+		nearestParentDir, nearestParentAgents = findNearestParentAgents(folder, eligible)
+		res.NearestParent = nearestParentDir
+	}
+
+	// 5. Non-TTY: print the list and exit without starting or creating anything.
+	if !isTTY {
+		printFolderListing(opts.Out, folder, matches, nearestParentDir, nearestParentAgents)
+		res.Action = "listed"
+		return res, nil
+	}
+
+	// 6. --agent <name|id> direct selection.
+	if ref := strings.TrimSpace(opts.AgentFilter); ref != "" {
+		chosen, err := resolveOpenAgentFilter(ref, matches, eligible, allAgents)
+		if err != nil {
+			return res, err
+		}
+		return attachAgentFlow(ctx, opts, hubKey, chosen, res)
+	}
+
+	// 7. --new direct new-agent flow.
+	if opts.ForceNew {
+		return createAndAttachFlow(ctx, opts, hubKey, folder, matches, nearestParentAgents, allAgents, promptChoice, promptLine, res)
+	}
+
+	// 8. Interactive picker.
+	if len(matches) > 0 {
+		title := fmt.Sprintf("Agent found in %s:", folder)
+		if len(matches) > 1 {
+			title = fmt.Sprintf("Agents found in %s:", folder)
+		}
+		items := make([]string, 0, len(matches)+1)
+		for _, a := range matches {
+			items = append(items, fmt.Sprintf("%s (%s)", a.CanonicalName, displayStatus(a.Status)))
+		}
+		items = append(items, "Start a new agent")
+
+		idx, err := promptChoice(title, items)
+		if err != nil {
+			if errors.Is(err, ErrCancelled) {
+				res.Action = "cancelled"
+				return res, nil
+			}
+			return res, err
+		}
+		if idx == len(matches) {
+			return createAndAttachFlow(ctx, opts, hubKey, folder, matches, nearestParentAgents, allAgents, promptChoice, promptLine, res)
+		}
+		return attachAgentFlow(ctx, opts, hubKey, matches[idx], res)
+	}
+
+	// 9. No agent in this folder: say so, name nearest parent if any (never auto-pick), offer new agent.
+	fmt.Fprintf(opts.Out, "No agent found in %s.\n", folder)
+	if nearestParentDir != "" {
+		names := make([]string, 0, len(nearestParentAgents))
+		for _, a := range nearestParentAgents {
+			names = append(names, fmt.Sprintf("%s (%s)", a.CanonicalName, displayStatus(a.Status)))
+		}
+		fmt.Fprintf(opts.Out, "Nearest parent with agents: %s (%s)\n", nearestParentDir, strings.Join(names, ", "))
+	}
+	idx, err := promptChoice("", []string{"Start a new agent"})
+	if err != nil {
+		if errors.Is(err, ErrCancelled) {
+			res.Action = "cancelled"
+			return res, nil
+		}
+		return res, err
+	}
+	if idx == 0 {
+		return createAndAttachFlow(ctx, opts, hubKey, folder, matches, nearestParentAgents, allAgents, promptChoice, promptLine, res)
+	}
+	res.Action = "cancelled"
+	return res, nil
+}
+
+func attachAgentFlow(ctx context.Context, opts Options, hubKey string, ag store.Agent, res Result) (Result, error) {
+	termRef := strings.TrimSpace(ag.TerminalRef)
+	started := false
+
+	// Online with a known terminal ref -> attach directly.
+	// Sleeping, offline, stuck, or missing terminal ref -> start through hub (hub mutex prevents double start).
+	if !strings.EqualFold(strings.TrimSpace(ag.Status), "online") || termRef == "" {
+		fmt.Fprintf(opts.Out, "Starting %s (%s)…\n", ag.CanonicalName, ag.ID)
+		ref, stStatus, err := startAgentViaHub(ctx, opts.HTTPClient, opts.BaseURL, hubKey, ag.ID)
+		if err != nil {
+			return res, fmt.Errorf("start agent %s (%s): %w", ag.CanonicalName, ag.ID, err)
+		}
+		termRef = ref
+		if stStatus == "started" {
+			started = true
+		}
+		if termRef == "" {
+			termRef, err = waitForAgentTerminalRef(ctx, opts.HTTPClient, opts.BaseURL, hubKey, ag.ID, 15*time.Second)
+			if err != nil {
+				return res, err
+			}
+		}
+	}
+
+	waitFn := opts.WaitTerminalUp
+	if waitFn == nil {
+		waitFn = func(c context.Context, ref string) error {
+			return waitHCTerminalLive(c, opts.HCPath, ref, 15*time.Second)
+		}
+	}
+	if err := waitFn(ctx, termRef); err != nil {
+		return res, fmt.Errorf("wait for terminal %s: %w", termRef, err)
+	}
+
+	fmt.Fprintln(opts.Out, DetachHintLine)
+
+	attachFn := opts.Attach
+	if attachFn == nil {
+		attachFn = func(c context.Context, ref string) error {
+			return runHCAttach(c, opts.HCPath, ref, opts.In, opts.Out, opts.ErrOut)
+		}
+	}
+	if err := attachFn(ctx, termRef); err != nil {
+		return res, fmt.Errorf("attach to %s (%s): %w", ag.CanonicalName, termRef, err)
+	}
+
+	res.AgentID = ag.ID
+	res.AgentName = ag.CanonicalName
+	res.TerminalRef = termRef
+	res.StartedAgent = started
+	if res.CreatedAgent {
+		res.Action = "created_and_attached"
+	} else {
+		res.Action = "attached"
+	}
+	return res, nil
+}
+
+func createAndAttachFlow(
+	ctx context.Context,
+	opts Options,
+	hubKey, folder string,
+	folderAgents, parentAgents, allAgents []store.Agent,
+	promptChoice func(title string, items []string) (int, error),
+	promptLine func(prompt, defaultVal string) (string, error),
+	res Result,
+) (Result, error) {
+	space := "default"
+	if len(folderAgents) > 0 && strings.TrimSpace(folderAgents[0].Space) != "" {
+		space = folderAgents[0].Space
+	} else if len(parentAgents) > 0 && strings.TrimSpace(parentAgents[0].Space) != "" {
+		space = parentAgents[0].Space
+	}
+
+	defaultName := suggestAgentName(folder, space, allAgents)
+	name, err := promptLine("Agent name", defaultName)
+	if err != nil {
+		if errors.Is(err, ErrCancelled) {
+			res.Action = "cancelled"
+			return res, nil
+		}
+		return res, err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = defaultName
+	}
+
+	rtIdx, err := promptChoice("Choose runtime:", []string{"Claude", "agy"})
+	if err != nil {
+		if errors.Is(err, ErrCancelled) {
+			res.Action = "cancelled"
+			return res, nil
+		}
+		return res, err
+	}
+	cliKind := "claude"
+	if rtIdx == 1 {
+		cliKind = "agy"
+	}
+
+	// Always create with the DEFAULT permission mode ("ask"), NEVER "full_auto".
+	created, err := createAgentViaHub(ctx, opts.HTTPClient, opts.BaseURL, hubKey, store.Agent{
+		CanonicalName:  name,
+		Space:          space,
+		Cwd:            folder,
+		CLIKind:        cliKind,
+		PermissionMode: "ask",
+		RunStyle:       "workday",
+	})
+	if err != nil {
+		return res, fmt.Errorf("create agent %q: %w", name, err)
+	}
+	res.CreatedAgent = true
+	return attachAgentFlow(ctx, opts, hubKey, created, res)
+}
+
+func resolveOpenAgentFilter(ref string, folderMatches, eligible, all []store.Agent) (store.Agent, error) {
+	// 1. Exact ID match.
+	for _, a := range all {
+		if a.ID == ref {
+			if a.RetiredAt != 0 {
+				return store.Agent{}, fmt.Errorf("agent %s (%s) is retired", a.CanonicalName, a.ID)
+			}
+			if strings.EqualFold(strings.TrimSpace(a.Status), "held") {
+				return store.Agent{}, fmt.Errorf("agent %s (%s) is held and cannot be opened here", a.CanonicalName, a.ID)
+			}
+			return a, nil
+		}
+	}
+	// 2. Name match in the target folder first.
+	var inFolder []store.Agent
+	for _, a := range folderMatches {
+		if strings.EqualFold(strings.TrimSpace(a.CanonicalName), ref) {
+			inFolder = append(inFolder, a)
+		}
+	}
+	if len(inFolder) == 1 {
+		return inFolder[0], nil
+	}
+	if len(inFolder) > 1 {
+		return store.Agent{}, ambiguousError(ref, inFolder)
+	}
+	// 3. Name match across all eligible (non-held, non-retired) agents.
+	var anywhere []store.Agent
+	for _, a := range eligible {
+		if strings.EqualFold(strings.TrimSpace(a.CanonicalName), ref) {
+			anywhere = append(anywhere, a)
+		}
+	}
+	if len(anywhere) == 1 {
+		return anywhere[0], nil
+	}
+	if len(anywhere) > 1 {
+		return store.Agent{}, ambiguousError(ref, anywhere)
+	}
+	return store.Agent{}, fmt.Errorf("no live agent found matching %q", ref)
+}
+
+func ambiguousError(ref string, matches []store.Agent) error {
+	parts := make([]string, 0, len(matches))
+	for _, a := range matches {
+		parts = append(parts, fmt.Sprintf("%s (%s, %s)", a.ID, a.Space, displayStatus(a.Status)))
+	}
+	return fmt.Errorf("multiple agents match %q (%s); specify an agent ID with --agent", ref, strings.Join(parts, ", "))
+}
+
+func findNearestParentAgents(folder string, eligible []store.Agent) (string, []store.Agent) {
+	byDir := make(map[string][]store.Agent)
+	for _, a := range eligible {
+		k := NormalizeForCompare(a.Cwd)
+		if k != "" {
+			byDir[k] = append(byDir[k], a)
+		}
+	}
+	cur := filepath.Clean(folder)
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur || parent == "" {
+			return "", nil
+		}
+		pk := NormalizeForCompare(parent)
+		if list := byDir[pk]; len(list) > 0 {
+			out := append([]store.Agent(nil), list...)
+			sortAgentsForMenu(out)
+			return parent, out
+		}
+		cur = parent
+	}
+}
+
+func sortAgentsForMenu(list []store.Agent) {
+	rank := func(status string) int {
+		switch strings.ToLower(strings.TrimSpace(status)) {
+		case "online":
+			return 0
+		case "sleeping":
+			return 1
+		default:
+			return 2
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		ri, rj := rank(list[i].Status), rank(list[j].Status)
+		if ri != rj {
+			return ri < rj
+		}
+		ni, nj := strings.ToLower(list[i].CanonicalName), strings.ToLower(list[j].CanonicalName)
+		if ni != nj {
+			return ni < nj
+		}
+		return list[i].ID < list[j].ID
+	})
+}
+
+func displayStatus(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "offline"
+	}
+	return s
+}
+
+func suggestAgentName(folder, space string, all []store.Agent) string {
+	base := strings.TrimSpace(filepath.Base(folder))
+	if base == "" || base == "." || base == string(os.PathSeparator) || strings.HasSuffix(base, ":") {
+		base = "agent"
+	}
+	taken := make(map[string]bool)
+	spLower := strings.ToLower(strings.TrimSpace(space))
+	for _, a := range all {
+		if a.RetiredAt != 0 {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(a.Space)) == spLower {
+			taken[strings.ToLower(strings.TrimSpace(a.CanonicalName))] = true
+		}
+	}
+	if !taken[strings.ToLower(base)] {
+		return base
+	}
+	for n := 2; n < 100; n++ {
+		cand := fmt.Sprintf("%s-%d", base, n)
+		if !taken[strings.ToLower(cand)] {
+			return cand
+		}
+	}
+	return base + "-new"
+}
+
+func printFolderListing(out io.Writer, folder string, matches []store.Agent, nearestParent string, parentAgents []store.Agent) {
+	if len(matches) == 0 {
+		fmt.Fprintf(out, "No agent found in %s.\n", folder)
+		if nearestParent != "" {
+			names := make([]string, 0, len(parentAgents))
+			for _, a := range parentAgents {
+				names = append(names, fmt.Sprintf("%s (%s)", a.CanonicalName, displayStatus(a.Status)))
+			}
+			fmt.Fprintf(out, "Nearest parent with agents: %s (%s)\n", nearestParent, strings.Join(names, ", "))
+		}
+		return
+	}
+	fmt.Fprintf(out, "Agents in %s:\n", folder)
+	for i, a := range matches {
+		fmt.Fprintf(out, "  %d. %s (%s, %s)\n", i+1, a.CanonicalName, displayStatus(a.Status), a.ID)
+	}
+}
+
+func defaultPromptLine(in io.Reader, out io.Writer, prompt, defaultVal string) (string, error) {
+	if defaultVal != "" {
+		fmt.Fprintf(out, "%s [%s]: ", prompt, defaultVal)
+	} else {
+		fmt.Fprintf(out, "%s: ", prompt)
+	}
+	br := bufio.NewReader(in)
+	line, err := br.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return "", ErrCancelled
+	}
+	s := strings.TrimSpace(line)
+	if s == "\x1b" {
+		return "", ErrCancelled
+	}
+	if s == "" {
+		return defaultVal, nil
+	}
+	return s, nil
+}
+
+func defaultPromptConfirm(in io.Reader, out io.Writer, prompt string, defaultYes bool) (bool, error) {
+	hint := "[y/N]"
+	if defaultYes {
+		hint = "[Y/n]"
+	}
+	fmt.Fprintf(out, "%s %s: ", prompt, hint)
+	br := bufio.NewReader(in)
+	line, err := br.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return false, ErrCancelled
+	}
+	s := strings.ToLower(strings.TrimSpace(line))
+	if s == "" {
+		return defaultYes, nil
+	}
+	if s == "\x1b" {
+		return false, ErrCancelled
+	}
+	return s == "y" || s == "yes", nil
+}
+
+// --- Hub HTTP helpers ---
+
+func hubHealthy(ctx context.Context, client *http.Client, baseURL string) bool {
+	c, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(c, http.MethodGet, strings.TrimRight(baseURL, "/")+"/v1/health", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+func waitHubHealthy(ctx context.Context, client *http.Client, baseURL string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if hubHealthy(ctx, client, baseURL) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("Crewbell hub at %s did not become ready within %s", baseURL, timeout)
+}
+
+func fetchAgents(ctx context.Context, client *http.Client, baseURL, hubKey string) ([]store.Agent, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/v1/agents", nil)
+	if err != nil {
+		return nil, err
+	}
+	if hubKey != "" {
+		req.Header.Set("X-Crewbell-Key", hubKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("list agents: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("list agents (%d): %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	var out struct {
+		Agents []store.Agent `json:"agents"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("decode agents: %w", err)
+	}
+	return out.Agents, nil
+}
+
+func createAgentViaHub(ctx context.Context, client *http.Client, baseURL, hubKey string, ag store.Agent) (store.Agent, error) {
+	body, err := json.Marshal(ag)
+	if err != nil {
+		return store.Agent{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v1/agents", bytes.NewReader(body))
+	if err != nil {
+		return store.Agent{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if hubKey != "" {
+		req.Header.Set("X-Crewbell-Key", hubKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return store.Agent{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return store.Agent{}, fmt.Errorf("hub returned %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	var created store.Agent
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		return store.Agent{}, err
+	}
+	return created, nil
+}
+
+func startAgentViaHub(ctx context.Context, client *http.Client, baseURL, hubKey, agentID string) (termRef, status string, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v1/agents/"+agentID+"/start", bytes.NewBufferString("{}"))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if hubKey != "" {
+		req.Header.Set("X-Crewbell-Key", hubKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("hub returned %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	var parsed struct {
+		Status   string `json:"status"`
+		Terminal string `json:"terminal"`
+		Handle   *struct {
+			TerminalRef string `json:"terminal_ref"`
+		} `json:"handle"`
+	}
+	if err := json.Unmarshal(b, &parsed); err != nil {
+		return "", "", fmt.Errorf("decode start response: %w", err)
+	}
+	ref := strings.TrimSpace(parsed.Terminal)
+	if ref == "" && parsed.Handle != nil {
+		ref = strings.TrimSpace(parsed.Handle.TerminalRef)
+	}
+	return ref, parsed.Status, nil
+}
+
+func waitForAgentTerminalRef(ctx context.Context, client *http.Client, baseURL, hubKey, agentID string, timeout time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		agents, err := fetchAgents(ctx, client, baseURL, hubKey)
+		if err == nil {
+			for _, a := range agents {
+				if a.ID == agentID && strings.TrimSpace(a.TerminalRef) != "" {
+					return strings.TrimSpace(a.TerminalRef), nil
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return "", fmt.Errorf("timed out waiting for agent %s terminal ref", agentID)
+}
+
+func waitHCTerminalLive(ctx context.Context, hcPath, terminalRef string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		c, cancel := context.WithTimeout(ctx, 2*time.Second)
+		out, err := exec.CommandContext(c, hcPath, "get", terminalRef, "--json").Output()
+		cancel()
+		if err == nil {
+			var info struct {
+				State string `json:"state"`
+			}
+			if json.Unmarshal(out, &info) == nil && (info.State == "" || info.State == "live") {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("terminal %s did not become live within %s", terminalRef, timeout)
+}
+
+func runHCAttach(ctx context.Context, hcPath, terminalRef string, in *os.File, out, errOut io.Writer) error {
+	cmd := exec.CommandContext(ctx, hcPath, "attach", terminalRef)
+	cmd.Stdin = in
+	cmd.Stdout = out
+	cmd.Stderr = errOut
+	return cmd.Run()
+}
