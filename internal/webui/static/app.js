@@ -448,12 +448,221 @@ function initNav() {
   });
 }
 
-async function resolveInbox(id, resolution) {
+let lastOpenInboxItems = [];
+let lastOpenInboxCount = 0;
+let hasLoadedOnce = false;
+let hubDisconnected = false;
+const resolvingIds = new Set();
+const dismissedPendingIds = new Set();
+
+function prefersReducedMotion() {
+  return typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function renderInitialSkeletons() {
+  const inbox = $('inboxList');
+  if (inbox && !hasLoadedOnce) {
+    const skelCard = `<article class="card" aria-hidden="true">
+      <div class="card-top">
+        <div class="skel-row" style="flex:1">
+          <div class="skel skel-circle" style="width:26px;height:26px"></div>
+          <div class="skel skel-pill" style="width:66px"></div>
+          <div class="skel skel-pill" style="width:94px"></div>
+          <div class="skel skel-title" style="width:42%;min-width:120px"></div>
+        </div>
+        <div class="skel skel-line" style="width:54px"></div>
+      </div>
+      <div class="stack" style="gap:7px;margin-top:8px">
+        <div class="skel skel-line" style="width:92%"></div>
+        <div class="skel skel-line" style="width:74%"></div>
+      </div>
+      <div class="skel-row" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border)">
+        <div class="skel skel-circle" style="width:20px;height:20px"></div>
+        <div class="skel skel-line" style="width:60%"></div>
+      </div>
+      <div class="card-actions">
+        <div class="skel skel-btn"></div>
+        <div class="skel skel-btn" style="width:76px"></div>
+      </div>
+    </article>`;
+    inbox.innerHTML = skelCard + skelCard + skelCard;
+  }
+  const agents = $('agentGrid');
+  if (agents && !hasLoadedOnce) {
+    const skelAgent = `<div class="card" aria-hidden="true">
+      <div class="card-top">
+        <div class="skel-row">
+          <div class="skel skel-circle" style="width:40px;height:40px"></div>
+          <div class="skel skel-title" style="width:120px"></div>
+        </div>
+        <div class="skel skel-pill" style="width:74px"></div>
+      </div>
+      <div class="skel-row" style="margin-top:6px">
+        <div class="skel skel-pill" style="width:56px"></div>
+        <div class="skel skel-pill" style="width:82px"></div>
+      </div>
+      <div class="skel skel-line" style="width:100%;height:6px;margin-top:12px"></div>
+      <div class="card-actions">
+        <div class="skel skel-btn" style="width:68px"></div>
+        <div class="skel skel-btn" style="width:86px"></div>
+      </div>
+    </div>`;
+    agents.innerHTML = skelAgent + skelAgent + skelAgent + skelAgent;
+  }
+}
+
+function setHubConnectionState(connected, errMsg) {
+  const wasDisconnected = hubDisconnected;
+  hubDisconnected = !connected;
+  document.body.classList.toggle('hub-disconnected', hubDisconnected);
+  const banner = $('hubOfflineBanner');
+  if (!banner) return;
+  if (connected) {
+    banner.style.display = 'none';
+    banner.innerHTML = '';
+    if (wasDisconnected) showToast('Reconnected to Crewbell hub');
+    return;
+  }
+  banner.className = 'reconnect-banner';
+  banner.style.display = '';
+  banner.innerHTML = `<div class="reconnect-left"><span class="dot-offline"></span><span>Reconnecting… ${esc(errMsg ? `(${errMsg})` : 'Connection to Crewbell hub lost.')} Actions are paused until reconnected.</span></div>
+    <button class="btn" id="retryConnectBtn" type="button">Retry now</button>`;
+  const retryBtn = $('retryConnectBtn');
+  if (retryBtn) retryBtn.addEventListener('click', () => refreshAll(false));
+}
+
+function animateCardExit(card, onDone) {
+  if (!card || !card.parentNode) {
+    if (onDone) onDone();
+    return;
+  }
+  const hadFocus = card.contains(document.activeElement);
+  const nextFocusTarget = hadFocus
+    ? (card.nextElementSibling?.querySelector('button,input') || card.previousElementSibling?.querySelector('button,input') || $('inboxList'))
+    : null;
+  const finish = () => {
+    if (card.parentNode) card.remove();
+    const root = $('inboxList');
+    if (root && !root.querySelector('article.card')) {
+      root.innerHTML = '<div class="empty">Inbox clear — nothing waiting on you.</div>';
+    }
+    if (nextFocusTarget && typeof nextFocusTarget.focus === 'function') {
+      nextFocusTarget.focus({ preventScroll: true });
+    }
+    if (onDone) onDone();
+  };
+  if (prefersReducedMotion()) {
+    finish();
+    return;
+  }
+  card.style.maxHeight = `${card.offsetHeight}px`;
+  card.style.overflow = 'hidden';
+  void card.offsetHeight; // force reflow so transition starts from current height
+  card.classList.add('card-exiting');
+  setTimeout(finish, 210);
+}
+
+function setCardLocked(card, locked, activeBtn) {
+  if (!card) return;
+  card.classList.toggle('card-pending', locked);
+  card.querySelectorAll('button, input').forEach((el) => {
+    el.disabled = locked;
+  });
+  if (activeBtn) {
+    if (locked) {
+      if (!activeBtn.dataset.origLabel) activeBtn.dataset.origLabel = activeBtn.textContent;
+      activeBtn.textContent = 'Sending…';
+    } else if (activeBtn.dataset.origLabel) {
+      activeBtn.textContent = activeBtn.dataset.origLabel;
+      delete activeBtn.dataset.origLabel;
+    }
+  }
+}
+
+function showCardError(card, msg, onRetry) {
+  if (!card) return;
+  const prev = card.querySelector('.card-error');
+  if (prev) prev.remove();
+  const box = document.createElement('div');
+  box.className = 'card-error';
+  box.innerHTML = `<span>${esc(msg)}</span><button class="btn" type="button">Retry</button>`;
+  const btn = box.querySelector('button');
+  btn.addEventListener('click', () => {
+    box.remove();
+    if (onRetry) onRetry();
+  });
+  card.appendChild(box);
+}
+
+async function resolveInbox(id, resolution, cardEl, btnEl, itemKind) {
+  if (hubDisconnected) {
+    showToast('Hub disconnected — waiting to reconnect before sending.');
+    return;
+  }
+  if (resolvingIds.has(id)) return;
+  resolvingIds.add(id);
+
+  const card = cardEl || document.querySelector(`article.card[data-inbox-id="${CSS.escape(id)}"]`);
+  const isDismiss = itemKind === 'fyi' || /^(dismiss|dismissed)$/i.test(String(resolution || '').trim());
+
+  setCardLocked(card, true, btnEl);
+
+  if (isDismiss) {
+    // Optimistic exit for Dismiss: close immediately and save in background; restore with Retry on error.
+    dismissedPendingIds.add(id);
+    const savedIndex = lastOpenInboxItems.findIndex((x) => x.id === id);
+    const savedItem = savedIndex >= 0 ? lastOpenInboxItems[savedIndex] : null;
+    if (savedIndex >= 0) {
+      lastOpenInboxItems = lastOpenInboxItems.filter((x) => x.id !== id);
+      updateInboxBadge(lastOpenInboxItems.length);
+    }
+    animateCardExit(card);
+    try {
+      await api('POST', `/v1/inbox/${encodeURIComponent(id)}/resolve`, { resolution });
+      showToast(`Dismissed ${id}`);
+      resolvingIds.delete(id);
+      dismissedPendingIds.delete(id);
+      refreshInboxOnly();
+    } catch (e) {
+      resolvingIds.delete(id);
+      dismissedPendingIds.delete(id);
+      if (savedItem) {
+        const next = lastOpenInboxItems.slice();
+        next.splice(Math.min(savedIndex, next.length), 0, savedItem);
+        lastOpenInboxItems = next;
+        renderInbox(lastOpenInboxItems, false);
+        const restored = document.querySelector(`article.card[data-inbox-id="${CSS.escape(id)}"]`);
+        showCardError(restored, `Couldn't dismiss: ${e.message}`, () => resolveInbox(id, resolution, restored, null, itemKind));
+      }
+      showToast(`Dismiss failed: ${e.message}`);
+    }
+    return;
+  }
+
+  // Approvals & answers: keep card locked with "Sending..." until server accepts; never look done if it fails.
   try {
     await api('POST', `/v1/inbox/${encodeURIComponent(id)}/resolve`, { resolution });
+    lastOpenInboxItems = lastOpenInboxItems.filter((x) => x.id !== id);
+    updateInboxBadge(lastOpenInboxItems.length);
+    animateCardExit(card, () => {
+      resolvingIds.delete(id);
+      refreshInboxOnly();
+    });
     showToast(`Resolved ${id}: ${resolution}`);
-    refreshAll();
-  } catch (e) { showToast(e.message); }
+  } catch (e) {
+    resolvingIds.delete(id);
+    setCardLocked(card, false, btnEl);
+    showCardError(card, `Couldn't send: ${e.message}`, () => resolveInbox(id, resolution, card, btnEl, itemKind));
+    showToast(e.message);
+  }
+}
+
+async function refreshInboxOnly() {
+  try {
+    const inbox = await api('GET', '/v1/inbox?status=open');
+    const filtered = (inbox.items || []).filter((it) => !dismissedPendingIds.has(it.id));
+    renderInbox(filtered, true);
+  } catch { /* next background poll handles reconnect banner */ }
 }
 
 async function askInbox(id, text) {
@@ -477,22 +686,26 @@ function updateInboxBadge(count) {
 }
 
 function renderInbox(items, isBackground = false) {
-  updateInboxBadge(items.length);
+  const visibleItems = (items || []).filter((it) => !dismissedPendingIds.has(it.id));
+  lastOpenInboxItems = visibleItems;
+  lastOpenInboxCount = visibleItems.length;
+  updateInboxBadge(visibleItems.length);
   if (window.CrewbellInboxHistory && window.CrewbellInboxHistory.isHistoryMode()) {
     return;
   }
   const root = $('inboxList');
-  if (isBackground && root && root.contains(document.activeElement)) return;
-  if (!items.length) {
+  // Never wipe cards while user is typing in an Ask box, mid-resolve, or viewing an inline retry error.
+  if (isBackground && root && (root.contains(document.activeElement) || resolvingIds.size > 0 || root.querySelector('.card-error'))) return;
+  if (!visibleItems.length) {
     root.innerHTML = '<div class="empty">Inbox clear — nothing waiting on you.</div>';
     return;
   }
-  root.innerHTML = items.map((it) => {
+  root.innerHTML = visibleItems.map((it) => {
     const opts = (it.options || []).map((o) =>
-      `<button class="btn primary" data-resolve="${esc(it.id)}" data-val="${esc(o)}">${esc(o)}</button>`
+      `<button class="btn primary" data-resolve="${esc(it.id)}" data-val="${esc(o)}" data-kind="${esc(it.kind)}">${esc(o)}</button>`
     ).join('');
     const fallback = !opts
-      ? `<button class="btn primary" data-resolve="${esc(it.id)}" data-val="${it.kind === 'fyi' ? 'dismissed' : 'approved'}">${it.kind === 'fyi' ? 'Dismiss' : 'Approve / Done'}</button>`
+      ? `<button class="btn primary" data-resolve="${esc(it.id)}" data-val="${it.kind === 'fyi' ? 'dismissed' : 'approved'}" data-kind="${esc(it.kind)}">${it.kind === 'fyi' ? 'Dismiss' : 'Approve / Done'}</button>`
       : '';
     const who = it.agent_name || it.agent_id;
     const whoChip = who && who !== 'user' ? `<span class="chip question">${esc(who)}</span>` : '';
@@ -526,7 +739,7 @@ function renderInbox(items, isBackground = false) {
       ? avatarHTML({ name: who, agentId: it.agent_id, avatarUrl: it.agent_avatar_url, size: 'sm' })
       : '';
     const timeEl = timeBadgeHTML(it.created_at);
-    return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}">
+    return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}" data-inbox-id="${esc(it.id)}">
       <div class="card-top">
         <div class="meta">
           ${cardAvatar}
@@ -548,7 +761,7 @@ function renderInbox(items, isBackground = false) {
     </article>`;
   }).join('');
   root.querySelectorAll('[data-resolve]').forEach((b) => {
-    b.addEventListener('click', () => resolveInbox(b.dataset.resolve, b.dataset.val));
+    b.addEventListener('click', () => resolveInbox(b.dataset.resolve, b.dataset.val, b.closest('article.card'), b, b.dataset.kind));
   });
   root.querySelectorAll('[data-askform]').forEach((form) => {
     form.addEventListener('submit', (ev) => {
@@ -1014,8 +1227,10 @@ function renderSetup(rules, settings, isBackground = false) {
 }
 
 async function refreshAll(isBackground = false) {
+  if (!hasLoadedOnce) renderInitialSkeletons();
   try {
-    const [status, inbox, digest, agents, tasks, rules, wfs, wfRuns, org, cost, settings, devices] = await Promise.all([
+    // Fast core endpoints first — never block Inbox/Agents on /v1/cost!
+    const [status, inbox, digest, agents, tasks, rules, wfs, wfRuns, org, settings, devices] = await Promise.all([
       api('GET', '/v1/status'),
       api('GET', '/v1/inbox?status=open'),
       api('GET', '/v1/digest'),
@@ -1025,14 +1240,13 @@ async function refreshAll(isBackground = false) {
       api('GET', '/v1/workflows'),
       api('GET', '/v1/workflow-runs'),
       api('GET', '/v1/org'),
-      api('GET', '/v1/cost'),
       api('GET', '/v1/settings'),
       api('GET', '/v1/devices'),
     ]);
+    hasLoadedOnce = true;
+    setHubConnectionState(true);
     runtimeModels = (settings && settings.runtime_models) || {};
     updateAgentAvatarIndex(agents.agents || []);
-    const banner = $('hubOfflineBanner');
-    if (banner) { banner.style.display = 'none'; banner.textContent = ''; }
     $('hubStatus').textContent = `Hub v${status.version} · Live`;
     $('hubMeta').textContent = `${status.agents} agents · ${status.inbox_open} in Inbox`;
     renderInbox(inbox.items || [], isBackground);
@@ -1044,9 +1258,10 @@ async function refreshAll(isBackground = false) {
     renderTasks(tasks.tasks || []);
     renderWorkflows(wfs.workflows || [], wfRuns.runs || [], isBackground);
     renderOrgChart((org && org.spaces) || []);
-    renderCost(cost || {});
     if (window.CrewbellDevices) window.CrewbellDevices.renderDevices(devices || {}, settings || {}, isBackground);
     renderSetup(rules.rules || [], settings || {}, isBackground);
+    // Load Cost & RAM asynchronously so it never blocks Inbox or Agents rendering.
+    api('GET', '/v1/cost').then((cost) => renderCost(cost || {})).catch(() => {});
   } catch (e) {
     const msg = String((e && e.message) || e || '');
     if (msg.toLowerCase().includes('owner authentication required')) {
@@ -1057,13 +1272,9 @@ async function refreshAll(isBackground = false) {
       }
       return;
     }
-    $('hubStatus').textContent = 'Hub offline';
-    const banner = $('hubOfflineBanner');
-    if (banner) {
-      banner.style.display = '';
-      banner.textContent = `Crewbell hub is unreachable (${msg || 'connection failed'}). Run "crewbell open" or check hub-stderr.log.`;
-    }
-    showToast(msg);
+    $('hubStatus').textContent = 'Reconnecting…';
+    setHubConnectionState(false, msg || 'connection failed');
+    if (!isBackground) showToast(msg || 'Hub unreachable — reconnecting…');
   }
 }
 

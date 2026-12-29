@@ -54,6 +54,10 @@ type Server struct {
 	mirrorMisses  map[string]int
 	embedMu       sync.Mutex
 	embedder      embed.Embedder
+	ramCacheMu    sync.Mutex
+	ramCacheMB    map[string]int // agent_id -> last sampled process tree RAM MB
+	ramCacheAt    time.Time
+	ramSampling   bool
 	clientBus     *clientEventBus
 	log           *events.Logger
 	startedAt     time.Time
@@ -482,6 +486,10 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, store.ErrAlreadyResolved) {
+		if curErr == nil && strings.EqualFold(strings.TrimSpace(curItem.Resolution), strings.TrimSpace(body.Resolution)) {
+			writeJSON(w, http.StatusOK, map[string]any{"item": curItem, "idempotent": true})
+			return
+		}
 		writeErr(w, http.StatusConflict, "inbox item already resolved")
 		return
 	}

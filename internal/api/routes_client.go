@@ -615,6 +615,10 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if errors.Is(err, store.ErrAlreadyResolved) {
+		if existErr == nil && strings.EqualFold(strings.TrimSpace(existing.Resolution), strings.TrimSpace(body.Resolution)) {
+			writeJSON(w, http.StatusOK, map[string]any{"item": formatClientInboxItem(existing), "idempotent": true})
+			return
+		}
 		writeErr(w, http.StatusConflict, "inbox item already resolved")
 		return
 	}

@@ -773,6 +773,53 @@ func (s *Server) handleAgentTelemetry(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) snapshotAgentRAMAsync(agents []store.Agent) map[string]int {
+	s.ramCacheMu.Lock()
+	cached := make(map[string]int, len(s.ramCacheMB))
+	for k, v := range s.ramCacheMB {
+		cached[k] = v
+	}
+	stale := s.ramCacheAt.IsZero() || time.Since(s.ramCacheAt) > 30*time.Second
+	shouldTrigger := stale && !s.ramSampling
+	if shouldTrigger {
+		s.ramSampling = true
+	}
+	s.ramCacheMu.Unlock()
+
+	if shouldTrigger {
+		type target struct {
+			id  string
+			ref string
+		}
+		var targets []target
+		for _, a := range agents {
+			if a.Status == "online" {
+				if ref := s.getTerminal(a.ID); ref != "" {
+					targets = append(targets, target{id: a.ID, ref: ref})
+				}
+			}
+		}
+		go func() {
+			next := make(map[string]int, len(targets))
+			if ctrl, ok := s.launcher.(launcher.Controller); ok {
+				for _, t := range targets {
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					if info, err := ctrl.Inspect(ctx, t.ref); err == nil && info.PID > 0 {
+						next[t.id] = ondemand.SampleProcessTreeRAMMB(info.PID)
+					}
+					cancel()
+				}
+			}
+			s.ramCacheMu.Lock()
+			s.ramCacheMB = next
+			s.ramCacheAt = time.Now()
+			s.ramSampling = false
+			s.ramCacheMu.Unlock()
+		}()
+	}
+	return cached
+}
+
 func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 	if !s.requireOwner(w, r) {
 		return
@@ -782,6 +829,7 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	ramByAgent := s.snapshotAgentRAMAsync(agents)
 	now := time.Now()
 	cutoff := s.dayEndCutoff()
 	var liveCount, sleepingCount, totalRAM int
@@ -801,15 +849,7 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 		ramMB := 0
 		if a.Status == "online" {
 			liveCount++
-			if ref := s.getTerminal(a.ID); ref != "" {
-				if ctrl, ok := s.launcher.(launcher.Controller); ok {
-					ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-					if info, err := ctrl.Inspect(ctx, ref); err == nil && info.PID > 0 {
-						ramMB = ondemand.SampleProcessTreeRAMMB(info.PID)
-					}
-					cancel()
-				}
-			}
+			ramMB = ramByAgent[a.ID]
 			totalRAM += ramMB
 			totalCtx += a.ContextTokens
 		} else {
