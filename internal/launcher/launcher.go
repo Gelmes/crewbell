@@ -67,6 +67,8 @@ type TerminalInfo struct {
 	PID       int    `json:"pid"`
 }
 
+var shellStillRunningRe = regexp.MustCompile(`(?i)^\d+ shells? still running$`)
+
 // IsShellStillRunningReady reports whether a terminal's reported status means the agent's
 // turn is finished and only background shell(s) remain running (e.g. hc status state="working",
 // msg="1 shell still running"). Such a terminal is ready to receive a message.
@@ -74,8 +76,7 @@ func IsShellStillRunningReady(status, msg string) bool {
 	if !strings.EqualFold(strings.TrimSpace(status), "working") {
 		return false
 	}
-	m := strings.ToLower(strings.TrimSpace(msg))
-	return strings.Contains(m, "shell") && strings.Contains(m, "running")
+	return shellStillRunningRe.MatchString(strings.TrimSpace(msg))
 }
 
 // Waker is an optional interface implemented by launchers that can nudge an idle terminal.

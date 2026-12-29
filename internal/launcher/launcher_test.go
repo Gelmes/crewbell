@@ -153,3 +153,61 @@ func TestHerdrSendTreatsShellStillRunningAsReady(t *testing.T) {
 		t.Fatalf("unexpected send args: %s", joined)
 	}
 }
+
+func TestIsShellStillRunningReadyStrictMatch(t *testing.T) {
+	for _, msg := range []string{
+		"1 shell still running",
+		"2 shells still running",
+		"12 shells still running",
+		"  1 shell still running  ",
+	} {
+		if !IsShellStillRunningReady("working", msg) {
+			t.Fatalf("expected working+%q to be ready", msg)
+		}
+		if IsShellStillRunningReady("starting", msg) || IsShellStillRunningReady("blocked", msg) {
+			t.Fatalf("expected non-working status with %q NOT to be ready", msg)
+		}
+	}
+
+	// Free-text tool call descriptions containing "shell" and "running" must NEVER count as ready.
+	for _, midTurnMsg := range []string{
+		"Checking whether the PowerShell job is still running",
+		"Running shell tests",
+		"Run PowerShell script for running totals",
+		"1 shell still running while editing files",
+		"Waiting on 1 shell still running",
+		"shell still running",
+		"",
+	} {
+		if IsShellStillRunningReady("working", midTurnMsg) {
+			t.Fatalf("mid-turn description %q must NOT count as ready", midTurnMsg)
+		}
+	}
+
+	// End-to-end WaitReady must NOT return ready for mid-turn tool descriptions.
+	for _, midTurnMsg := range []string{
+		"Checking whether the PowerShell job is still running",
+		"Running shell tests",
+		"Run PowerShell script for running totals",
+	} {
+		sent := false
+		h := &HerdrBackend{
+			HCPath: "/bin/hc",
+			RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				if len(args) >= 2 && args[0] == "get" {
+					return []byte(`{"state":"live","status":{"app":"claude-code","state":"working","msg":"` + midTurnMsg + `"}}`), nil
+				}
+				if len(args) >= 1 && args[0] == "send" {
+					sent = true
+				}
+				return nil, nil
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		err := h.Send(ctx, "t4d", "hello")
+		cancel()
+		if err == nil || sent {
+			t.Fatalf("Send must not type during mid-turn msg %q (err=%v sent=%v)", midTurnMsg, err, sent)
+		}
+	}
+}
