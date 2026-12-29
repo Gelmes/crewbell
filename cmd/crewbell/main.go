@@ -65,6 +65,8 @@ func main() {
 		runImport(args)
 	case "import-avatars":
 		runImportAvatars(args)
+	case "import-task-notes":
+		runImportTaskNotes(args)
 	case "project":
 		runProject(args)
 	case "inbox":
@@ -80,7 +82,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|supervise|open|web|pair|stop|restart|autostart|import|import-avatars|project|inbox|mcp|exec|hook|status|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|supervise|open|web|pair|stop|restart|autostart|import|import-avatars|import-task-notes|project|inbox|mcp|exec|hook|status|version> [flags]")
 }
 
 func defaultHome() string {
@@ -560,6 +562,37 @@ func runImportAvatars(args []string) {
 	rep, err := st.ImportAvatarsFromDir(context.Background(), *from, *overwrite, *dryRun)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crewbell import-avatars: %v\n", err)
+		os.Exit(1)
+	}
+	b, _ := json.MarshalIndent(rep, "", "  ")
+	fmt.Println(string(b))
+}
+
+func runImportTaskNotes(args []string) {
+	defaultPeerlink := ".peerlink"
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		defaultPeerlink = filepath.Join(h, ".peerlink")
+	}
+	fs := flag.NewFlagSet("import-task-notes", flag.ExitOnError)
+	from := fs.String("from", defaultPeerlink, "read-only legacy peerlink directory (default ~/.peerlink)")
+	home := fs.String("home", defaultHome(), "target Crewbell data directory")
+	dryRun := fs.Bool("dry-run", false, "preview matching task note backfills without writing to the database")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*from) == "" {
+		fmt.Fprintln(os.Stderr, "crewbell import-task-notes: --from <dir> is required")
+		os.Exit(2)
+	}
+	st, err := store.Open(filepath.Join(*home, "crewbell.db"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell import-task-notes: open store: %v\n", err)
+		os.Exit(1)
+	}
+	defer st.Close()
+
+	rep, err := migrate.ImportTaskNotes(context.Background(), *from, st, *dryRun)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell import-task-notes: %v\n", err)
 		os.Exit(1)
 	}
 	b, _ := json.MarshalIndent(rep, "", "  ")

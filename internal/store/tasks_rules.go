@@ -189,6 +189,30 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, id, status string, note *T
 	return updated, err
 }
 
+// SetTaskNotes replaces notes_json (and blocked flag) on an existing task without
+// altering its status, title, owner, or created_at.
+func (s *Store) SetTaskNotes(ctx context.Context, id string, notes []TaskNote, blocked bool) error {
+	if notes == nil {
+		notes = []TaskNote{}
+	}
+	raw, err := json.Marshal(notes)
+	if err != nil {
+		return err
+	}
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE tasks SET notes_json=?, blocked=?, updated_at=? WHERE id=?`,
+			string(raw), boolInt(blocked), time.Now().Unix(), id)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
 func (s *Store) CreateRule(ctx context.Context, r Rule) (Rule, error) {
 	if r.Status == "" {
 		r.Status = "pending"
