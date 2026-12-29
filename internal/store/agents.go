@@ -201,30 +201,21 @@ func (s *Store) ListAgents(space string) ([]Agent, error) {
 	return out, rows.Err()
 }
 
-func agentStatusTier(status string) int {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "online":
-		return 0
-	case "sleeping":
-		return 1
-	case "held":
-		return 3
-	default:
-		return 2
-	}
+func isHeldStatus(status string) bool {
+	return strings.EqualFold(strings.TrimSpace(status), "held")
 }
 
 // ResolveAgentRef resolves an agent by exact ID or case-insensitive CanonicalName.
 // Exact ID matches immediately (including held agents, so explicit ID targeting works).
 // For name matches across non-retired agents:
-//  1. Live agents beat held copies, ranked by status tier:
-//     online > sleeping > other non-held (offline/stuck/etc.) > held.
-//  2. Within the best status tier, agents in preferSpace beat other spaces.
-//  3. If multiple live agents remain tied (same tier and same space match),
-//     ResolveAgentRef returns ErrAmbiguousAgent listing their IDs rather than
-//     silently picking one.
-//  4. If multiple held copies remain tied (no live match exists), tie-break
-//     deterministically by LastSeenAt descending, then ID ascending.
+//  1. Any live agent (online, sleeping, offline, stuck — i.e. status != "held")
+//     beats held copies.
+//  2. Among multiple live agents with the same name, preferSpace (the caller's space)
+//     wins if exactly one live agent is in that space; otherwise ResolveAgentRef
+//     returns ErrAmbiguousAgent listing their IDs rather than silently picking one
+//     (e.g. an online agent in another space does not beat a sleeping one in your space).
+//  3. If only held copies exist (no live match), preferSpace wins if unique;
+//     remaining held-only ties fall back deterministically (LastSeenAt desc, ID asc).
 func (s *Store) ResolveAgentRef(ref, preferSpace string) (Agent, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -252,26 +243,50 @@ func (s *Store) ResolveAgentRef(ref, preferSpace string) (Agent, error) {
 		return matches[0], nil
 	}
 
-	minTier := agentStatusTier(matches[0].Status)
-	for _, a := range matches[1:] {
-		if t := agentStatusTier(a.Status); t < minTier {
-			minTier = t
-		}
-	}
-	var best []Agent
+	var live, held []Agent
 	for _, a := range matches {
-		if agentStatusTier(a.Status) == minTier {
-			best = append(best, a)
+		if isHeldStatus(a.Status) {
+			held = append(held, a)
+		} else {
+			live = append(live, a)
 		}
-	}
-	if len(best) == 1 {
-		return best[0], nil
 	}
 
 	pref := strings.ToLower(strings.TrimSpace(preferSpace))
+
+	// Any live agent beats held copies.
+	if len(live) > 0 {
+		if len(live) == 1 {
+			return live[0], nil
+		}
+		candidates := live
+		if pref != "" {
+			var inSpace []Agent
+			for _, a := range live {
+				if strings.ToLower(strings.TrimSpace(a.Space)) == pref {
+					inSpace = append(inSpace, a)
+				}
+			}
+			if len(inSpace) == 1 {
+				return inSpace[0], nil
+			}
+			if len(inSpace) > 1 {
+				candidates = inSpace
+			}
+		}
+		sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
+		parts := make([]string, 0, len(candidates))
+		for _, a := range candidates {
+			parts = append(parts, fmt.Sprintf("%s (%s, %s)", a.ID, a.Space, a.Status))
+		}
+		return Agent{}, fmt.Errorf("%w %q: multiple live agents match (%s); specify an agent ID", ErrAmbiguousAgent, ref, strings.Join(parts, ", "))
+	}
+
+	// Held-only matches: prefer caller's space if unique, else deterministic tie-break.
+	candidates := held
 	if pref != "" {
 		var inSpace []Agent
-		for _, a := range best {
+		for _, a := range held {
 			if strings.ToLower(strings.TrimSpace(a.Space)) == pref {
 				inSpace = append(inSpace, a)
 			}
@@ -280,28 +295,16 @@ func (s *Store) ResolveAgentRef(ref, preferSpace string) (Agent, error) {
 			return inSpace[0], nil
 		}
 		if len(inSpace) > 1 {
-			best = inSpace
+			candidates = inSpace
 		}
 	}
-
-	// Multiple live agents share this name in the same tier and cannot be disambiguated by space.
-	if minTier < 3 {
-		sort.Slice(best, func(i, j int) bool { return best[i].ID < best[j].ID })
-		parts := make([]string, 0, len(best))
-		for _, a := range best {
-			parts = append(parts, fmt.Sprintf("%s (%s, %s)", a.ID, a.Space, a.Status))
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].LastSeenAt != candidates[j].LastSeenAt {
+			return candidates[i].LastSeenAt > candidates[j].LastSeenAt
 		}
-		return Agent{}, fmt.Errorf("%w %q: multiple live agents match (%s); specify an agent ID", ErrAmbiguousAgent, ref, strings.Join(parts, ", "))
-	}
-
-	// Held-only tie-break: most recently seen, then lowest ID.
-	sort.Slice(best, func(i, j int) bool {
-		if best[i].LastSeenAt != best[j].LastSeenAt {
-			return best[i].LastSeenAt > best[j].LastSeenAt
-		}
-		return best[i].ID < best[j].ID
+		return candidates[i].ID < candidates[j].ID
 	})
-	return best[0], nil
+	return candidates[0], nil
 }
 
 func (s *Store) UpdateAgentFields(ctx context.Context, id string, fn func(a *Agent)) (Agent, error) {

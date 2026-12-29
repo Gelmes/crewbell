@@ -48,34 +48,45 @@ func TestResolveAgentRef(t *testing.T) {
 		}
 	})
 
-	t.Run("status tier priority online > sleeping > offline > held", func(t *testing.T) {
+	t.Run("caller space beats status among live agents; otherwise ambiguous (never picks online silently)", func(t *testing.T) {
 		st, err := Open(":memory:")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer st.Close()
 
-		_, _ = st.CreateAgent(ctx, Agent{CanonicalName: "Worker", Space: "a-held", Status: "held"})
-		off, _ := st.CreateAgent(ctx, Agent{CanonicalName: "Worker", Space: "b-off", Status: "offline"})
-		slp, _ := st.CreateAgent(ctx, Agent{CanonicalName: "Worker", Space: "c-slp", Status: "sleeping"})
+		_, _ = st.CreateAgent(ctx, Agent{CanonicalName: "Bee", Space: "a-held", Status: "held"})
+		slpCave, _ := st.CreateAgent(ctx, Agent{CanonicalName: "Bee", Space: "cave", Status: "sleeping"})
+		onWork, _ := st.CreateAgent(ctx, Agent{CanonicalName: "Bee", Space: "work", Status: "online"})
 
-		got, err := st.ResolveAgentRef("worker", "b-off")
-		if err != nil || got.ID != slp.ID {
-			t.Fatalf("sleeping should beat offline: got (%s, %v), want %s", got.ID, err, slp.ID)
+		// Caller in "cave" gets sleeping Bee in "cave", NOT online Bee in "work".
+		got, err := st.ResolveAgentRef("Bee", "cave")
+		if err != nil || got.ID != slpCave.ID {
+			t.Fatalf("caller in cave should get cave's sleeping Bee %s, got (%s, %v)", slpCave.ID, got.ID, err)
 		}
 
-		on, _ := st.CreateAgent(ctx, Agent{CanonicalName: "Worker", Space: "d-on", Status: "online"})
-		got, err = st.ResolveAgentRef("worker", "c-slp")
-		if err != nil || got.ID != on.ID {
-			t.Fatalf("online should beat sleeping: got (%s, %v), want %s", got.ID, err, on.ID)
+		// Caller in "work" gets online Bee in "work".
+		got, err = st.ResolveAgentRef("Bee", "work")
+		if err != nil || got.ID != onWork.ID {
+			t.Fatalf("caller in work should get work's Bee %s, got (%s, %v)", onWork.ID, got.ID, err)
 		}
 
-		// Retire online & sleeping -> offline beats held.
-		_, _ = st.UpdateAgentFields(ctx, on.ID, func(a *Agent) { a.RetiredAt = 1 })
-		_, _ = st.UpdateAgentFields(ctx, slp.ID, func(a *Agent) { a.RetiredAt = 1 })
-		got, err = st.ResolveAgentRef("worker", "a-held")
-		if err != nil || got.ID != off.ID {
-			t.Fatalf("offline should beat held: got (%s, %v), want %s", got.ID, err, off.ID)
+		// Caller in a third space ("projects") or empty space gets ErrAmbiguousAgent listing both live IDs.
+		for _, sp := range []string{"projects", ""} {
+			_, err = st.ResolveAgentRef("Bee", sp)
+			if !errors.Is(err, ErrAmbiguousAgent) {
+				t.Fatalf("preferSpace=%q: expected ErrAmbiguousAgent, got %v", sp, err)
+			}
+			if !strings.Contains(err.Error(), slpCave.ID) || !strings.Contains(err.Error(), onWork.ID) {
+				t.Fatalf("preferSpace=%q: error should list both live IDs (%s, %s), got: %v", sp, slpCave.ID, onWork.ID, err)
+			}
+		}
+
+		// Retire sleeping Bee -> single live agent beats held even when caller is in held's space.
+		_, _ = st.UpdateAgentFields(ctx, slpCave.ID, func(a *Agent) { a.RetiredAt = 1 })
+		got, err = st.ResolveAgentRef("Bee", "a-held")
+		if err != nil || got.ID != onWork.ID {
+			t.Fatalf("single live Bee should beat held even in held's space: got (%s, %v), want %s", got.ID, err, onWork.ID)
 		}
 	})
 
