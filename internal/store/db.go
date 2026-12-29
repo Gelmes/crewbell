@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 
 	_ "modernc.org/sqlite"
@@ -213,6 +215,29 @@ func NextIDTx(tx *sql.Tx, counterName, prefix string) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("%s%d", prefix, cur), nil
+}
+
+// BumpCounterForIDTx raises a named monotonic counter to at least N when an explicit
+// ID matching "<prefix><N>" (positive integer) is inserted in the same transaction,
+// preventing subsequent automatic NextIDTx allocations from colliding with it.
+func BumpCounterForIDTx(tx *sql.Tx, counterName, prefix, id string) error {
+	id = strings.TrimSpace(id)
+	if !strings.HasPrefix(id, prefix) {
+		return nil
+	}
+	numStr := strings.TrimPrefix(id, prefix)
+	if numStr == "" {
+		return nil
+	}
+	n, err := strconv.ParseInt(numStr, 10, 64)
+	if err != nil || n <= 0 {
+		return nil
+	}
+	_, err = tx.Exec(`
+		INSERT INTO counters(name, val) VALUES(?, ?)
+		ON CONFLICT(name) DO UPDATE SET val = MAX(counters.val, excluded.val)`,
+		counterName, n)
+	return err
 }
 
 // GetConfig returns a kv_config value or defaultVal if absent.

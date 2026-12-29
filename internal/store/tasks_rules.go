@@ -85,6 +85,8 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (Task, error) {
 				return err
 			}
 			t.ID = id
+		} else if err := BumpCounterForIDTx(tx, "task", "t", t.ID); err != nil {
+			return err
 		}
 		_, err := tx.Exec(`
 			INSERT INTO tasks(id, parent_id, owner_agent_id, requester_agent_id, space, status, title, notes_json, blocked, created_at, updated_at)
@@ -227,6 +229,8 @@ func (s *Store) CreateRule(ctx context.Context, r Rule) (Rule, error) {
 				return err
 			}
 			r.ID = id
+		} else if err := BumpCounterForIDTx(tx, "rule", "r", r.ID); err != nil {
+			return err
 		}
 		_, err := tx.Exec(`INSERT INTO rules(id, space, text, status, proposed_by, created_at) VALUES(?, ?, ?, ?, ?, ?)`,
 			r.ID, strings.ToLower(r.Space), r.Text, r.Status, r.ProposedBy, r.CreatedAt)

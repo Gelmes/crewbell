@@ -77,6 +77,8 @@ func (s *Store) CreateSchedule(ctx context.Context, sc Schedule) (Schedule, erro
 				return err
 			}
 			sc.ID = id
+		} else if err := BumpCounterForIDTx(tx, "schedule", "c", sc.ID); err != nil {
+			return err
 		}
 		_, err := tx.Exec(`
 			INSERT INTO schedules(id, name, space, target_agent_id, target_name, cwd, kind, cron_expr, at_unix,

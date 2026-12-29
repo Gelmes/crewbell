@@ -145,6 +145,8 @@ func (s *Store) CreateAgent(ctx context.Context, a Agent) (Agent, error) {
 				return err
 			}
 			a.ID = id
+		} else if err := BumpCounterForIDTx(tx, "agent", "a", a.ID); err != nil {
+			return err
 		}
 		_, err := tx.Exec(`
 			INSERT INTO agents(id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
