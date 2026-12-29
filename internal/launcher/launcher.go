@@ -3,6 +3,7 @@ package launcher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,18 @@ import (
 	"regexp"
 	"strings"
 	"time"
+)
+
+var (
+	// ErrTerminalNotReady indicates the terminal never reached idle/done before timeout or exited;
+	// no text was typed, so retrying once ready is safe.
+	ErrTerminalNotReady = errors.New("terminal not ready")
+	// ErrTerminalBlocked indicates the terminal reported a blocked state (e.g. startup dialog);
+	// no text was typed.
+	ErrTerminalBlocked = errors.New("terminal blocked")
+	// ErrSendUncertain indicates `hc send` ran and failed/timed out after readiness, so it is unknown
+	// whether text was already typed into the terminal; callers must NOT blindly retry.
+	ErrSendUncertain = errors.New("terminal send outcome uncertain")
 )
 
 // Spec describes an approved agent launch.
@@ -253,11 +266,24 @@ func (h *HerdrBackend) Send(ctx context.Context, terminalRef, text string) error
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 	}
-	if err := h.waitUntilReady(ctx, terminalRef); err != nil {
+	readyState, err := h.waitUntilReady(ctx, terminalRef)
+	if err != nil {
 		return err
 	}
-	_, err := h.RunCmd(ctx, h.HCPath, "send", terminalRef, text)
-	return err
+	args := []string{"send", terminalRef, text}
+	if readyState == "idle" {
+		args = []string{"send", "--if", "idle", terminalRef, text}
+	}
+	out, err := h.RunCmd(ctx, h.HCPath, args...)
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		// If `hc send --if idle` refused because status changed before typing, treat as not ready (safe).
+		if strings.Contains(strings.ToLower(msg), "not idle") || strings.Contains(strings.ToLower(msg), "blocked") {
+			return fmt.Errorf("%w: %v (%s)", ErrTerminalNotReady, err, msg)
+		}
+		return fmt.Errorf("%w: %v (%s)", ErrSendUncertain, err, msg)
+	}
+	return nil
 }
 
 func (h *HerdrBackend) Read(ctx context.Context, terminalRef string) (string, error) {
@@ -312,9 +338,10 @@ func (h *HerdrBackend) Inspect(ctx context.Context, terminalRef string) (Termina
 	return ti, nil
 }
 
-func (h *HerdrBackend) waitUntilReady(ctx context.Context, terminalRef string) error {
+func (h *HerdrBackend) waitUntilReady(ctx context.Context, terminalRef string) (string, error) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
+	lastStatus := ""
 	for {
 		out, err := h.RunCmd(ctx, h.HCPath, "get", terminalRef)
 		if err == nil {
@@ -326,19 +353,23 @@ func (h *HerdrBackend) waitUntilReady(ctx context.Context, terminalRef string) e
 			}
 			if json.Unmarshal(out, &info) == nil {
 				if info.State != "" && info.State != "live" {
-					return fmt.Errorf("terminal %s is not live (state=%s)", terminalRef, info.State)
+					return "", fmt.Errorf("%w: terminal %s is not live (state=%s)", ErrTerminalNotReady, terminalRef, info.State)
 				}
 				if info.Status != nil {
-					switch strings.ToLower(info.Status.State) {
+					st := strings.ToLower(strings.TrimSpace(info.Status.State))
+					lastStatus = st
+					switch st {
 					case "idle", "done":
-						return nil
+						return st, nil
+					case "blocked":
+						return st, fmt.Errorf("%w: terminal %s is blocked", ErrTerminalBlocked, terminalRef)
 					}
 				}
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("terminal %s not ready before timeout: %w", terminalRef, ctx.Err())
+			return lastStatus, fmt.Errorf("%w: terminal %s not ready before timeout (last_status=%s): %w", ErrTerminalNotReady, terminalRef, lastStatus, ctx.Err())
 		case <-ticker.C:
 		}
 	}

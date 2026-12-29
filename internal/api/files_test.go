@@ -100,6 +100,13 @@ func TestClientFilesSecurityHardening(t *testing.T) {
 		".git/config",
 		".claude/settings.local.json",
 		"no_extension_file",
+		"firebase-adminsdk.json",
+		"privatekey.txt",
+		"recovery-codes.txt",
+		"2fa.txt",
+		"cookies.json",
+		"wallet.json",
+		"env.txt",
 	}
 	for _, rel := range deniedRelPaths {
 		full := filepath.Join(agentDir, filepath.FromSlash(rel))

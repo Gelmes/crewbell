@@ -44,13 +44,15 @@ type Server struct {
 	freshLaunches map[string]bool   // agent_id -> inject Start Context Pack on next SessionStart
 	turnCtxHash   map[string]string // "agent_id:gen" -> sha256 of last injected turn context
 	wakeQueue        []string                 // FIFO wake queue when max_live_agents cap is reached
-	wakeMu           sync.Mutex
-	pendingWakes     map[string][]pendingWake // agent_id -> waiting messages to deliver once ready
-	wakeDelivered    map[string]bool          // msg_id -> already delivered via waker.Send
-	recoveryWatchers map[string]string        // agent_id -> terminal_ref being watched
-	wakeTimeoutDur            time.Duration // optional override for tests
-	recoveryPollDur           time.Duration // optional override for tests
-	allowTempFileRootsForTest bool          // test-only hook so t.TempDir() under AppData\Local\Temp can be used in unit tests
+	wakeMu                    sync.Mutex
+	pendingWakes              map[string][]pendingWake // agent_id -> waiting messages to deliver once ready
+	wakeDelivered             map[string]bool          // msg_id -> already delivered or uncertain (never re-type)
+	recoveryWatchers          map[string]string        // agent_id -> terminal_ref being watched
+	launchReady               map[string]bool          // "agent_id:gen" -> true once this launch has been ready (idle/done/auth hook)
+	schedMsgMap               map[string]string        // msg_id -> schedule_id (only from scheduler)
+	wakeTimeoutDur            time.Duration            // optional override for tests
+	recoveryPollDur           time.Duration            // optional override for tests
+	allowTempFileRootsForTest bool                     // test-only hook so t.TempDir() under AppData\Local\Temp can be used in unit tests
 	pairMu        sync.Mutex
 	pairCodes     map[string]pairCodeEntry
 	pushMu        sync.Mutex
@@ -92,6 +94,8 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		pendingWakes:     make(map[string][]pendingWake),
 		wakeDelivered:    make(map[string]bool),
 		recoveryWatchers: make(map[string]string),
+		launchReady:      make(map[string]bool),
+		schedMsgMap:      make(map[string]string),
 		pairCodes:     make(map[string]pairCodeEntry),
 		waChallenges:  make(map[string]webAuthnChallengeEntry),
 		clientBus:     newClientEventBus(),
@@ -172,6 +176,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routesSchedules()
 	s.routesAvatars()
 	s.routesFiles()
+	s.reconcileStaleSchedulesOnStartup()
 	return s
 }
 

@@ -56,7 +56,7 @@ func (s *Server) countLiveAgents() int {
 	}
 	n := 0
 	for _, a := range agents {
-		if a.Status == "online" {
+		if a.Status == "online" || a.Status == "stuck" {
 			n++
 		}
 	}
@@ -364,8 +364,23 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		a.Status = "offline"
 		s.log.Info("agent.release", "agent", a.ID, "name", a.CanonicalName, "via", "owner_start")
 	}
-	if a.Status == "online" && s.getTerminal(agentID) != "" {
-		return map[string]any{"status": "already_online", "agent_id": a.ID, "terminal": s.getTerminal(agentID)}, nil
+	// Never launch a second copy while the agent's terminal is still alive, whatever its status (online, stuck, etc.).
+	if existingRef := s.getTerminal(agentID); existingRef != "" {
+		if ctrl, ok := s.launcher.(launcher.Controller); ok {
+			inspectCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			info, ierr := ctrl.Inspect(inspectCtx, existingRef)
+			cancel()
+			if ierr == nil && (info.State == "" || info.State == "live") {
+				return map[string]any{"status": "already_online", "agent_id": a.ID, "terminal": existingRef, "agent_status": a.Status}, nil
+			}
+			if ierr != nil && (a.Status == "online" || a.Status == "stuck") {
+				return map[string]any{"status": "already_online", "agent_id": a.ID, "terminal": existingRef, "agent_status": a.Status}, nil
+			}
+			// Terminal confirmed exited/dead: clear stale terminal ref before relaunching.
+			s.setTerminal(agentID, "")
+		} else if a.Status == "online" || a.Status == "stuck" {
+			return map[string]any{"status": "already_online", "agent_id": a.ID, "terminal": existingRef, "agent_status": a.Status}, nil
+		}
 	}
 
 	warning := ""

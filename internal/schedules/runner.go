@@ -254,7 +254,7 @@ func (r *Runner) Fire(ctx context.Context, id string) (store.Schedule, error) {
 				Space:   agentSpace,
 				RefID:   "start_failed:" + sc.ID,
 				Title:   fmt.Sprintf("Start failed: %s (schedule %s)", agentLabel, sc.ID),
-				Body:    fmt.Sprintf("Schedule %s (%s) could not start %s.\nError: %s", sc.ID, sc.Name, agentLabel, err.Error()),
+				Body:    fmt.Sprintf("Schedule %s (%s) could not start %s.\nError: %s\n\nThis run was skipped and will not be retried automatically.", sc.ID, sc.Name, agentLabel, err.Error()),
 				Options: []string{"Dismiss"},
 			})
 			updated, _ := r.store.UpdateSchedule(ctx, sc.ID, func(s *store.Schedule) {

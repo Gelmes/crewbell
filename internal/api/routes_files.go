@@ -64,6 +64,12 @@ var (
 		"estmt",
 		"service-account",
 		"service_account",
+		"adminsdk",
+		"privatekey",
+		"recovery",
+		"2fa",
+		"cookie",
+		"wallet",
 	}
 	// fileDenyWholeWordKey matches "key" or "keys" as a whole word (bounded by non-alphanumeric chars),
 	// catching veo_key.txt, keys.txt, .anthropic_key, server.key.bak, hub.key, etc.
@@ -73,6 +79,7 @@ var (
 	fileDenyPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)^\.env(\..*)?$`),
 		regexp.MustCompile(`(?i)\.env(\.(bak|old|orig|tmp|save|local|prod|dev))?$`),
+		regexp.MustCompile(`(?i)^env\.txt(\..*)?$`),
 		regexp.MustCompile(`(?i)^\.envrc(\..*)?$`),
 		regexp.MustCompile(`(?i)\.(pem|key|p12|pfx|kdbx|ppk|keystore|jks|crt|cer|der)(\.(bak|old|orig|tmp)|~)?$`),
 		regexp.MustCompile(`(?i)\.(db|sqlite|sqlite3)(-(wal|shm))?(\.(bak|old|orig|tmp)|~)?$`),

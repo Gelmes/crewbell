@@ -321,11 +321,16 @@ func (s *Server) dispatchInboxPush(it store.InboxItem) {
 		if strings.EqualFold(it.Kind, "permission") {
 			bodyLimit = 80 // N3: keep tool commands/file contents off lock screen
 		}
+		pushBody := it.Body
+		// Never put terminal screen captures onto lock-screen Web Push notifications.
+		if idx := strings.Index(pushBody, "Screen shows:"); idx >= 0 {
+			pushBody = strings.TrimSpace(pushBody[:idx])
+		}
 		payload = map[string]any{
 			"kind":  it.Kind,
 			"id":    it.ID,
 			"title": truncateRunes(it.Title, 140),
-			"body":  truncateRunes(it.Body, bodyLimit),
+			"body":  truncateRunes(pushBody, bodyLimit),
 			"agent": agentLabel,
 			"tag":   it.ID,
 		}

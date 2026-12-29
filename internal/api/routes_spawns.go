@@ -79,7 +79,7 @@ func (s *Server) checkConversationAvailable(ctx context.Context, convID, exclude
 		return nil
 	}
 	for _, a := range agents {
-		if a.RetiredAt != 0 || a.ID == excludeAgentID || a.Status != "online" {
+		if a.RetiredAt != 0 || a.ID == excludeAgentID || (a.Status != "online" && a.Status != "stuck") {
 			continue
 		}
 		if normalizeConversationID(a.LastConversationID) != norm {

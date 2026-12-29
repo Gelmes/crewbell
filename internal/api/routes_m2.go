@@ -43,6 +43,7 @@ func (s *Server) authLaunch(w http.ResponseWriter, r *http.Request) (identity.La
 		writeErr(w, code, err.Error())
 		return identity.Launch{}, false
 	}
+	s.markLaunchReady(l.AgentID, l.Generation)
 	return l, true
 }
 
@@ -207,6 +208,7 @@ func (s *Server) handlePullDeliveries(w http.ResponseWriter, r *http.Request) {
 	_ = readJSON(r, &body)
 	if body.ConfirmTransport {
 		_ = s.broker.ConfirmTransportSeen(r.Context(), l.AgentID)
+		s.settleSeenSchedulesForAgent(l.AgentID)
 	}
 	msgs, err := s.broker.PullDue(r.Context(), l.AgentID)
 	if err != nil {
@@ -233,6 +235,9 @@ func (s *Server) handleAckDeliveries(w http.ResponseWriter, r *http.Request) {
 	if err := s.broker.Ack(r.Context(), l.AgentID, body.IDs, body.Stage, body.Holding); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if body.Stage == "seen_in_turn" || body.Stage == "completed" {
+		s.onMessagesSeenInTurn(l.AgentID, body.IDs)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

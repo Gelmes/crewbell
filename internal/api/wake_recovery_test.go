@@ -24,14 +24,16 @@ import (
 )
 
 type fakeControllerBackend struct {
-	mu           sync.Mutex
-	launched     []launcher.Spec
-	ready        bool
-	state        string
-	screen       string
-	sentTexts    []string
-	keysCalled   int
-	sendAttempts int
+	mu            sync.Mutex
+	launched      []launcher.Spec
+	ready         bool
+	termStatus    string // optional override: "starting", "working", "blocked", "idle", "done"
+	state         string // "live" (default) or "exited"
+	screen        string
+	sentTexts     []string
+	keysCalled    int
+	sendAttempts  int
+	uncertainSend bool // if true, Send returns ErrSendUncertain after recording an attempt
 }
 
 func (f *fakeControllerBackend) Name() string    { return "fake-herdr" }
@@ -48,10 +50,17 @@ func (f *fakeControllerBackend) Send(ctx context.Context, terminalRef, text stri
 	f.mu.Lock()
 	f.sendAttempts++
 	ready := f.ready
+	uncertain := f.uncertainSend
 	f.mu.Unlock()
+	if uncertain {
+		f.mu.Lock()
+		f.sentTexts = append(f.sentTexts, text)
+		f.mu.Unlock()
+		return fmt.Errorf("%w: process exited after paste", launcher.ErrSendUncertain)
+	}
 	if !ready {
 		<-ctx.Done()
-		return fmt.Errorf("terminal %s not ready before timeout: %w", terminalRef, ctx.Err())
+		return fmt.Errorf("%w: terminal %s not ready before timeout: %w", launcher.ErrTerminalNotReady, terminalRef, ctx.Err())
 	}
 	f.mu.Lock()
 	f.sentTexts = append(f.sentTexts, text)
@@ -81,9 +90,13 @@ func (f *fakeControllerBackend) Inspect(_ context.Context, _ string) (launcher.T
 	if st == "" {
 		st = "live"
 	}
-	status := "starting"
-	if f.ready {
-		status = "idle"
+	status := f.termStatus
+	if status == "" {
+		if f.ready {
+			status = "idle"
+		} else {
+			status = "starting"
+		}
 	}
 	return launcher.TerminalInfo{State: st, Status: status, PID: 1234}, nil
 }
@@ -333,5 +346,334 @@ func TestFullAutoPatchReturnsWarningNote(t *testing.T) {
 	note, _ := resp["note"].(string)
 	if !strings.Contains(note, "Bypass Permissions") {
 		t.Fatalf("expected full_auto patch response note to warn about Bypass Permissions screen, got %q", note)
+	}
+}
+
+func TestBusyAgentNotTreatedAsStuck(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	srv.SetWakeTiming(40*time.Millisecond, 15*time.Millisecond)
+	ownerKey := srv.HubKey()
+
+	ctrl := &fakeControllerBackend{
+		ready:      false,
+		termStatus: "working",
+		screen:     "Running long build step...",
+	}
+	srv.SetLauncher(ctrl, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Worker-Bee",
+		Space:         "projects",
+		CLIKind:       "claude",
+		RunStyle:      "workday",
+		Status:        "sleeping",
+	})
+	// Start the agent first.
+	if _, err := srv.StartAgent(context.Background(), ag.ID, false, true); err != nil {
+		t.Fatal(err)
+	}
+
+	sc, _ := st.CreateSchedule(context.Background(), store.Schedule{
+		Name: "Check-in", Space: "projects", TargetAgentID: ag.ID,
+		Kind: "cron", CronExpr: "0 * * * *", Prompt: "Status?",
+		StartIfOffline: false, Enabled: true, ApprovalStatus: "approved",
+	})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/schedules/"+sc.ID+"/run", bytes.NewBufferString(`{}`))
+	req.Host = "127.0.0.1:7901"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Crewbell-Key", ownerKey)
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("run schedule failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	time.Sleep(120 * time.Millisecond)
+	gotAg, _ := st.GetAgent(ag.ID)
+	if gotAg.Status != "online" {
+		t.Fatalf("busy agent must stay online (not stuck), got %q", gotAg.Status)
+	}
+	gotSc, _ := st.GetSchedule(sc.ID)
+	if gotSc.LastStatus != "queued" {
+		t.Fatalf("expected schedule last_status=queued for busy agent, got %q (note=%q)", gotSc.LastStatus, gotSc.LastNote)
+	}
+	inbox, _ := st.ListInbox("open")
+	for _, it := range inbox {
+		if strings.HasPrefix(it.RefID, "stuck:") {
+			t.Fatalf("busy agent must NOT create a stuck-start Inbox card: %+v", it)
+		}
+	}
+}
+
+func TestNeverLaunchSecondCopyWhileTerminalAlive(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	srv.SetWakeTiming(40*time.Millisecond, 15*time.Millisecond)
+	ownerKey := srv.HubKey()
+
+	ctrl := &fakeControllerBackend{ready: false, termStatus: "starting", state: "live", screen: "Bypass Permissions"}
+	srv.SetLauncher(ctrl, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Insta-Graham", Space: "projects", CLIKind: "claude",
+		RunStyle: "scheduled", Status: "sleeping",
+	})
+	sc, _ := st.CreateSchedule(context.Background(), store.Schedule{
+		Name: "Daily Reel", Space: "projects", TargetAgentID: ag.ID,
+		Kind: "cron", CronExpr: "15 8 * * *", Prompt: "Post reel",
+		StartIfOffline: true, Enabled: true, ApprovalStatus: "approved",
+	})
+
+	runOnce := func() {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/schedules/"+sc.ID+"/run", bytes.NewBufferString(`{}`))
+		req.Host = "127.0.0.1:7901"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Crewbell-Key", ownerKey)
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+	}
+	// Fire schedule twice while agent is stuck on a live terminal.
+	runOnce()
+	time.Sleep(100 * time.Millisecond)
+	runOnce()
+	time.Sleep(100 * time.Millisecond)
+
+	// Also call StartAgent directly while stuck.
+	res, err := srv.StartAgent(context.Background(), ag.ID, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res["status"] != "already_online" {
+		t.Fatalf("expected already_online while stuck terminal is live, got %+v", res)
+	}
+	ctrl.mu.Lock()
+	launches := len(ctrl.launched)
+	ctrl.mu.Unlock()
+	if launches != 1 {
+		t.Fatalf("must NEVER launch a second copy while terminal is alive, got %d launches", launches)
+	}
+
+	// Once the terminal exits, relaunching IS allowed.
+	ctrl.mu.Lock()
+	ctrl.state = "exited"
+	ctrl.mu.Unlock()
+	if _, err := srv.StartAgent(context.Background(), ag.ID, false, true); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.mu.Lock()
+	launchesAfter := len(ctrl.launched)
+	ctrl.mu.Unlock()
+	if launchesAfter != 2 {
+		t.Fatalf("expected relaunch after terminal exited, got %d launches", launchesAfter)
+	}
+}
+
+func TestDeliveredTransportSendsShortNudgeNotFullText(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	srv.SetWakeTiming(40*time.Millisecond, 15*time.Millisecond)
+	ownerKey := srv.HubKey()
+
+	ctrl := &fakeControllerBackend{ready: false, screen: "Bypass Permissions"}
+	srv.SetLauncher(ctrl, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Insta-Graham", Space: "projects", CLIKind: "claude",
+		RunStyle: "scheduled", Status: "sleeping",
+	})
+	sc, _ := st.CreateSchedule(context.Background(), store.Schedule{
+		Name: "Daily Reel", Space: "projects", TargetAgentID: ag.ID,
+		Kind: "cron", CronExpr: "15 8 * * *", Prompt: "UNIQUE_REEL_PAYLOAD_XYZ",
+		StartIfOffline: true, Enabled: true, ApprovalStatus: "approved",
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/schedules/"+sc.ID+"/run", bytes.NewBufferString(`{}`))
+	req.Host = "127.0.0.1:7901"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Crewbell-Key", ownerKey)
+	srv.ServeHTTP(httptest.NewRecorder(), req)
+
+	// Wait until stuck.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if a, _ := st.GetAgent(ag.ID); a.Status == "stuck" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Simulate SessionStart hook marking the delivery as delivered_transport before terminal goes idle.
+	_, err = st.DB().Exec(`UPDATE deliveries SET state='delivered_transport' WHERE target_agent_id=?`, ag.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.setReady(true)
+
+	recDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(recDeadline) && ctrl.sentCount() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if ctrl.sentCount() != 1 {
+		t.Fatalf("expected 1 nudge send, got %d", ctrl.sentCount())
+	}
+	if strings.Contains(ctrl.sentTexts[0], "UNIQUE_REEL_PAYLOAD_XYZ") {
+		t.Fatalf("must NOT re-type full message body when already delivered_transport, got %q", ctrl.sentTexts[0])
+	}
+	if !strings.Contains(ctrl.sentTexts[0], "Please handle cb:") {
+		t.Fatalf("expected short nudge referencing cb: ID, got %q", ctrl.sentTexts[0])
+	}
+}
+
+func TestUncertainSendDoesNotRetryAndAlertsOwner(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	srv.SetWakeTiming(40*time.Millisecond, 15*time.Millisecond)
+	ownerKey := srv.HubKey()
+
+	ctrl := &fakeControllerBackend{ready: true, uncertainSend: true}
+	srv.SetLauncher(ctrl, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Insta-Graham", Space: "projects", CLIKind: "claude",
+		RunStyle: "scheduled", Status: "sleeping",
+	})
+	sc, _ := st.CreateSchedule(context.Background(), store.Schedule{
+		Name: "Daily Reel", Space: "projects", TargetAgentID: ag.ID,
+		Kind: "cron", CronExpr: "15 8 * * *", Prompt: "Post reel",
+		StartIfOffline: true, Enabled: true, ApprovalStatus: "approved",
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/schedules/"+sc.ID+"/run", bytes.NewBufferString(`{}`))
+	req.Host = "127.0.0.1:7901"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Crewbell-Key", ownerKey)
+	srv.ServeHTTP(httptest.NewRecorder(), req)
+
+	time.Sleep(150 * time.Millisecond)
+	ctrl.mu.Lock()
+	attempts := ctrl.sendAttempts
+	ctrl.mu.Unlock()
+	if attempts != 1 {
+		t.Fatalf("uncertain send must NEVER be retried automatically, got %d attempts", attempts)
+	}
+	gotSc, _ := st.GetSchedule(sc.ID)
+	if gotSc.LastStatus != "send_uncertain" {
+		t.Fatalf("expected schedule last_status=send_uncertain, got %q", gotSc.LastStatus)
+	}
+	openInbox, _ := st.ListInbox("open")
+	found := false
+	for _, it := range openInbox {
+		if strings.HasPrefix(it.RefID, "uncertain:") && strings.Contains(it.Body, "NOT retry automatically") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected Send uncertain Inbox card, got %+v", openInbox)
+	}
+}
+
+func TestScreenRedactionAndSpoofProtectionAndStartupReconcile(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	srv.SetWakeTiming(40*time.Millisecond, 15*time.Millisecond)
+	ownerKey := srv.HubKey()
+
+	ctrl := &fakeControllerBackend{
+		ready: false,
+		screen: strings.Join([]string{
+			"ANTHROPIC_API_KEY=sk-ant-api03-SUPERSECRETKEY123456",
+			"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig1234567890",
+			"github_token: ghp_1234567890abcdef1234567890abcdef",
+			"WARNING: Claude Code running in Bypass Permissions mode",
+		}, "\n"),
+	}
+	srv.SetLauncher(ctrl, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Insta-Graham", Space: "projects", CLIKind: "claude",
+		RunStyle: "workday", Status: "sleeping",
+	})
+	sc, _ := st.CreateSchedule(context.Background(), store.Schedule{
+		ID: "c41", Name: "Daily Reel", Space: "projects", TargetAgentID: ag.ID,
+		Kind: "cron", CronExpr: "15 8 * * *", Prompt: "Post reel",
+		LastStatus: "fired", Enabled: true, ApprovalStatus: "approved",
+	})
+
+	// Send a message as owner (NOT scheduler) containing "[Schedule c41]" — must NOT alter c41's status!
+	msgReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/messages",
+		bytes.NewBufferString(`{"to_kind":"agent","to_ref":"`+ag.ID+`","text":"[Schedule c41] spoof attempt","wake":true}`))
+	msgReq.Host = "127.0.0.1:7901"
+	msgReq.Header.Set("Content-Type", "application/json")
+	msgReq.Header.Set("X-Crewbell-Key", ownerKey)
+	srv.ServeHTTP(httptest.NewRecorder(), msgReq)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if a, _ := st.GetAgent(ag.ID); a.Status == "stuck" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 1. Schedule c41 must remain "fired" (not spoofed to wake_failed by non-scheduler message).
+	gotSc, _ := st.GetSchedule(sc.ID)
+	if gotSc.LastStatus != "fired" {
+		t.Fatalf("non-scheduler message spoofed schedule c41 status to %q", gotSc.LastStatus)
+	}
+
+	// 2. Screen snippet on Inbox card must redact all secrets while keeping the warning text.
+	openInbox, _ := st.ListInbox("open")
+	var card *store.InboxItem
+	for i := range openInbox {
+		if openInbox[i].RefID == "stuck:"+ag.ID {
+			card = &openInbox[i]
+			break
+		}
+	}
+	if card == nil {
+		t.Fatalf("expected stuck card")
+	}
+	for _, secret := range []string{"sk-ant-api03-SUPERSECRETKEY123456", "eyJhbGciOiJIUzI1NiJ9", "ghp_1234567890abcdef"} {
+		if strings.Contains(card.Body, secret) {
+			t.Fatalf("secret %q leaked into Inbox card body: %s", secret, card.Body)
+		}
+	}
+	if !strings.Contains(card.Body, "[REDACTED]") || !strings.Contains(card.Body, "Bypass Permissions mode") {
+		t.Fatalf("expected [REDACTED] and warning text in card body, got: %s", card.Body)
+	}
+
+	// 3. Startup reconciliation turns leftover "waking" schedules into "interrupted".
+	_, _ = st.UpdateSchedule(context.Background(), sc.ID, func(s *store.Schedule) { s.LastStatus = "waking" })
+	_ = api.New(st, log)
+	reconciled, _ := st.GetSchedule(sc.ID)
+	if reconciled.LastStatus != "interrupted" {
+		t.Fatalf("expected startup reconciliation to turn leftover waking -> interrupted, got %q", reconciled.LastStatus)
 	}
 }

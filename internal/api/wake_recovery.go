@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -26,6 +27,12 @@ type pendingWake struct {
 var (
 	ansiEscapeRe  = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
 	scheduleTagRe = regexp.MustCompile(`^\[Schedule (c\d+)\]`)
+
+	// Redaction patterns for terminal screen captures before storing in Inbox cards.
+	redactAssignRe = regexp.MustCompile(`(?i)\b([A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL|AUTH|COOKIE|BEARER|PRIVATE)[A-Z0-9_.-]*)\s*([=:])\s*([^\s"'` + "`" + `]+)`)
+	redactBearerRe = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}`)
+	redactPrefixRe = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[A-Za-z0-9_-]{20,}|act\.[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
+	redactLongTokRe = regexp.MustCompile(`\b[A-Za-z0-9+/=_-]{32,}\b`)
 )
 
 // SetWakeTiming overrides the wake timeout and recovery poll interval (used in tests).
@@ -56,8 +63,13 @@ func (s *Server) recoveryPollInterval() time.Duration {
 	return defaultRecoveryPoll
 }
 
-func extractScheduleID(text string) string {
-	m := scheduleTagRe.FindStringSubmatch(strings.TrimSpace(text))
+// extractScheduleID only trusts [Schedule cNN] when the sender is the hub's scheduler,
+// never when an arbitrary agent writes "[Schedule c41]" in a message.
+func extractScheduleID(msg delivery.Message) string {
+	if msg.FromName != "scheduler" || msg.FromAgentID != "" {
+		return ""
+	}
+	m := scheduleTagRe.FindStringSubmatch(strings.TrimSpace(msg.Text))
 	if len(m) == 2 {
 		return m[1]
 	}
@@ -70,6 +82,40 @@ func formatFramedMessage(msg delivery.Message) string {
 		from = msg.FromAgentID
 	}
 	return fmt.Sprintf("[Crewbell] %s · cb:%s\n%s", from, msg.ID, msg.Text)
+}
+
+func isHighEntropyToken(tok string) bool {
+	if len(tok) < 32 {
+		return false
+	}
+	var hasLower, hasUpper, hasDigit bool
+	for _, r := range tok {
+		switch {
+		case r >= 'a' && r <= 'z':
+			hasLower = true
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		}
+	}
+	// Require digits + letters so normal snake_case identifiers or dashed English phrases aren't mangled.
+	return hasDigit && (hasLower || hasUpper)
+}
+
+// redactScreenSecrets strips API keys, tokens, passwords, Bearer headers, and high-entropy secrets
+// from terminal screen captures before storing them in Inbox cards.
+func redactScreenSecrets(s string) string {
+	s = redactAssignRe.ReplaceAllString(s, "${1}${2}[REDACTED]")
+	s = redactBearerRe.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = redactPrefixRe.ReplaceAllString(s, "[REDACTED]")
+	s = redactLongTokRe.ReplaceAllStringFunc(s, func(tok string) string {
+		if isHighEntropyToken(tok) {
+			return "[REDACTED]"
+		}
+		return tok
+	})
+	return s
 }
 
 func cleanTerminalSnippet(raw string) string {
@@ -90,11 +136,41 @@ func cleanTerminalSnippet(raw string) string {
 	if len(lines) > 20 {
 		lines = lines[len(lines)-20:]
 	}
-	out := strings.Join(lines, "\n")
+	out := redactScreenSecrets(strings.Join(lines, "\n"))
 	if len(out) > 1200 {
 		out = "…" + out[len(out)-1199:]
 	}
 	return out
+}
+
+func launchReadyKey(agentID string, gen int64) string {
+	return fmt.Sprintf("%s:%d", agentID, gen)
+}
+
+func (s *Server) markLaunchReady(agentID string, gen int64) {
+	if agentID == "" || gen <= 0 {
+		return
+	}
+	s.wakeMu.Lock()
+	s.launchReady[launchReadyKey(agentID, gen)] = true
+	s.wakeMu.Unlock()
+}
+
+func (s *Server) isLaunchReady(agentID string, gen int64) bool {
+	if agentID == "" || gen <= 0 {
+		return false
+	}
+	s.wakeMu.Lock()
+	ok := s.launchReady[launchReadyKey(agentID, gen)]
+	s.wakeMu.Unlock()
+	return ok
+}
+
+func (s *Server) currentAgentGen(agentID string) int64 {
+	if a, err := s.store.GetAgent(agentID); err == nil {
+		return a.ActiveGeneration
+	}
+	return 0
 }
 
 func (s *Server) isWakeDelivered(msgID string) bool {
@@ -114,6 +190,75 @@ func (s *Server) markWakeDelivered(msgID string) {
 	s.wakeMu.Lock()
 	s.wakeDelivered[msgID] = true
 	s.wakeMu.Unlock()
+}
+
+func (s *Server) trackScheduleMsg(msgID, schedID string) {
+	if msgID == "" || schedID == "" {
+		return
+	}
+	s.wakeMu.Lock()
+	s.schedMsgMap[msgID] = schedID
+	s.wakeMu.Unlock()
+}
+
+func (s *Server) onMessagesSeenInTurn(_ string, msgIDs []string) {
+	s.wakeMu.Lock()
+	var scheds []string
+	for _, mid := range msgIDs {
+		if sid, ok := s.schedMsgMap[mid]; ok && sid != "" {
+			scheds = append(scheds, sid)
+			delete(s.schedMsgMap, mid)
+		}
+	}
+	s.wakeMu.Unlock()
+	for _, sid := range scheds {
+		s.markScheduleDelivered(sid, "")
+	}
+}
+
+func (s *Server) settleSeenSchedulesForAgent(agentID string) {
+	s.wakeMu.Lock()
+	type pair struct {
+		mid string
+		sid string
+	}
+	var pairs []pair
+	for mid, sid := range s.schedMsgMap {
+		pairs = append(pairs, pair{mid: mid, sid: sid})
+	}
+	s.wakeMu.Unlock()
+	for _, p := range pairs {
+		if st, err := s.broker.DeliveryState(agentID, p.mid); err == nil && (st == "seen_in_turn" || st == "completed") {
+			s.wakeMu.Lock()
+			delete(s.schedMsgMap, p.mid)
+			s.wakeMu.Unlock()
+			s.markScheduleDelivered(p.sid, "")
+		}
+	}
+}
+
+// reconcileStaleSchedulesOnStartup clears leftover in-memory "waking"/"wake_failed" statuses
+// from a previous hub process so they never stay stuck on "waking" after a restart.
+func (s *Server) reconcileStaleSchedulesOnStartup() {
+	if s.store == nil {
+		return
+	}
+	list, err := s.store.ListSchedules("")
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, sc := range list {
+		if sc.LastStatus == "waking" || sc.LastStatus == "wake_failed" {
+			_, _ = s.store.UpdateSchedule(ctx, sc.ID, func(cur *store.Schedule) {
+				if cur.LastStatus == "waking" || cur.LastStatus == "wake_failed" {
+					cur.LastStatus = "interrupted"
+					cur.LastNote = "hub restarted before delivery completed; message remains queued if pending"
+				}
+			})
+		}
+	}
 }
 
 func (s *Server) enqueuePendingWake(agentID string, pw pendingWake) {
@@ -137,62 +282,18 @@ func (s *Server) hasRecoveryWatcher(agentID, ref string) bool {
 	return cur != "" && (ref == "" || cur == ref)
 }
 
-// deliverOrRecover handles broker.OnDeliver for wakeable messages.
-// It never auto-accepts startup warnings; if start/wake fails, it alerts the owner
-// with an Inbox card + Web Push, marks the agent stuck and the schedule wake_failed,
-// and watches until the terminal is ready to deliver each waiting message once.
-func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
-	if s.isWakeDelivered(msg.ID) {
+func (s *Server) markScheduleQueued(schedID, note string) {
+	if schedID == "" {
 		return
 	}
-	waker, hasWaker := s.launcher.(launcher.Waker)
-	ref := s.getTerminal(agentID)
-	if ref == "" {
-		// Wake-on-message for sleeping registered agents (NEVER wakes held agents still on peerlink).
-		if a, err := s.store.GetAgent(agentID); err == nil && a.RetiredAt == 0 && a.Status != "online" && a.Status != "held" {
-			if a.RunStyle == "workday" || a.RunStyle == "always-on" || a.RunStyle == "wake-on-message" || a.RunStyle == "one-shot" {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				_, startErr := s.StartAgent(ctx, agentID, false, false)
-				cancel()
-				if startErr != nil {
-					s.log.Info("wake.start_error", "agent", agentID, "err", startErr.Error())
-					s.handleStartOrWakeFailure(agentID, "", msg, startErr)
-					return
-				}
-				ref = s.getTerminal(agentID)
-			}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _ = s.store.UpdateSchedule(ctx, schedID, func(sc *store.Schedule) {
+		if sc.LastStatus == "waking" || sc.LastStatus == "" {
+			sc.LastStatus = "queued"
+			sc.LastNote = note
 		}
-	}
-	if ref == "" || !hasWaker {
-		return
-	}
-
-	schedID := extractScheduleID(msg.Text)
-
-	// If this agent is already stuck and being watched, queue without burning another full wake timeout.
-	if s.hasRecoveryWatcher(agentID, ref) {
-		s.enqueuePendingWake(agentID, pendingWake{msg: msg, scheduleID: schedID})
-		if schedID != "" {
-			s.markScheduleWakeFailed(schedID, agentID, fmt.Errorf("agent is still stuck on start screen"))
-		}
-		return
-	}
-
-	framed := formatFramedMessage(msg)
-	ctx, cancel := context.WithTimeout(context.Background(), s.wakeTimeout())
-	err := waker.Send(ctx, ref, framed)
-	cancel()
-	if err != nil {
-		s.log.Info("wake.error", "agent", agentID, "terminal", ref, "err", err.Error())
-		s.handleStartOrWakeFailure(agentID, ref, msg, err)
-		return
-	}
-
-	s.markWakeDelivered(msg.ID)
-	if schedID != "" {
-		s.markScheduleDelivered(schedID, "")
-	}
-	s.clearStuckStateIfOnline(agentID)
+	})
 }
 
 func (s *Server) markScheduleWakeFailed(schedID, agentID string, wakeErr error) {
@@ -211,6 +312,22 @@ func (s *Server) markScheduleWakeFailed(schedID, agentID string, wakeErr error) 
 	})
 }
 
+func (s *Server) markScheduleSendUncertain(schedID, agentID string, sendErr error) {
+	if schedID == "" {
+		return
+	}
+	label := agentID
+	if a, err := s.store.GetAgent(agentID); err == nil && a.CanonicalName != "" {
+		label = fmt.Sprintf("%s (%s)", a.CanonicalName, a.ID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _ = s.store.UpdateSchedule(ctx, schedID, func(sc *store.Schedule) {
+		sc.LastStatus = "send_uncertain"
+		sc.LastNote = fmt.Sprintf("send to %s failed with uncertain outcome (%s); not retrying automatically", label, sendErr.Error())
+	})
+}
+
 func (s *Server) markScheduleDelivered(schedID, note string) {
 	if schedID == "" {
 		return
@@ -218,17 +335,167 @@ func (s *Server) markScheduleDelivered(schedID, note string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_, _ = s.store.UpdateSchedule(ctx, schedID, func(sc *store.Schedule) {
-		if sc.LastStatus == "waking" || sc.LastStatus == "wake_failed" || sc.LastStatus == "" {
+		if sc.LastStatus == "waking" || sc.LastStatus == "wake_failed" || sc.LastStatus == "queued" || sc.LastStatus == "" {
 			sc.LastStatus = "fired"
 			sc.LastNote = note
 		}
 	})
 }
 
-func (s *Server) handleStartOrWakeFailure(agentID, ref string, msg delivery.Message, wakeErr error) {
+func isSafeNotReadyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, launcher.ErrSendUncertain) {
+		return false
+	}
+	return errors.Is(err, launcher.ErrTerminalNotReady) ||
+		errors.Is(err, launcher.ErrTerminalBlocked) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+// deliverOrRecover handles broker.OnDeliver for wakeable messages.
+// Rules:
+// - Busy agents (launch already ready, or terminal status == "working") are NOT stuck:
+//   leave status "online", no alert, message stays queued for Stop hook.
+// - Stuck starts (launch has NEVER been ready, or terminal blocked on startup):
+//   alert the owner (redacted screen on card, no screen in push), mark agent "stuck",
+//   mark schedule "wake_failed", and watch read-only until ready.
+// - Uncertain sends (failed while/after typing): NEVER retry automatically; alert the owner.
+func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
+	if s.isWakeDelivered(msg.ID) {
+		return
+	}
+	schedID := extractScheduleID(msg)
+	if schedID != "" {
+		s.trackScheduleMsg(msg.ID, schedID)
+	}
+
+	waker, hasWaker := s.launcher.(launcher.Waker)
+	ref := s.getTerminal(agentID)
+	if ref == "" {
+		ag, err := s.store.GetAgent(agentID)
+		if err != nil {
+			s.markScheduleQueued(schedID, "agent not found")
+			return
+		}
+		if ag.Status == "held" {
+			s.markScheduleQueued(schedID, "agent is held")
+			return
+		}
+		if ag.Status == "online" {
+			s.markScheduleQueued(schedID, "agent is online without a terminal; queued for hook pull")
+			return
+		}
+		if ag.RetiredAt == 0 && (ag.RunStyle == "workday" || ag.RunStyle == "always-on" || ag.RunStyle == "wake-on-message" || ag.RunStyle == "one-shot") {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			res, startErr := s.StartAgent(ctx, agentID, false, false)
+			cancel()
+			if startErr != nil {
+				s.log.Info("wake.start_error", "agent", agentID, "err", startErr.Error())
+				s.handleStartOrWakeFailure(agentID, "", msg, schedID, startErr, false)
+				return
+			}
+			if st, _ := res["status"].(string); st == "queued_cap" {
+				s.markScheduleQueued(schedID, "live agent cap reached; queued for next slot")
+				return
+			}
+			ref = s.getTerminal(agentID)
+		}
+	}
+	if ref == "" || !hasWaker {
+		s.markScheduleQueued(schedID, "queued for hook delivery (no terminal waker)")
+		return
+	}
+
+	// If this agent is already stuck and being watched, queue without burning another full wake timeout.
+	if s.hasRecoveryWatcher(agentID, ref) {
+		s.enqueuePendingWake(agentID, pendingWake{msg: msg, scheduleID: schedID})
+		if schedID != "" {
+			s.markScheduleWakeFailed(schedID, agentID, fmt.Errorf("agent is still stuck on start screen"))
+		}
+		return
+	}
+
+	framed := formatFramedMessage(msg)
+	ctx, cancel := context.WithTimeout(context.Background(), s.wakeTimeout())
+	err := waker.Send(ctx, ref, framed)
+	cancel()
+	if err != nil {
+		s.log.Info("wake.error", "agent", agentID, "terminal", ref, "err", err.Error())
+		curGen := s.currentAgentGen(agentID)
+		everReady := s.isLaunchReady(agentID, curGen)
+
+		// Uncertain send (failed during/after hc send): NEVER retry automatically to avoid double execution.
+		if !isSafeNotReadyError(err) {
+			s.markWakeDelivered(msg.ID)
+			s.handleUncertainSend(agentID, ref, msg, schedID, err)
+			return
+		}
+
+		// Inspect terminal status if available to distinguish busy ("working") from stuck/blocked.
+		termStatus := ""
+		if ctrl, ok := s.launcher.(launcher.Controller); ok {
+			iCtx, iCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if info, iErr := ctrl.Inspect(iCtx, ref); iErr == nil {
+				termStatus = strings.ToLower(strings.TrimSpace(info.Status))
+				if termStatus == "idle" || termStatus == "done" {
+					s.markLaunchReady(agentID, curGen)
+					everReady = true
+				}
+			}
+			iCancel()
+		}
+
+		// Busy agent (launch was already ready, or terminal is actively working):
+		// NOT stuck! Leave status online, send NO alert, let Stop hook deliver the queued message.
+		if (everReady && termStatus != "blocked") || termStatus == "working" {
+			s.markScheduleQueued(schedID, "agent busy; queued for next turn")
+			return
+		}
+
+		// Stuck start (launch has never been ready, or blocked on startup screen).
+		s.handleStartOrWakeFailure(agentID, ref, msg, schedID, err, everReady)
+		return
+	}
+
+	s.markWakeDelivered(msg.ID)
+	s.markLaunchReady(agentID, s.currentAgentGen(agentID))
+	if schedID != "" {
+		s.markScheduleDelivered(schedID, "")
+	}
+	s.clearStuckStateIfOnline(agentID)
+}
+
+func (s *Server) handleUncertainSend(agentID, ref string, msg delivery.Message, schedID string, sendErr error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	agentLabel, agentSpace := s.agentLabelAndSpace(agentID)
+	if schedID != "" {
+		s.markScheduleSendUncertain(schedID, agentID, sendErr)
+	}
+	var bodyParts []string
+	if schedID != "" {
+		bodyParts = append(bodyParts, fmt.Sprintf("Delivery of schedule %s (message %s) to %s failed while sending.", schedID, msg.ID, agentLabel))
+	} else {
+		bodyParts = append(bodyParts, fmt.Sprintf("Delivery of message %s to %s failed while sending.", msg.ID, agentLabel))
+	}
+	bodyParts = append(bodyParts, fmt.Sprintf("Terminal: %s | Error: %s", ref, sendErr.Error()))
+	bodyParts = append(bodyParts, "Because it is unknown whether the text was already typed, Crewbell will NOT retry automatically (to avoid double execution). Please check the agent and re-run manually if needed.")
+
+	_, _ = s.store.CreateInboxItem(ctx, store.InboxItem{
+		Kind:    "fyi",
+		AgentID: agentID,
+		Space:   agentSpace,
+		RefID:   "uncertain:" + msg.ID,
+		Title:   fmt.Sprintf("Send uncertain: %s", agentLabel),
+		Body:    strings.Join(bodyParts, "\n\n"),
+		Options: []string{"Dismiss"},
+	})
+}
+
+func (s *Server) agentLabelAndSpace(agentID string) (string, string) {
 	agentName := agentID
 	agentSpace := "default"
 	if a, err := s.store.GetAgent(agentID); err == nil {
@@ -239,14 +506,21 @@ func (s *Server) handleStartOrWakeFailure(agentID, ref string, msg delivery.Mess
 			agentSpace = a.Space
 		}
 	}
-	agentLabel := agentName
 	if agentName != agentID {
-		agentLabel = fmt.Sprintf("%s (%s)", agentName, agentID)
+		return fmt.Sprintf("%s (%s)", agentName, agentID), agentSpace
 	}
+	return agentName, agentSpace
+}
 
-	// Capture terminal screen output (read-only; never send keys or accept warnings).
+func (s *Server) handleStartOrWakeFailure(agentID, ref string, msg delivery.Message, schedID string, wakeErr error, launchWasEverReady bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	agentLabel, agentSpace := s.agentLabelAndSpace(agentID)
+
+	// Capture terminal screen ONLY when this launch has never been ready, and redact secrets.
 	screenText := ""
-	if ref != "" {
+	if ref != "" && !launchWasEverReady {
 		if ctrl, ok := s.launcher.(launcher.Controller); ok {
 			readCtx, readCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			if raw, rErr := ctrl.Read(readCtx, ref); rErr == nil {
@@ -264,7 +538,6 @@ func (s *Server) handleStartOrWakeFailure(agentID, ref string, msg delivery.Mess
 		}
 	})
 
-	schedID := extractScheduleID(msg.Text)
 	if schedID != "" {
 		s.markScheduleWakeFailed(schedID, agentID, wakeErr)
 	}
@@ -296,10 +569,12 @@ func (s *Server) handleStartOrWakeFailure(agentID, ref string, msg delivery.Mess
 			bodyParts = append(bodyParts, fmt.Sprintf("Error: %s", wakeErr.Error()))
 		}
 		bodyParts = append(bodyParts, "Crewbell will not accept startup warnings for you. Once you clear the screen and the agent is ready, the waiting message will be delivered automatically.")
-		if screenText != "" {
-			bodyParts = append(bodyParts, "Screen shows:\n"+screenText)
-		} else {
-			bodyParts = append(bodyParts, "Screen shows: (unavailable)")
+		if !launchWasEverReady {
+			if screenText != "" {
+				bodyParts = append(bodyParts, "Screen shows:\n"+screenText)
+			} else {
+				bodyParts = append(bodyParts, "Screen shows: (unavailable)")
+			}
 		}
 		_, _ = s.store.CreateInboxItem(ctx, store.InboxItem{
 			Kind:    "fyi",
@@ -379,6 +654,7 @@ func (s *Server) watchStuckTerminal(agentID, ref string, ctrl launcher.Controlle
 		}
 		st := strings.ToLower(strings.TrimSpace(info.Status))
 		if st == "idle" || st == "done" {
+			s.markLaunchReady(agentID, s.currentAgentGen(agentID))
 			if s.flushPendingWakes(agentID, ref, ctrl) {
 				return
 			}
@@ -387,7 +663,10 @@ func (s *Server) watchStuckTerminal(agentID, ref string, ctrl launcher.Controlle
 }
 
 // flushPendingWakes delivers each waiting message for agentID once and only once.
-// Returns true when all pending wakes for agentID have been delivered or confirmed seen.
+// - If already seen_in_turn/completed -> skips completely.
+// - If already delivered_transport (e.g. SessionStart hook already injected the text) ->
+//   sends only a short nudge ("Please handle cb:m123 above.") instead of re-typing the full text.
+// - If Send fails with an uncertain outcome -> NEVER retries; alerts the owner.
 func (s *Server) flushPendingWakes(agentID, ref string, waker launcher.Waker) bool {
 	s.wakeMu.Lock()
 	queue := append([]pendingWake(nil), s.pendingWakes[agentID]...)
@@ -403,7 +682,8 @@ func (s *Server) flushPendingWakes(agentID, ref string, waker launcher.Waker) bo
 		if s.isWakeDelivered(pw.msg.ID) {
 			continue
 		}
-		if state, err := s.broker.DeliveryState(agentID, pw.msg.ID); err == nil && (state == "seen_in_turn" || state == "completed") {
+		state, _ := s.broker.DeliveryState(agentID, pw.msg.ID)
+		if state == "seen_in_turn" || state == "completed" {
 			s.markWakeDelivered(pw.msg.ID)
 			if pw.scheduleID != "" {
 				s.markScheduleDelivered(pw.scheduleID, "delivered after start recovery")
@@ -411,29 +691,42 @@ func (s *Server) flushPendingWakes(agentID, ref string, waker launcher.Waker) bo
 			continue
 		}
 
-		framed := formatFramedMessage(pw.msg)
+		// Never type the full message text twice: if SessionStart already handed it over (delivered_transport),
+		// send only a short nudge referencing the cb: ID.
+		textToSend := formatFramedMessage(pw.msg)
+		if state == "delivered_transport" {
+			textToSend = fmt.Sprintf("Please handle cb:%s above.", pw.msg.ID)
+		}
+
 		sendCtx, cancel := context.WithTimeout(context.Background(), s.wakeTimeout())
-		err := waker.Send(sendCtx, ref, framed)
+		err := waker.Send(sendCtx, ref, textToSend)
 		cancel()
 		if err != nil {
+			if !isSafeNotReadyError(err) {
+				// Unknown whether text was already typed: do NOT retry; alert the owner and drop from retry queue.
+				s.markWakeDelivered(pw.msg.ID)
+				s.handleUncertainSend(agentID, ref, pw.msg, pw.scheduleID, err)
+				continue
+			}
 			s.log.Info("wake.recovery_retry", "agent", agentID, "terminal", ref, "msg", pw.msg.ID, "err", err.Error())
 			remaining = append(remaining, queue[i:]...)
 			break
 		}
 
 		s.markWakeDelivered(pw.msg.ID)
-		ackCtx, ackCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = s.broker.Ack(ackCtx, agentID, []string{pw.msg.ID}, "transport", nil)
-		ackCancel()
+		if state != "delivered_transport" {
+			ackCtx, ackCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = s.broker.Ack(ackCtx, agentID, []string{pw.msg.ID}, "transport", nil)
+			ackCancel()
+		}
 		if pw.scheduleID != "" {
 			s.markScheduleDelivered(pw.scheduleID, "delivered after start recovery")
 		}
-		s.log.Info("wake.recovered", "agent", agentID, "terminal", ref, "msg", pw.msg.ID)
+		s.log.Info("wake.recovered", "agent", agentID, "terminal", ref, "msg", pw.msg.ID, "nudge_only", state == "delivered_transport")
 	}
 
 	s.wakeMu.Lock()
 	if len(remaining) == 0 {
-		// Preserve any newly-arrived messages that weren't in our snapshot.
 		var fresh []pendingWake
 		for _, cur := range s.pendingWakes[agentID] {
 			if !s.wakeDelivered[cur.msg.ID] {
