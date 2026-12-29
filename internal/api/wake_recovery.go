@@ -490,7 +490,7 @@ func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
 				iCtx, iCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				if info, iErr := ctrl.Inspect(iCtx, ref); iErr == nil {
 					termStatus = strings.ToLower(strings.TrimSpace(info.Status))
-					if termStatus == "idle" || termStatus == "done" {
+					if termStatus == "idle" || termStatus == "done" || launcher.IsShellStillRunningReady(termStatus, info.StatusMsg) {
 						s.markLaunchReady(agentID, curGen)
 						everReady = true
 					}
@@ -719,7 +719,7 @@ func (s *Server) watchStuckTerminal(agentID, ref string, ctrl launcher.Controlle
 			return
 		}
 		st := strings.ToLower(strings.TrimSpace(info.Status))
-		if st == "idle" || st == "done" {
+		if st == "idle" || st == "done" || launcher.IsShellStillRunningReady(st, info.StatusMsg) {
 			s.markLaunchReady(agentID, s.currentAgentGen(agentID))
 			if s.flushPendingWakes(agentID, ref, ctrl) {
 				return

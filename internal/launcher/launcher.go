@@ -60,10 +60,22 @@ type Backend interface {
 
 // TerminalInfo holds live metadata from the terminal backend (`hc get`).
 type TerminalInfo struct {
-	State  string `json:"state"`
-	Status string `json:"status"` // idle | working | done | blocked | ""
-	Turn   int    `json:"turn"`
-	PID    int    `json:"pid"`
+	State     string `json:"state"`
+	Status    string `json:"status"`               // idle | working | done | blocked | ""
+	StatusMsg string `json:"status_msg,omitempty"` // e.g. "1 shell still running"
+	Turn      int    `json:"turn"`
+	PID       int    `json:"pid"`
+}
+
+// IsShellStillRunningReady reports whether a terminal's reported status means the agent's
+// turn is finished and only background shell(s) remain running (e.g. hc status state="working",
+// msg="1 shell still running"). Such a terminal is ready to receive a message.
+func IsShellStillRunningReady(status, msg string) bool {
+	if !strings.EqualFold(strings.TrimSpace(status), "working") {
+		return false
+	}
+	m := strings.ToLower(strings.TrimSpace(msg))
+	return strings.Contains(m, "shell") && strings.Contains(m, "running")
 }
 
 // Waker is an optional interface implemented by launchers that can nudge an idle terminal.
@@ -385,6 +397,7 @@ func (h *HerdrBackend) Inspect(ctx context.Context, terminalRef string) (Termina
 		PID    int    `json:"pid"`
 		Status *struct {
 			State string `json:"state"`
+			Msg   string `json:"msg"`
 		} `json:"status"`
 	}
 	if err := json.Unmarshal(out, &raw); err != nil {
@@ -393,6 +406,7 @@ func (h *HerdrBackend) Inspect(ctx context.Context, terminalRef string) (Termina
 	ti := TerminalInfo{State: raw.State, Turn: raw.Turn, PID: raw.PID}
 	if raw.Status != nil {
 		ti.Status = strings.ToLower(raw.Status.State)
+		ti.StatusMsg = strings.TrimSpace(raw.Status.Msg)
 	}
 	return ti, nil
 }
@@ -414,6 +428,7 @@ func (h *HerdrBackend) waitUntilReady(ctx context.Context, terminalRef string) (
 				State  string `json:"state"`
 				Status *struct {
 					State string `json:"state"`
+					Msg   string `json:"msg"`
 				} `json:"status"`
 			}
 			if json.Unmarshal(out, &info) == nil {
@@ -426,6 +441,10 @@ func (h *HerdrBackend) waitUntilReady(ctx context.Context, terminalRef string) (
 					switch st {
 					case "idle", "done":
 						return st, nil
+					case "working":
+						if IsShellStillRunningReady(st, info.Status.Msg) {
+							return "shell_running", nil
+						}
 					case "blocked":
 						return st, fmt.Errorf("%w: terminal %s is blocked", ErrTerminalBlocked, terminalRef)
 					}

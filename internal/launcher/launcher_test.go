@@ -122,3 +122,34 @@ func TestHerdrSendDoesNotTypeWhenNotReadyOnTimeout(t *testing.T) {
 		t.Fatalf("Send must NEVER type into an unready terminal after readiness timeout")
 	}
 }
+
+func TestHerdrSendTreatsShellStillRunningAsReady(t *testing.T) {
+	var sendArgs []string
+	h := &HerdrBackend{
+		HCPath: "/bin/hc",
+		RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "get" {
+				return []byte(`{"state":"live","status":{"app":"claude-code","state":"working","msg":"1 shell still running"}}`), nil
+			}
+			if len(args) >= 1 && args[0] == "send" {
+				sendArgs = append([]string(nil), args...)
+				return []byte(`{"started":true}`), nil
+			}
+			return nil, nil
+		},
+	}
+	if err := h.Send(context.Background(), "t4d", "hello Marie"); err != nil {
+		t.Fatalf("expected '1 shell still running' to be treated as ready, got err: %v", err)
+	}
+	if len(sendArgs) == 0 {
+		t.Fatalf("expected hc send to be called")
+	}
+	// Must NOT pass --if idle (hc reports state=working) and must NOT pass --force.
+	joined := strings.Join(sendArgs, " ")
+	if strings.Contains(joined, "--if") || strings.Contains(joined, "--force") {
+		t.Fatalf("unexpected flags for shell_running send: %s", joined)
+	}
+	if !strings.Contains(joined, "t4d hello Marie") {
+		t.Fatalf("unexpected send args: %s", joined)
+	}
+}
