@@ -108,3 +108,18 @@ func TestCronGateDedupCatchUpAndGraceWindow(t *testing.T) {
 		t.Fatalf("expected Inbox FYI for missed schedule %s", cLate.ID)
 	}
 }
+
+func TestDefaultGateTimeoutAtLeast60s(t *testing.T) {
+	if DefaultGateTimeout < 60*time.Second {
+		t.Fatalf("DefaultGateTimeout = %v, want >= 60s (peerlink parity for Python gates)", DefaultGateTimeout)
+	}
+	// Verify clean exit 0 proceeds and clean exit 1 skips with runGateWithTimeout.
+	skip0, _ := runGateWithTimeout(context.Background(), "", "exit 0", DefaultGateTimeout)
+	if skip0 {
+		t.Fatalf("expected exit 0 gate to proceed (skip=false)")
+	}
+	skip1, _ := runGateWithTimeout(context.Background(), "", "exit 1", DefaultGateTimeout)
+	if !skip1 {
+		t.Fatalf("expected exit 1 gate to skip (skip=true)")
+	}
+}

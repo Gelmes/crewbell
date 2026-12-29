@@ -17,7 +17,10 @@ import (
 	"github.com/crewbell/crewbell/internal/store"
 )
 
-const DefaultGraceWindow = time.Hour
+const (
+	DefaultGraceWindow = time.Hour
+	DefaultGateTimeout = 60 * time.Second
+)
 
 type Hooks struct {
 	EnsureRunning func(ctx context.Context, agentID string) error
@@ -59,7 +62,14 @@ func (r *Runner) SetGraceWindow(d time.Duration) { r.graceWindow = d }
 // defaultRunGate executes gate_cmd through cmd /C on Windows (sh -c elsewhere), matching peerlink.
 // Only a clean non-zero exit skips; a timeout or exec error returns shouldSkip=false so the prompt still sends.
 func defaultRunGate(ctx context.Context, cwd, cmdStr string) (bool, string) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	return runGateWithTimeout(ctx, cwd, cmdStr, DefaultGateTimeout)
+}
+
+func runGateWithTimeout(ctx context.Context, cwd, cmdStr string, timeout time.Duration) (bool, string) {
+	if timeout <= 0 {
+		timeout = DefaultGateTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var c *exec.Cmd
 	if runtime.GOOS == "windows" {
