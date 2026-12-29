@@ -59,24 +59,63 @@ type legacyTaskNote struct {
 	Ts      float64 `json:"ts"`
 }
 
+// flexibleStringList unmarshals a JSON field that may be either a string ("PROJ-42"),
+// a list of strings (["PROJ-42"] or []), or null.
+type flexibleStringList []string
+
+func (f *flexibleStringList) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = nil
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var list []string
+		if err := json.Unmarshal(data, &list); err != nil {
+			return err
+		}
+		*f = list
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	if strings.TrimSpace(s) != "" {
+		*f = []string{s}
+	} else {
+		*f = nil
+	}
+	return nil
+}
+
+func (f flexibleStringList) First() string {
+	for _, s := range f {
+		if t := strings.TrimSpace(s); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
 type legacyTask struct {
-	ID         string           `json:"id"`
-	Parent     string           `json:"parent"`
-	Owner      string           `json:"owner"`
-	OwnerID    string           `json:"owner_id"`
-	OwnerAgent string           `json:"owner_agent"`
-	OwnerCwd   string           `json:"owner_cwd"`
-	Space      string           `json:"space"`
-	Status     string           `json:"status"`
-	Title      string           `json:"title"`
-	Text       string           `json:"text"`
-	Note       string           `json:"note"`
-	Jira       string           `json:"jira"`
-	Msg        string           `json:"msg"`
-	Log        []legacyTaskNote `json:"log"`
-	Notes      []legacyTaskNote `json:"notes"`
-	Created    float64          `json:"created"`
-	Updated    float64          `json:"updated"`
+	ID         string             `json:"id"`
+	Parent     string             `json:"parent"`
+	Owner      string             `json:"owner"`
+	OwnerID    string             `json:"owner_id"`
+	OwnerAgent string             `json:"owner_agent"`
+	OwnerCwd   string             `json:"owner_cwd"`
+	Space      string             `json:"space"`
+	Status     string             `json:"status"`
+	Title      string             `json:"title"`
+	Text       string             `json:"text"`
+	Note       string             `json:"note"`
+	Jira       flexibleStringList `json:"jira"`
+	Msg        string             `json:"msg"`
+	Log        []legacyTaskNote   `json:"log"`
+	Notes      []legacyTaskNote   `json:"notes"`
+	Created    float64            `json:"created"`
+	Updated    float64            `json:"updated"`
 }
 
 type legacyRule struct {
@@ -470,8 +509,8 @@ func ImportV09(ctx context.Context, srcDir string, st *store.Store, dryRun bool)
 			owner = mapped
 		}
 		title := nonEmpty(t.Title, firstLine(t.Text, 120))
-		if strings.TrimSpace(t.Jira) != "" && !strings.Contains(title, t.Jira) {
-			title = fmt.Sprintf("[%s] %s", strings.TrimSpace(t.Jira), title)
+		if jira := t.Jira.First(); jira != "" && !strings.Contains(title, jira) {
+			title = fmt.Sprintf("[%s] %s", jira, title)
 		}
 		if _, err := st.CreateTask(ctx, store.Task{
 			ID:           t.ID,

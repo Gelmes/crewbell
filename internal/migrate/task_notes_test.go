@@ -21,10 +21,12 @@ func TestImportTaskNotesMatchesIDAndTitleAndIsIdempotent(t *testing.T) {
 	// - t69: matching ID and title, currently has 2 of 4 peerlink notes
 	// - t152: same ID as peerlink, DIFFERENT title (must NOT be touched)
 	_, err = st.CreateTask(ctx, store.Task{
-		ID:     "t69",
-		Space:  "cave",
-		Status: "in_progress",
-		Title:  "E-013 14-day content loop",
+		ID:        "t69",
+		Space:     "cave",
+		Status:    "in_progress",
+		Title:     "E-013 14-day content loop",
+		CreatedAt: 1797880037,
+		UpdatedAt: 1797966451,
 		Notes: []store.TaskNote{
 			{By: "Insta-Graham", Text: "Day 1 live", Ts: 1797880051},
 			{By: "Insta-Graham", Text: "Day 2 skipped", Ts: 1797966451},
@@ -33,6 +35,7 @@ func TestImportTaskNotesMatchesIDAndTitleAndIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	orig69, _ := st.GetTask("t69")
 	_, err = st.CreateTask(ctx, store.Task{
 		ID:     "t152",
 		Space:  "projects",
@@ -54,6 +57,7 @@ func TestImportTaskNotesMatchesIDAndTitleAndIsIdempotent(t *testing.T) {
 			"title": "E-013 14-day content loop",
 			"space": "cave",
 			"status": "in_progress",
+			"jira": [],
 			"log": [
 				{"by": "Insta-Graham", "text": "Day 1 live", "ts": 1797880051.4},
 				{"by": "Insta-Graham", "text": "Day 2 skipped", "ts": 1797966451.9},
@@ -75,6 +79,7 @@ func TestImportTaskNotesMatchesIDAndTitleAndIsIdempotent(t *testing.T) {
 			"title": "Peerlink-only task not in Crewbell",
 			"space": "cave",
 			"status": "open",
+			"jira": "PROJ-99",
 			"log": [
 				{"by": "Ken Johnson", "text": "Should not create t153", "ts": 1798510000}
 			]
@@ -115,6 +120,9 @@ func TestImportTaskNotesMatchesIDAndTitleAndIsIdempotent(t *testing.T) {
 	got69, err := st.GetTask("t69")
 	if err != nil || len(got69.Notes) != 4 {
 		t.Fatalf("expected t69 to have 4 notes, got (%d, %v)", len(got69.Notes), err)
+	}
+	if got69.UpdatedAt != orig69.UpdatedAt {
+		t.Fatalf("import must preserve task updated_at: got %d, want %d", got69.UpdatedAt, orig69.UpdatedAt)
 	}
 	if got69.Notes[2].Text != "Day 3 live" || got69.Notes[3].Text != "Day 4 live" {
 		t.Fatalf("unexpected merged notes order: %+v", got69.Notes)

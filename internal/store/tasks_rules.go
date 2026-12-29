@@ -192,7 +192,7 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, id, status string, note *T
 }
 
 // SetTaskNotes replaces notes_json (and blocked flag) on an existing task without
-// altering its status, title, owner, or created_at.
+// altering its status, title, owner, created_at, or updated_at.
 func (s *Store) SetTaskNotes(ctx context.Context, id string, notes []TaskNote, blocked bool) error {
 	if notes == nil {
 		notes = []TaskNote{}
@@ -202,8 +202,8 @@ func (s *Store) SetTaskNotes(ctx context.Context, id string, notes []TaskNote, b
 		return err
 	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.Exec(`UPDATE tasks SET notes_json=?, blocked=?, updated_at=? WHERE id=?`,
-			string(raw), boolInt(blocked), time.Now().Unix(), id)
+		res, err := tx.Exec(`UPDATE tasks SET notes_json=?, blocked=? WHERE id=?`,
+			string(raw), boolInt(blocked), id)
 		if err != nil {
 			return err
 		}
@@ -213,6 +213,57 @@ func (s *Store) SetTaskNotes(ctx context.Context, id string, notes []TaskNote, b
 		}
 		return nil
 	})
+}
+
+// UpdateTaskNotesTx reads a task and writes back merged notes_json (and blocked flag)
+// in a single write transaction without altering updated_at, status, title, owner, or
+// created_at. If fn returns changed=false, no UPDATE is executed.
+func (s *Store) UpdateTaskNotesTx(ctx context.Context, id string, fn func(t Task) (notes []TaskNote, blocked bool, changed bool)) (Task, bool, error) {
+	var out Task
+	var didChange bool
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var t Task
+		var notesRaw string
+		var blocked int
+		err := tx.QueryRow(`
+			SELECT id, parent_id, owner_agent_id, requester_agent_id, space, status, title, notes_json, blocked, created_at, updated_at
+			FROM tasks WHERE id = ?`, id).Scan(
+			&t.ID, &t.ParentID, &t.OwnerAgentID, &t.RequesterAgentID, &t.Space, &t.Status, &t.Title,
+			&notesRaw, &blocked, &t.CreatedAt, &t.UpdatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		t.Blocked = blocked != 0
+		_ = json.Unmarshal([]byte(notesRaw), &t.Notes)
+		if t.Notes == nil {
+			t.Notes = []TaskNote{}
+		}
+		newNotes, newBlocked, changed := fn(t)
+		out = t
+		if !changed {
+			return nil
+		}
+		if newNotes == nil {
+			newNotes = []TaskNote{}
+		}
+		raw, err := json.Marshal(newNotes)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE tasks SET notes_json=?, blocked=? WHERE id=?`,
+			string(raw), boolInt(newBlocked), t.ID); err != nil {
+			return err
+		}
+		t.Notes = newNotes
+		t.Blocked = newBlocked
+		out = t
+		didChange = true
+		return nil
+	})
+	return out, didChange, err
 }
 
 func (s *Store) CreateRule(ctx context.Context, r Rule) (Rule, error) {

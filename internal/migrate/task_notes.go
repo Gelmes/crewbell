@@ -47,8 +47,8 @@ type TaskNotesReport struct {
 
 func legacyTaskTitle(t legacyTask) string {
 	title := nonEmpty(t.Title, firstLine(t.Text, 120))
-	if strings.TrimSpace(t.Jira) != "" && !strings.Contains(title, t.Jira) {
-		title = fmt.Sprintf("[%s] %s", strings.TrimSpace(t.Jira), title)
+	if jira := t.Jira.First(); jira != "" && !strings.Contains(title, jira) {
+		title = fmt.Sprintf("[%s] %s", jira, title)
 	}
 	return title
 }
@@ -114,27 +114,8 @@ func ImportTaskNotes(ctx context.Context, srcDir string, st *store.Store, dryRun
 		if id == "" {
 			continue
 		}
-		existing, err := st.GetTask(id)
-		if errors.Is(err, store.ErrNotFound) {
-			rep.SkippedMissing++
-			continue
-		}
-		if err != nil {
-			return rep, err
-		}
 
 		wantTitle := strings.TrimSpace(legacyTaskTitle(t))
-		haveTitle := strings.TrimSpace(existing.Title)
-		if wantTitle == "" || haveTitle == "" || wantTitle != haveTitle {
-			rep.SkippedTitleMismatch = append(rep.SkippedTitleMismatch, TaskNotesMismatch{
-				ID:            id,
-				PeerlinkTitle: wantTitle,
-				CrewbellTitle: haveTitle,
-			})
-			continue
-		}
-		rep.MatchedTasks++
-
 		rawNotes := t.Log
 		if len(rawNotes) == 0 {
 			rawNotes = t.Notes
@@ -160,64 +141,111 @@ func ImportTaskNotes(ctx context.Context, srcDir string, st *store.Store, dryRun
 			})
 		}
 
-		seen := make(map[taskNoteKey]bool, len(existing.Notes))
-		seenNoTs := make(map[taskNoteNoTsKey]bool, len(existing.Notes))
-		for _, n := range existing.Notes {
-			k := taskNoteKey{Ts: n.Ts, By: strings.TrimSpace(n.By), Text: strings.TrimSpace(n.Text)}
-			seen[k] = true
-			if n.Ts == 0 {
-				seenNoTs[taskNoteNoTsKey{By: k.By, Text: k.Text}] = true
+		var (
+			titleMismatch *TaskNotesMismatch
+			updateInfo    *TaskNotesUpdate
+			matched       bool
+		)
+
+		mergeFn := func(existing store.Task) ([]store.TaskNote, bool, bool) {
+			haveTitle := strings.TrimSpace(existing.Title)
+			if wantTitle == "" || haveTitle == "" || wantTitle != haveTitle {
+				titleMismatch = &TaskNotesMismatch{
+					ID:            id,
+					PeerlinkTitle: wantTitle,
+					CrewbellTitle: haveTitle,
+				}
+				return nil, false, false
 			}
+			matched = true
+
+			seen := make(map[taskNoteKey]bool, len(existing.Notes))
+			seenNoTs := make(map[taskNoteNoTsKey]bool, len(existing.Notes))
+			for _, n := range existing.Notes {
+				k := taskNoteKey{Ts: n.Ts, By: strings.TrimSpace(n.By), Text: strings.TrimSpace(n.Text)}
+				seen[k] = true
+				if n.Ts == 0 {
+					seenNoTs[taskNoteNoTsKey{By: k.By, Text: k.Text}] = true
+				}
+			}
+
+			var toAdd []store.TaskNote
+			for _, cand := range peerNotes {
+				k := taskNoteKey{Ts: cand.Ts, By: strings.TrimSpace(cand.By), Text: strings.TrimSpace(cand.Text)}
+				if seen[k] {
+					continue
+				}
+				if cand.Ts == 0 && seenNoTs[taskNoteNoTsKey{By: k.By, Text: k.Text}] {
+					continue
+				}
+				seen[k] = true
+				if cand.Ts == 0 {
+					seenNoTs[taskNoteNoTsKey{By: k.By, Text: k.Text}] = true
+				}
+				toAdd = append(toAdd, cand)
+			}
+
+			if len(toAdd) == 0 {
+				return nil, false, false
+			}
+
+			merged := make([]store.TaskNote, 0, len(existing.Notes)+len(toAdd))
+			merged = append(merged, existing.Notes...)
+			merged = append(merged, toAdd...)
+			sort.SliceStable(merged, func(i, j int) bool { return merged[i].Ts < merged[j].Ts })
+
+			blocked := existing.Blocked
+			for _, n := range toAdd {
+				if n.Blocked {
+					blocked = true
+				}
+			}
+			updateInfo = &TaskNotesUpdate{
+				ID:          existing.ID,
+				Title:       existing.Title,
+				BeforeNotes: len(existing.Notes),
+				AfterNotes:  len(merged),
+				AddedNotes:  len(toAdd),
+			}
+			return merged, blocked, true
 		}
 
-		var toAdd []store.TaskNote
-		for _, cand := range peerNotes {
-			k := taskNoteKey{Ts: cand.Ts, By: strings.TrimSpace(cand.By), Text: strings.TrimSpace(cand.Text)}
-			if seen[k] {
+		if dryRun {
+			existing, err := st.GetTask(id)
+			if errors.Is(err, store.ErrNotFound) {
+				rep.SkippedMissing++
 				continue
 			}
-			if cand.Ts == 0 && seenNoTs[taskNoteNoTsKey{By: k.By, Text: k.Text}] {
+			if err != nil {
+				return rep, err
+			}
+			mergeFn(existing)
+		} else {
+			_, _, err := st.UpdateTaskNotesTx(ctx, id, mergeFn)
+			if errors.Is(err, store.ErrNotFound) {
+				rep.SkippedMissing++
 				continue
 			}
-			seen[k] = true
-			if cand.Ts == 0 {
-				seenNoTs[taskNoteNoTsKey{By: k.By, Text: k.Text}] = true
-			}
-			toAdd = append(toAdd, cand)
-		}
-
-		if len(toAdd) == 0 {
-			rep.Unchanged++
-			continue
-		}
-
-		merged := make([]store.TaskNote, 0, len(existing.Notes)+len(toAdd))
-		merged = append(merged, existing.Notes...)
-		merged = append(merged, toAdd...)
-		sort.SliceStable(merged, func(i, j int) bool { return merged[i].Ts < merged[j].Ts })
-
-		blocked := existing.Blocked
-		for _, n := range toAdd {
-			if n.Blocked {
-				blocked = true
-			}
-		}
-
-		if !dryRun {
-			if err := st.SetTaskNotes(ctx, existing.ID, merged, blocked); err != nil {
+			if err != nil {
 				return rep, err
 			}
 		}
 
+		if titleMismatch != nil {
+			rep.SkippedTitleMismatch = append(rep.SkippedTitleMismatch, *titleMismatch)
+			continue
+		}
+		if !matched {
+			continue
+		}
+		rep.MatchedTasks++
+		if updateInfo == nil {
+			rep.Unchanged++
+			continue
+		}
 		rep.TasksUpdated++
-		rep.NotesAdded += len(toAdd)
-		rep.Updated = append(rep.Updated, TaskNotesUpdate{
-			ID:          existing.ID,
-			Title:       existing.Title,
-			BeforeNotes: len(existing.Notes),
-			AfterNotes:  len(merged),
-			AddedNotes:  len(toAdd),
-		})
+		rep.NotesAdded += updateInfo.AddedNotes
+		rep.Updated = append(rep.Updated, *updateInfo)
 	}
 
 	return rep, nil
