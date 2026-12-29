@@ -87,7 +87,19 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 
-	// 1. Refuse to nest inside an existing hc terminal.
+	// 1. Resolve and validate target folder path.
+	folder, err := CanonicalDir(opts.Path)
+	if err != nil {
+		return Result{}, err
+	}
+	res := Result{Folder: folder}
+
+	isTTY := IsInteractiveTTY(opts.In)
+	if opts.IsTTY != nil {
+		isTTY = *opts.IsTTY
+	}
+
+	// Detect whether we are inside an hc terminal; only refuse nesting when we would attach (interactive TTY).
 	inHC := false
 	hcTermID := strings.TrimSpace(opts.HCTerminalID)
 	if opts.InHCTerminal != nil {
@@ -105,24 +117,12 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			}
 		}
 	}
-	if inHC {
+	if isTTY && inHC {
 		where := "an hc terminal"
 		if hcTermID != "" {
 			where = fmt.Sprintf("hc terminal %s", hcTermID)
 		}
 		return Result{}, fmt.Errorf(`already inside %s — don't nest terminals; press ctrl+\ to leave first, then run crewbell open again`, where)
-	}
-
-	// 2. Resolve and validate target folder path.
-	folder, err := CanonicalDir(opts.Path)
-	if err != nil {
-		return Result{}, err
-	}
-	res := Result{Folder: folder}
-
-	isTTY := IsInteractiveTTY(opts.In)
-	if opts.IsTTY != nil {
-		isTTY = *opts.IsTTY
 	}
 
 	promptChoice := opts.PromptChoice

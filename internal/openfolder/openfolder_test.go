@@ -385,6 +385,20 @@ func TestOpenFolderRefusesNestingInsideHCTerminal(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), `ctrl+\`) || !strings.Contains(err.Error(), "t5g") {
 		t.Fatalf("expected nesting error explaining ctrl+\\, got %v", err)
 	}
+
+	// Non-TTY inside an hc terminal must still print the list and exit 0 without starting/attaching.
+	var nonTTYOut bytes.Buffer
+	nonTTYOpts := baseOpts(hub, dir, &nonTTYOut)
+	nonTTYOpts.IsTTY = boolPtr(false)
+	nonTTYOpts.InHCTerminal = boolPtr(true)
+	nonTTYOpts.HCTerminalID = "t5f"
+	res, err := Run(ctx, nonTTYOpts)
+	if err != nil {
+		t.Fatalf("non-TTY inside hc terminal should list and succeed, got err=%v", err)
+	}
+	if res.Action != "listed" || !strings.Contains(nonTTYOut.String(), "Roger (online") {
+		t.Fatalf("expected listed Roger in non-TTY hc output, got res=%+v out=%s", res, nonTTYOut.String())
+	}
 }
 
 func TestOpenFolderHubDownOffersStart(t *testing.T) {
