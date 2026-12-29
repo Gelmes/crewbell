@@ -91,7 +91,7 @@ func (s *Server) checkConversationAvailable(ctx context.Context, convID, exclude
 				cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 				info, ierr := ctrl.Inspect(cctx, a.TerminalRef)
 				cancel()
-				if ierr == nil && info.State != "" && info.State != "live" {
+				if errors.Is(ierr, launcher.ErrTerminalNotFound) || (ierr == nil && info.State != "" && info.State != "live") {
 					continue
 				}
 			}

@@ -677,3 +677,214 @@ func TestScreenRedactionAndSpoofProtectionAndStartupReconcile(t *testing.T) {
 		t.Fatalf("expected startup reconciliation to turn leftover waking -> interrupted, got %q", reconciled.LastStatus)
 	}
 }
+
+func TestMidTurnHandledMessageNotTypedAgain(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	srv.SetWakeTiming(2*time.Second, 15*time.Millisecond)
+	ownerKey := srv.HubKey()
+
+	var mu sync.Mutex
+	termStatus := "working"
+	hcSendCalls := 0
+	hb := &launcher.HerdrBackend{
+		HCPath:     "/bin/hc",
+		ClaudePath: "/bin/claude",
+		RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if len(args) >= 1 && args[0] == "run" {
+				return []byte(`{"address":"t4m"}`), nil
+			}
+			if len(args) >= 2 && args[0] == "get" {
+				mu.Lock()
+				stStr := termStatus
+				mu.Unlock()
+				return []byte(`{"state":"live","status":{"state":"` + stStr + `"}}`), nil
+			}
+			if len(args) >= 1 && args[0] == "send" {
+				mu.Lock()
+				hcSendCalls++
+				mu.Unlock()
+				return []byte(`{"started":true}`), nil
+			}
+			return nil, nil
+		},
+	}
+	srv.SetLauncher(hb, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Insta-Graham", Space: "projects", CLIKind: "claude",
+		RunStyle: "scheduled", Status: "sleeping",
+	})
+	if _, err := srv.StartAgent(context.Background(), ag.ID, false, true); err != nil {
+		t.Fatal(err)
+	}
+	sc, _ := st.CreateSchedule(context.Background(), store.Schedule{
+		Name: "Daily Reel", Space: "projects", TargetAgentID: ag.ID,
+		Kind: "cron", CronExpr: "15 8 * * *", Prompt: "Publish reel once",
+		StartIfOffline: false, Enabled: true, ApprovalStatus: "approved",
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/schedules/"+sc.ID+"/run", bytes.NewBufferString(`{}`))
+	req.Host = "127.0.0.1:7901"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Crewbell-Key", ownerKey)
+	srv.ServeHTTP(httptest.NewRecorder(), req)
+
+	// While WaitReady is polling "working", simulate Stop hook delivering & marking the message seen_in_turn,
+	// then the terminal going idle inside the wake window.
+	time.Sleep(100 * time.Millisecond)
+	if _, err := st.DB().Exec(`UPDATE deliveries SET state='seen_in_turn', seen_at=1, acked_at=1 WHERE target_agent_id=?`, ag.ID); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	termStatus = "idle"
+	mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, _ := st.GetSchedule(sc.ID); got.LastStatus == "fired" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	sends := hcSendCalls
+	mu.Unlock()
+	if sends != 0 {
+		t.Fatalf("message already handled mid-turn (seen_in_turn) must NEVER be typed again, got %d hc send calls", sends)
+	}
+	gotSc, _ := st.GetSchedule(sc.ID)
+	if gotSc.LastStatus != "fired" {
+		t.Fatalf("expected schedule last_status=fired, got %q", gotSc.LastStatus)
+	}
+}
+
+type slowLaunchController struct {
+	fakeControllerBackend
+	delay time.Duration
+}
+
+func (s *slowLaunchController) Launch(ctx context.Context, sp launcher.Spec) (launcher.Handle, error) {
+	time.Sleep(s.delay)
+	return s.fakeControllerBackend.Launch(ctx, sp)
+}
+
+func TestConcurrentStartsLaunchOnlyOneCopy(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+
+	ctrl := &slowLaunchController{
+		fakeControllerBackend: fakeControllerBackend{ready: true, state: "live"},
+		delay:                 60 * time.Millisecond,
+	}
+	srv.SetLauncher(ctrl, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Insta-Graham", Space: "projects", CLIKind: "claude",
+		RunStyle: "scheduled", Status: "sleeping",
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = srv.StartAgent(context.Background(), ag.ID, false, true)
+		}()
+	}
+	wg.Wait()
+
+	ctrl.mu.Lock()
+	launches := len(ctrl.launched)
+	ctrl.mu.Unlock()
+	if launches != 1 {
+		t.Fatalf("concurrent StartAgent calls must launch ONLY 1 copy, got %d", launches)
+	}
+}
+
+func TestRemovedTerminalNotFoundAllowsRelaunch(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+
+	var mu sync.Mutex
+	launchNum := 0
+	getMode := "live" // "live" | "not_found" | "other_err"
+	hb := &launcher.HerdrBackend{
+		HCPath:     "/bin/hc",
+		ClaudePath: "/bin/claude",
+		RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(args) >= 1 && args[0] == "run" {
+				launchNum++
+				return []byte(fmt.Sprintf(`{"address":"t%d"}`, launchNum)), nil
+			}
+			if len(args) >= 2 && args[0] == "get" {
+				switch getMode {
+				case "not_found":
+					return []byte(`{"error":{"kind":"not_found","message":"no terminal \"t1\""}}`), fmt.Errorf("exit status 3")
+				case "other_err":
+					return []byte(`connection refused`), fmt.Errorf("exit status 1")
+				default:
+					return []byte(`{"state":"live","status":{"state":"idle"}}`), nil
+				}
+			}
+			return nil, nil
+		},
+	}
+	srv.SetLauncher(hb, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Insta-Graham", Space: "projects", CLIKind: "claude",
+		RunStyle: "scheduled", Status: "sleeping",
+	})
+	if _, err := srv.StartAgent(context.Background(), ag.ID, false, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-not_found error keeps "don't launch" safety behavior while online.
+	mu.Lock()
+	getMode = "other_err"
+	mu.Unlock()
+	resOther, err := srv.StartAgent(context.Background(), ag.ID, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resOther["status"] != "already_online" {
+		t.Fatalf("expected already_online on transient non-not_found inspect error, got %+v", resOther)
+	}
+
+	// hc get not_found treats the removed terminal as exited and allows relaunching.
+	mu.Lock()
+	getMode = "not_found"
+	mu.Unlock()
+	resRelaunch, err := srv.StartAgent(context.Background(), ag.ID, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resRelaunch["status"] != "started" {
+		t.Fatalf("expected relaunch (status=started) when hc get returns not_found, got %+v", resRelaunch)
+	}
+	mu.Lock()
+	n := launchNum
+	mu.Unlock()
+	if n != 2 {
+		t.Fatalf("expected 2 total launches after not_found relaunch, got %d", n)
+	}
+}

@@ -362,6 +362,46 @@ func isSafeNotReadyError(err error) bool {
 //   alert the owner (redacted screen on card, no screen in push), mark agent "stuck",
 //   mark schedule "wake_failed", and watch read-only until ready.
 // - Uncertain sends (failed while/after typing): NEVER retry automatically; alert the owner.
+// sendWithStateCheck waits for terminal readiness (when supported by ReadyWaker) and ALWAYS
+// re-checks delivery state right before typing:
+//   - seen_in_turn / completed -> skips typing completely (returns skipped=true, nil)
+//   - delivered_transport      -> sends only a short nudge referencing cb:ID
+//   - queued / pushed / ""     -> sends the full framed message
+func (s *Server) sendWithStateCheck(ctx context.Context, agentID, ref string, msg delivery.Message, waker launcher.Waker) (skipped bool, nudgeOnly bool, err error) {
+	if s.isWakeDelivered(msg.ID) {
+		return true, false, nil
+	}
+	if rw, ok := waker.(launcher.ReadyWaker); ok {
+		readyState, rErr := rw.WaitReady(ctx, ref)
+		if rErr != nil {
+			return false, false, rErr
+		}
+		if s.isWakeDelivered(msg.ID) {
+			return true, false, nil
+		}
+		state, _ := s.broker.DeliveryState(agentID, msg.ID)
+		if state == "seen_in_turn" || state == "completed" {
+			return true, false, nil
+		}
+		textToSend := formatFramedMessage(msg)
+		if state == "delivered_transport" {
+			nudgeOnly = true
+			textToSend = fmt.Sprintf("Please handle cb:%s above.", msg.ID)
+		}
+		return false, nudgeOnly, rw.SendReady(ctx, ref, readyState, textToSend)
+	}
+	state, _ := s.broker.DeliveryState(agentID, msg.ID)
+	if state == "seen_in_turn" || state == "completed" {
+		return true, false, nil
+	}
+	textToSend := formatFramedMessage(msg)
+	if state == "delivered_transport" {
+		nudgeOnly = true
+		textToSend = fmt.Sprintf("Please handle cb:%s above.", msg.ID)
+	}
+	return false, nudgeOnly, waker.Send(ctx, ref, textToSend)
+}
+
 func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
 	if s.isWakeDelivered(msg.ID) {
 		return
@@ -417,12 +457,22 @@ func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
 		return
 	}
 
-	framed := formatFramedMessage(msg)
 	ctx, cancel := context.WithTimeout(context.Background(), s.wakeTimeout())
-	err := waker.Send(ctx, ref, framed)
+	skipped, _, err := s.sendWithStateCheck(ctx, agentID, ref, msg, waker)
 	cancel()
 	if err != nil {
 		s.log.Info("wake.error", "agent", agentID, "terminal", ref, "err", err.Error())
+		if errors.Is(err, launcher.ErrTerminalNotFound) {
+			s.setTerminal(agentID, "")
+			offCtx, offCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _ = s.store.UpdateAgentFields(offCtx, agentID, func(a *store.Agent) {
+				if a.RetiredAt == 0 && (a.Status == "online" || a.Status == "stuck") {
+					a.Status = "offline"
+					a.Busy = false
+				}
+			})
+			offCancel()
+		}
 		curGen := s.currentAgentGen(agentID)
 		everReady := s.isLaunchReady(agentID, curGen)
 
@@ -435,26 +485,28 @@ func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
 
 		// Inspect terminal status if available to distinguish busy ("working") from stuck/blocked.
 		termStatus := ""
-		if ctrl, ok := s.launcher.(launcher.Controller); ok {
-			iCtx, iCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			if info, iErr := ctrl.Inspect(iCtx, ref); iErr == nil {
-				termStatus = strings.ToLower(strings.TrimSpace(info.Status))
-				if termStatus == "idle" || termStatus == "done" {
-					s.markLaunchReady(agentID, curGen)
-					everReady = true
+		if !errors.Is(err, launcher.ErrTerminalNotFound) {
+			if ctrl, ok := s.launcher.(launcher.Controller); ok {
+				iCtx, iCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				if info, iErr := ctrl.Inspect(iCtx, ref); iErr == nil {
+					termStatus = strings.ToLower(strings.TrimSpace(info.Status))
+					if termStatus == "idle" || termStatus == "done" {
+						s.markLaunchReady(agentID, curGen)
+						everReady = true
+					}
 				}
+				iCancel()
 			}
-			iCancel()
 		}
 
 		// Busy agent (launch was already ready, or terminal is actively working):
 		// NOT stuck! Leave status online, send NO alert, let Stop hook deliver the queued message.
-		if (everReady && termStatus != "blocked") || termStatus == "working" {
+		if !errors.Is(err, launcher.ErrTerminalNotFound) && ((everReady && termStatus != "blocked") || termStatus == "working") {
 			s.markScheduleQueued(schedID, "agent busy; queued for next turn")
 			return
 		}
 
-		// Stuck start (launch has never been ready, or blocked on startup screen).
+		// Stuck start (launch has never been ready, blocked on startup screen, or terminal vanished).
 		s.handleStartOrWakeFailure(agentID, ref, msg, schedID, err, everReady)
 		return
 	}
@@ -465,6 +517,9 @@ func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
 		s.markScheduleDelivered(schedID, "")
 	}
 	s.clearStuckStateIfOnline(agentID)
+	if skipped {
+		s.log.Info("wake.skipped_already_seen", "agent", agentID, "terminal", ref, "msg", msg.ID)
+	}
 }
 
 func (s *Server) handleUncertainSend(agentID, ref string, msg delivery.Message, schedID string, sendErr error) {
@@ -639,6 +694,17 @@ func (s *Server) watchStuckTerminal(agentID, ref string, ctrl launcher.Controlle
 		info, err := ctrl.Inspect(inspectCtx, ref)
 		cancel()
 		if err != nil {
+			if errors.Is(err, launcher.ErrTerminalNotFound) {
+				s.setTerminal(agentID, "")
+				offCtx, offCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_, _ = s.store.UpdateAgentFields(offCtx, agentID, func(a *store.Agent) {
+					if a.Status == "stuck" {
+						a.Status = "offline"
+					}
+				})
+				offCancel()
+				return
+			}
 			continue
 		}
 		if info.State != "" && info.State != "live" {
@@ -691,15 +757,8 @@ func (s *Server) flushPendingWakes(agentID, ref string, waker launcher.Waker) bo
 			continue
 		}
 
-		// Never type the full message text twice: if SessionStart already handed it over (delivered_transport),
-		// send only a short nudge referencing the cb: ID.
-		textToSend := formatFramedMessage(pw.msg)
-		if state == "delivered_transport" {
-			textToSend = fmt.Sprintf("Please handle cb:%s above.", pw.msg.ID)
-		}
-
 		sendCtx, cancel := context.WithTimeout(context.Background(), s.wakeTimeout())
-		err := waker.Send(sendCtx, ref, textToSend)
+		skipped, nudgeOnly, err := s.sendWithStateCheck(sendCtx, agentID, ref, pw.msg, waker)
 		cancel()
 		if err != nil {
 			if !isSafeNotReadyError(err) {
@@ -714,7 +773,7 @@ func (s *Server) flushPendingWakes(agentID, ref string, waker launcher.Waker) bo
 		}
 
 		s.markWakeDelivered(pw.msg.ID)
-		if state != "delivered_transport" {
+		if !skipped && !nudgeOnly {
 			ackCtx, ackCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = s.broker.Ack(ackCtx, agentID, []string{pw.msg.ID}, "transport", nil)
 			ackCancel()
@@ -722,7 +781,7 @@ func (s *Server) flushPendingWakes(agentID, ref string, waker launcher.Waker) bo
 		if pw.scheduleID != "" {
 			s.markScheduleDelivered(pw.scheduleID, "delivered after start recovery")
 		}
-		s.log.Info("wake.recovered", "agent", agentID, "terminal", ref, "msg", pw.msg.ID, "nudge_only", state == "delivered_transport")
+		s.log.Info("wake.recovered", "agent", agentID, "terminal", ref, "msg", pw.msg.ID, "nudge_only", nudgeOnly, "skipped", skipped)
 	}
 
 	s.wakeMu.Lock()

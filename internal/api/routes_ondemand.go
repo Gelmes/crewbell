@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/crewbell/crewbell/internal/launcher"
@@ -340,9 +341,24 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, flat)
 }
 
+func (s *Server) agentStartLock(agentID string) *sync.Mutex {
+	s.startMuMapMu.Lock()
+	defer s.startMuMapMu.Unlock()
+	mu, ok := s.startLocks[agentID]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.startLocks[agentID] = mu
+	}
+	return mu
+}
+
 // StartAgent launches (or resumes) an agent on demand.
 // ownerOverride=true bypasses max_live_agents with a warning; wake-on-message enforces the cap + FIFO queue.
 func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, ownerOverride bool) (map[string]any, error) {
+	mu := s.agentStartLock(agentID)
+	mu.Lock()
+	defer mu.Unlock()
+
 	a, err := s.store.GetAgent(agentID)
 	if err != nil {
 		return nil, err
@@ -373,10 +389,10 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 			if ierr == nil && (info.State == "" || info.State == "live") {
 				return map[string]any{"status": "already_online", "agent_id": a.ID, "terminal": existingRef, "agent_status": a.Status}, nil
 			}
-			if ierr != nil && (a.Status == "online" || a.Status == "stuck") {
+			if ierr != nil && !errors.Is(ierr, launcher.ErrTerminalNotFound) && (a.Status == "online" || a.Status == "stuck") {
 				return map[string]any{"status": "already_online", "agent_id": a.ID, "terminal": existingRef, "agent_status": a.Status}, nil
 			}
-			// Terminal confirmed exited/dead: clear stale terminal ref before relaunching.
+			// Terminal confirmed exited or removed (not_found): clear stale terminal ref before relaunching.
 			s.setTerminal(agentID, "")
 		} else if a.Status == "online" || a.Status == "stuck" {
 			return map[string]any{"status": "already_online", "agent_id": a.ID, "terminal": existingRef, "agent_status": a.Status}, nil

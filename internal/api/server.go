@@ -39,8 +39,10 @@ type Server struct {
 	launcher      launcher.Backend
 	baseURL       string
 	homeDir       string
-	termMu        sync.Mutex
-	terminals     map[string]string // agent_id -> terminal_ref
+	termMu                    sync.Mutex
+	terminals                 map[string]string // agent_id -> terminal_ref
+	startMuMapMu              sync.Mutex
+	startLocks                map[string]*sync.Mutex // per-agent lock serializing StartAgent
 	freshLaunches map[string]bool   // agent_id -> inject Start Context Pack on next SessionStart
 	turnCtxHash   map[string]string // "agent_id:gen" -> sha256 of last injected turn context
 	wakeQueue        []string                 // FIFO wake queue when max_live_agents cap is reached
@@ -89,6 +91,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		mcp:           mcp.NewWithServices(st, broker, mgr),
 		auth:          NewAuthGuard(hubKey),
 		terminals:        make(map[string]string),
+		startLocks:       make(map[string]*sync.Mutex),
 		freshLaunches:    make(map[string]bool),
 		turnCtxHash:      make(map[string]string),
 		pendingWakes:     make(map[string][]pendingWake),

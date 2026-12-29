@@ -20,6 +20,8 @@ var (
 	// ErrTerminalBlocked indicates the terminal reported a blocked state (e.g. startup dialog);
 	// no text was typed.
 	ErrTerminalBlocked = errors.New("terminal blocked")
+	// ErrTerminalNotFound indicates the terminal no longer exists (e.g. `hc get` returned not_found).
+	ErrTerminalNotFound = errors.New("terminal not found")
 	// ErrSendUncertain indicates `hc send` ran and failed/timed out after readiness, so it is unknown
 	// whether text was already typed into the terminal; callers must NOT blindly retry.
 	ErrSendUncertain = errors.New("terminal send outcome uncertain")
@@ -67,6 +69,14 @@ type TerminalInfo struct {
 // Waker is an optional interface implemented by launchers that can nudge an idle terminal.
 type Waker interface {
 	Send(ctx context.Context, terminalRef, text string) error
+}
+
+// ReadyWaker is an optional interface implemented by launchers that can separate waiting for
+// readiness from typing, so callers can re-check delivery state right before typing.
+type ReadyWaker interface {
+	Waker
+	WaitReady(ctx context.Context, terminalRef string) (string, error)
+	SendReady(ctx context.Context, terminalRef, readyState, text string) error
 }
 
 // Controller is an optional interface for reading, sending keys, inspecting, and stopping terminals.
@@ -255,20 +265,23 @@ func (h *HerdrBackend) Launch(ctx context.Context, sp Spec) (Handle, error) {
 	return Handle{Backend: h.Name(), TerminalRef: ref, Command: append([]string{h.HCPath}, argv...)}, nil
 }
 
-// Send waits until a live herdr terminal's CLI is ready (idle/done) before typing,
-// avoiding startup ConPTY races and dropped first prompts.
-func (h *HerdrBackend) Send(ctx context.Context, terminalRef, text string) error {
+// WaitReady polls `hc get` until the terminal is idle/done, or returns ErrTerminalNotReady / ErrTerminalBlocked / ErrTerminalNotFound.
+func (h *HerdrBackend) WaitReady(ctx context.Context, terminalRef string) (string, error) {
 	if !h.Available() || strings.TrimSpace(terminalRef) == "" {
-		return nil
+		return "", nil
 	}
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 	}
-	readyState, err := h.waitUntilReady(ctx, terminalRef)
-	if err != nil {
-		return err
+	return h.waitUntilReady(ctx, terminalRef)
+}
+
+// SendReady types text into an already-ready terminal (using `--if idle` when readyState=="idle").
+func (h *HerdrBackend) SendReady(ctx context.Context, terminalRef, readyState, text string) error {
+	if !h.Available() || strings.TrimSpace(terminalRef) == "" {
+		return nil
 	}
 	args := []string{"send", terminalRef, text}
 	if readyState == "idle" {
@@ -277,6 +290,9 @@ func (h *HerdrBackend) Send(ctx context.Context, terminalRef, text string) error
 	out, err := h.RunCmd(ctx, h.HCPath, args...)
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
+		if isHCNotFound(out, err) {
+			return fmt.Errorf("%w: %w (%s)", ErrTerminalNotReady, ErrTerminalNotFound, msg)
+		}
 		// If `hc send --if idle` refused because status changed before typing, treat as not ready (safe).
 		if strings.Contains(strings.ToLower(msg), "not idle") || strings.Contains(strings.ToLower(msg), "blocked") {
 			return fmt.Errorf("%w: %v (%s)", ErrTerminalNotReady, err, msg)
@@ -284,6 +300,19 @@ func (h *HerdrBackend) Send(ctx context.Context, terminalRef, text string) error
 		return fmt.Errorf("%w: %v (%s)", ErrSendUncertain, err, msg)
 	}
 	return nil
+}
+
+// Send waits until a live herdr terminal's CLI is ready (idle/done) before typing,
+// avoiding startup ConPTY races and dropped first prompts.
+func (h *HerdrBackend) Send(ctx context.Context, terminalRef, text string) error {
+	if !h.Available() || strings.TrimSpace(terminalRef) == "" {
+		return nil
+	}
+	readyState, err := h.WaitReady(ctx, terminalRef)
+	if err != nil {
+		return err
+	}
+	return h.SendReady(ctx, terminalRef, readyState, text)
 }
 
 func (h *HerdrBackend) Read(ctx context.Context, terminalRef string) (string, error) {
@@ -312,13 +341,43 @@ func (h *HerdrBackend) Stop(ctx context.Context, terminalRef string) error {
 	return err
 }
 
+func isHCNotFound(out []byte, err error) bool {
+	if len(out) > 0 {
+		var errEnv struct {
+			Error *struct {
+				Kind string `json:"kind"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(out, &errEnv) == nil && errEnv.Error != nil && strings.EqualFold(errEnv.Error.Kind, "not_found") {
+			return true
+		}
+		low := strings.ToLower(string(out))
+		if strings.Contains(low, `"not_found"`) || strings.Contains(low, "no terminal ") {
+			return true
+		}
+	}
+	if err != nil {
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "not_found") || strings.Contains(low, "no terminal ") {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *HerdrBackend) Inspect(ctx context.Context, terminalRef string) (TerminalInfo, error) {
 	if !h.Available() || strings.TrimSpace(terminalRef) == "" {
 		return TerminalInfo{}, fmt.Errorf("terminal unavailable")
 	}
 	out, err := h.RunCmd(ctx, h.HCPath, "get", terminalRef)
 	if err != nil {
+		if isHCNotFound(out, err) {
+			return TerminalInfo{State: "not_found"}, fmt.Errorf("%w: %s", ErrTerminalNotFound, strings.TrimSpace(string(out)))
+		}
 		return TerminalInfo{}, err
+	}
+	if isHCNotFound(out, nil) {
+		return TerminalInfo{State: "not_found"}, ErrTerminalNotFound
 	}
 	var raw struct {
 		State  string `json:"state"`
@@ -344,7 +403,13 @@ func (h *HerdrBackend) waitUntilReady(ctx context.Context, terminalRef string) (
 	lastStatus := ""
 	for {
 		out, err := h.RunCmd(ctx, h.HCPath, "get", terminalRef)
+		if err != nil && isHCNotFound(out, err) {
+			return "", fmt.Errorf("%w: %w: terminal %s", ErrTerminalNotReady, ErrTerminalNotFound, terminalRef)
+		}
 		if err == nil {
+			if isHCNotFound(out, nil) {
+				return "", fmt.Errorf("%w: %w: terminal %s", ErrTerminalNotReady, ErrTerminalNotFound, terminalRef)
+			}
 			var info struct {
 				State  string `json:"state"`
 				Status *struct {
