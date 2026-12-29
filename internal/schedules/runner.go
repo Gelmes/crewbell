@@ -24,6 +24,9 @@ const (
 
 type Hooks struct {
 	EnsureRunning func(ctx context.Context, agentID string) error
+	// HasWaker reports whether an async terminal waker will handle delivery after broker.Send.
+	// When true, Fire records LastStatus="waking" before sending so the waker updates it to "fired" or "wake_failed".
+	HasWaker func() bool
 	// RunGate returns (skip=true, output) ONLY when the gate exited cleanly with a non-zero exit code.
 	// Errors or timeouts return skip=false so the scheduled prompt still sends (matching peerlink).
 	RunGate func(ctx context.Context, cwd, cmd string) (shouldSkip bool, output string)
@@ -230,7 +233,54 @@ func (r *Runner) Fire(ctx context.Context, id string) (store.Schedule, error) {
 		target = strings.TrimSpace(sc.TargetName)
 	}
 	if sc.StartIfOffline && target != "" && r.hooks.EnsureRunning != nil {
-		_ = r.hooks.EnsureRunning(ctx, target)
+		if err := r.hooks.EnsureRunning(ctx, target); err != nil {
+			agentLabel := target
+			agentSpace := sc.Space
+			if a, gErr := r.store.GetAgent(target); gErr == nil {
+				if a.CanonicalName != "" {
+					agentLabel = fmt.Sprintf("%s (%s)", a.CanonicalName, a.ID)
+				}
+				if a.Space != "" {
+					agentSpace = a.Space
+				}
+			}
+			note := fmt.Sprintf("start failed for %s: %s", agentLabel, err.Error())
+			if r.log != nil {
+				r.log.Info("schedule.start_failed", "schedule", sc.ID, "target", target, "err", err.Error())
+			}
+			_, _ = r.store.CreateInboxItem(ctx, store.InboxItem{
+				Kind:    "fyi",
+				AgentID: target,
+				Space:   agentSpace,
+				RefID:   "start_failed:" + sc.ID,
+				Title:   fmt.Sprintf("Start failed: %s (schedule %s)", agentLabel, sc.ID),
+				Body:    fmt.Sprintf("Schedule %s (%s) could not start %s.\nError: %s", sc.ID, sc.Name, agentLabel, err.Error()),
+				Options: []string{"Dismiss"},
+			})
+			updated, _ := r.store.UpdateSchedule(ctx, sc.ID, func(s *store.Schedule) {
+				s.LastRunAt = now
+				s.LastStatus = "start_failed"
+				s.LastNote = note
+				if s.Kind == "at" {
+					s.Enabled = false
+				}
+			})
+			return updated, err
+		}
+	}
+
+	asyncWake := target != "" && r.broker != nil && r.hooks.HasWaker != nil && r.hooks.HasWaker()
+	if asyncWake {
+		// Record "waking" BEFORE broker.Send launches the async waker so the waker's
+		// final "fired" or "wake_failed" status is never overwritten by Fire.
+		_, _ = r.store.UpdateSchedule(ctx, sc.ID, func(s *store.Schedule) {
+			s.LastRunAt = now
+			s.LastStatus = "waking"
+			s.LastNote = "waiting for agent delivery"
+			if s.Kind == "at" {
+				s.Enabled = false
+			}
+		})
 	}
 
 	if target != "" && r.broker != nil {
@@ -252,7 +302,13 @@ func (r *Runner) Fire(ctx context.Context, id string) (store.Schedule, error) {
 	}
 
 	if r.log != nil {
-		r.log.Info("schedule.fire", "schedule", sc.ID, "target", target)
+		r.log.Info("schedule.fire", "schedule", sc.ID, "target", target, "async_wake", asyncWake)
+	}
+	if asyncWake {
+		if latest, gErr := r.store.GetSchedule(sc.ID); gErr == nil {
+			return latest, nil
+		}
+		return sc, nil
 	}
 	return r.store.UpdateSchedule(ctx, sc.ID, func(s *store.Schedule) {
 		s.LastRunAt = now

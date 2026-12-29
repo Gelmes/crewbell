@@ -373,6 +373,16 @@ func (b *Broker) Ack(ctx context.Context, agentID string, msgIDs []string, stage
 	})
 }
 
+// DeliveryState returns the current delivery state for (agentID, msgID), or "" if not found.
+func (b *Broker) DeliveryState(agentID, msgID string) (string, error) {
+	var state string
+	err := b.store.DB().QueryRow(`SELECT state FROM deliveries WHERE target_agent_id = ? AND msg_id = ?`, agentID, msgID).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return state, err
+}
+
 // ConfirmTransportSeen promotes any delivered_transport deliveries for agentID to seen_in_turn.
 // Called when the agent proves its turn actually ran (e.g. an authenticated MCP call or the next Stop hook),
 // preventing duplicate requeues for Stop-block or SessionStart continuations that don't fire UserPromptSubmit.

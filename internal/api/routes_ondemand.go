@@ -306,9 +306,16 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 		s.log.Info("agent.permission_mode", "agent", updated.ID, "name", updated.CanonicalName, "from", oldPerm, "to", updated.PermissionMode, "actor", "owner")
 	}
 	resp := map[string]any{"agent": updated}
+	var notes []string
+	if permChanged && updated.PermissionMode == "full_auto" {
+		notes = append(notes, "First start in Full auto will show Claude Code's one-time Bypass Permissions warning; you must accept it yourself (Crewbell never accepts it for you).")
+	}
 	if runtimeChanged && updated.Status == "online" {
 		resp["restart_needed"] = true
-		resp["note"] = "Permission/model/effort change applies on next start or resume; restart required for this live session."
+		notes = append(notes, "Permission/model/effort change applies on next start or resume; restart required for this live session.")
+	}
+	if len(notes) > 0 {
+		resp["note"] = strings.Join(notes, " ")
 	}
 	// Preserve top-level agent fields for backward compatibility with callers decoding store.Agent directly.
 	raw, _ := json.Marshal(updated)
@@ -316,7 +323,9 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(raw, &flat)
 	if resp["restart_needed"] == true {
 		flat["restart_needed"] = true
-		flat["note"] = resp["note"]
+	}
+	if note, ok := resp["note"]; ok {
+		flat["note"] = note
 	}
 	writeJSON(w, http.StatusOK, flat)
 }

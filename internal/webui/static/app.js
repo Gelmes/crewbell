@@ -277,7 +277,7 @@ function modelsForRuntime(cli) {
 async function updateAgentConfig(id, patch) {
   try {
     const res = await api('PATCH', `/v1/agents/${encodeURIComponent(id)}`, patch);
-    if (res.restart_needed) {
+    if (res.restart_needed || res.note) {
       agentRestartNotes[id] = res.note || 'Applies on next start/resume; restart required.';
       showToast(agentRestartNotes[id]);
     } else {
@@ -953,6 +953,7 @@ function renderAgents(agents) {
   } else {
     root.innerHTML = agents.map((a) => {
       const online = a.status === 'online';
+      const hasTerm = online || a.status === 'stuck';
       const opts = styles.map((st) => `<option value="${st}" ${a.run_style === st ? 'selected' : ''}>${st}</option>`).join('');
       const cat = modelsForRuntime(a.cli_kind);
       const modelOpts = [`<option value="">(default model)</option>`]
@@ -974,7 +975,7 @@ function renderAgents(agents) {
             ${avatarHTML({ name: a.canonical_name, agentId: a.id, avatarUrl: a.avatar_url, size: 'lg', editable: true })}
             <strong>${esc(a.canonical_name)} ${fullAutoBadge}</strong>
           </div>
-          <span class="chip ${online ? 'online' : 'sleeping'}">${esc(a.status)} · gen ${a.active_generation}</span>
+          <span class="chip ${online ? 'online' : (a.status === 'stuck' ? 'full-auto' : 'sleeping')}">${esc(a.status)} · gen ${a.active_generation}</span>
         </div>
         <div class="meta">
           <span class="id-tag">${esc(a.id)}</span>
@@ -991,7 +992,7 @@ function renderAgents(agents) {
         ${ctxBarHTML(a.context_tokens, a.context_limit_tokens, a.context_source)}
         <div class="subtitle" style="margin-top:6px">${esc(a.summary || a.cwd || 'No summary yet')}</div>
         <div class="card-actions">
-          ${online
+          ${hasTerm
             ? `<button class="btn primary" data-open="${esc(a.id)}" data-name="${esc(a.canonical_name)}">Open</button>
                <button class="btn" data-sleep="${esc(a.id)}">Sleep</button>`
             : `<button class="btn primary" data-start="${esc(a.id)}">Start</button>
@@ -1023,6 +1024,7 @@ function renderAgents(agents) {
   } else {
     tList.innerHTML = agents.map((a) => {
       const online = a.status === 'online';
+      const hasTerm = online || a.status === 'stuck';
       return `<div class="term-agent-row">
         <div class="agent-head" style="gap:7px">${avatarHTML({ name: a.canonical_name, agentId: a.id, avatarUrl: a.avatar_url, size: 'xs' })}<strong>${esc(a.canonical_name)}</strong> <span class="chip ${online ? 'online' : 'sleeping'}">${esc(a.status)}</span></div>
         <div style="display:flex;gap:5px">

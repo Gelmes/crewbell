@@ -2,8 +2,10 @@ package schedules
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,5 +123,51 @@ func TestDefaultGateTimeoutAtLeast60s(t *testing.T) {
 	skip1, _ := runGateWithTimeout(context.Background(), "", "exit 1", DefaultGateTimeout)
 	if !skip1 {
 		t.Fatalf("expected exit 1 gate to skip (skip=true)")
+	}
+}
+
+func TestScheduleStartFailureAlertsAndDoesNotReportFired(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	broker := delivery.NewBroker(st, log)
+
+	ag, err := st.CreateAgent(context.Background(), store.Agent{CanonicalName: "Insta-Graham", Space: "projects", CLIKind: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := st.CreateSchedule(context.Background(), store.Schedule{
+		ID: "c41", Name: "Daily Reel", Space: "projects", TargetAgentID: ag.ID,
+		Kind: "cron", CronExpr: "15 8 * * *", Prompt: "Post reel",
+		StartIfOffline: true, Enabled: true, ApprovalStatus: "approved",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewRunner(st, broker, log, Hooks{
+		EnsureRunning: func(_ context.Context, _ string) error {
+			return errors.New("hc run failed: permission denied")
+		},
+	})
+	got, fireErr := r.Fire(context.Background(), sc.ID)
+	if fireErr == nil {
+		t.Fatalf("expected Fire to return start error")
+	}
+	if got.LastStatus != "start_failed" {
+		t.Fatalf("expected last_status=start_failed (not fired), got %q", got.LastStatus)
+	}
+	inbox, _ := st.ListInbox("open")
+	found := false
+	for _, it := range inbox {
+		if it.RefID == "start_failed:"+sc.ID && strings.Contains(it.Title, "Insta-Graham") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected Inbox alert naming Insta-Graham for start_failed schedule, got %+v", inbox)
 	}
 }

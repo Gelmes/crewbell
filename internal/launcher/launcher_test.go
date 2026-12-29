@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHerdrBuildArgvClaudeAndAgy(t *testing.T) {
@@ -93,5 +94,31 @@ func TestHerdrSendWaitsUntilIdle(t *testing.T) {
 	}
 	if polls != 2 || !sent {
 		t.Fatalf("expected 2 readiness polls before send, got polls=%d sent=%v", polls, sent)
+	}
+}
+
+func TestHerdrSendDoesNotTypeWhenNotReadyOnTimeout(t *testing.T) {
+	sent := false
+	h := &HerdrBackend{
+		HCPath: "/bin/hc",
+		RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "get" {
+				return []byte(`{"state":"live","status":{"state":"starting"}}`), nil
+			}
+			if len(args) >= 1 && args[0] == "send" {
+				sent = true
+				return []byte(`{"started":true}`), nil
+			}
+			return nil, nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	err := h.Send(ctx, "t4m", "hello")
+	if err == nil {
+		t.Fatalf("expected Send to return an error when terminal never becomes ready")
+	}
+	if sent {
+		t.Fatalf("Send must NEVER type into an unready terminal after readiness timeout")
 	}
 }

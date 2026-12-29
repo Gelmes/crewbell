@@ -43,7 +43,13 @@ type Server struct {
 	terminals     map[string]string // agent_id -> terminal_ref
 	freshLaunches map[string]bool   // agent_id -> inject Start Context Pack on next SessionStart
 	turnCtxHash   map[string]string // "agent_id:gen" -> sha256 of last injected turn context
-	wakeQueue     []string          // FIFO wake queue when max_live_agents cap is reached
+	wakeQueue        []string                 // FIFO wake queue when max_live_agents cap is reached
+	wakeMu           sync.Mutex
+	pendingWakes     map[string][]pendingWake // agent_id -> waiting messages to deliver once ready
+	wakeDelivered    map[string]bool          // msg_id -> already delivered via waker.Send
+	recoveryWatchers map[string]string        // agent_id -> terminal_ref being watched
+	wakeTimeoutDur   time.Duration            // optional override for tests
+	recoveryPollDur  time.Duration            // optional override for tests
 	pairMu        sync.Mutex
 	pairCodes     map[string]pairCodeEntry
 	pushMu        sync.Mutex
@@ -79,9 +85,12 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		broker:        broker,
 		mcp:           mcp.NewWithServices(st, broker, mgr),
 		auth:          NewAuthGuard(hubKey),
-		terminals:     make(map[string]string),
-		freshLaunches: make(map[string]bool),
-		turnCtxHash:   make(map[string]string),
+		terminals:        make(map[string]string),
+		freshLaunches:    make(map[string]bool),
+		turnCtxHash:      make(map[string]string),
+		pendingWakes:     make(map[string][]pendingWake),
+		wakeDelivered:    make(map[string]bool),
+		recoveryWatchers: make(map[string]string),
 		pairCodes:     make(map[string]pairCodeEntry),
 		waChallenges:  make(map[string]webAuthnChallengeEntry),
 		clientBus:     newClientEventBus(),
@@ -125,6 +134,10 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		EnsureRunning: func(ctx context.Context, agentID string) error {
 			_, err := s.StartAgent(ctx, agentID, false, false)
 			return err
+		},
+		HasWaker: func() bool {
+			_, ok := s.launcher.(launcher.Waker)
+			return ok
 		},
 	})
 	s.mcp.OnTaskUpdate(func(ctx context.Context, t store.Task) {

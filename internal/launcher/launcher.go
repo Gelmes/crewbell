@@ -338,7 +338,7 @@ func (h *HerdrBackend) waitUntilReady(ctx context.Context, terminalRef string) e
 		}
 		select {
 		case <-ctx.Done():
-			return nil // fallback: attempt send if readiness probe timed out
+			return fmt.Errorf("terminal %s not ready before timeout: %w", terminalRef, ctx.Err())
 		case <-ticker.C:
 		}
 	}

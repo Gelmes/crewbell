@@ -105,33 +105,8 @@ func (s *Server) checkConversationAvailable(ctx context.Context, convID, exclude
 func (s *Server) SetLauncher(b launcher.Backend, baseURL string) {
 	s.launcher = b
 	s.baseURL = baseURL
-	waker, hasWaker := b.(launcher.Waker)
 	s.broker.OnDeliver(func(agentID string, msg delivery.Message) {
-		ref := s.getTerminal(agentID)
-		if ref == "" {
-			// Wake-on-message for sleeping registered agents (NEVER wakes held agents still on peerlink).
-			if a, err := s.store.GetAgent(agentID); err == nil && a.RetiredAt == 0 && a.Status != "online" && a.Status != "held" {
-				if a.RunStyle == "workday" || a.RunStyle == "always-on" || a.RunStyle == "wake-on-message" || a.RunStyle == "one-shot" {
-					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-					_, _ = s.StartAgent(ctx, agentID, false, false)
-					cancel()
-					ref = s.getTerminal(agentID)
-				}
-			}
-		}
-		if ref == "" || !hasWaker {
-			return
-		}
-		from := msg.FromName
-		if from == "" {
-			from = msg.FromAgentID
-		}
-		framed := fmt.Sprintf("[Crewbell] %s · cb:%s\n%s", from, msg.ID, msg.Text)
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
-		if err := waker.Send(ctx, ref, framed); err != nil {
-			s.log.Info("wake.error", "agent", agentID, "terminal", ref, "err", err.Error())
-		}
+		s.deliverOrRecover(agentID, msg)
 	})
 }
 
