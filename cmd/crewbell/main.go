@@ -27,6 +27,7 @@ import (
 	"github.com/crewbell/crewbell/internal/mcp"
 	"github.com/crewbell/crewbell/internal/migrate"
 	"github.com/crewbell/crewbell/internal/ondemand"
+	"github.com/crewbell/crewbell/internal/openfolder"
 	"github.com/crewbell/crewbell/internal/openui"
 	"github.com/crewbell/crewbell/internal/projectrename"
 	"github.com/crewbell/crewbell/internal/store"
@@ -356,10 +357,35 @@ func runStatus(args []string) {
 }
 
 func runOpen(args []string) {
-	fs := flag.NewFlagSet("open", flag.ExitOnError)
+	reordered := reorderFlagsFirst(args, map[string]bool{
+		"port": true, "home": true, "agent": true,
+	})
+	fs := flag.NewFlagSet("open", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage:")
+		fmt.Fprintln(os.Stderr, "  crewbell open [--port N] [--home DIR]                      Open the Crewbell Web UI")
+		fmt.Fprintln(os.Stderr, "  crewbell open <path> [--agent NAME|ID] [--new] [flags]     Open or create an agent in a folder")
+		fmt.Fprintln(os.Stderr, "")
+		fmt.Fprintln(os.Stderr, "Flags:")
+		fs.PrintDefaults()
+	}
 	port := fs.Int("port", version.DefaultPort, "hub port")
 	home := fs.String("home", defaultHome(), "data directory")
-	_ = fs.Parse(args)
+	agentRef := fs.String("agent", "", "attach directly to this agent (name or ID)")
+	forceNew := fs.Bool("new", false, "create and attach a new agent in the folder")
+	if err := fs.Parse(reordered); err != nil {
+		if err == flag.ErrHelp {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
+
+	pos := fs.Args()
+	if len(pos) > 1 {
+		fmt.Fprintf(os.Stderr, "crewbell open: expected at most one path argument, got %d\n", len(pos))
+		os.Exit(2)
+	}
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -367,6 +393,32 @@ func runOpen(args []string) {
 		os.Exit(1)
 	}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", *port)
+
+	// Folder mode: `crewbell open <path>`, `crewbell open --new`, or `crewbell open --agent <name|id>`.
+	if len(pos) == 1 || strings.TrimSpace(*agentRef) != "" || *forceNew {
+		targetPath := "."
+		if len(pos) == 1 {
+			targetPath = pos[0]
+		}
+		_, err := openfolder.Run(context.Background(), openfolder.Options{
+			Path:        targetPath,
+			BaseURL:     baseURL,
+			AgentFilter: *agentRef,
+			ForceNew:    *forceNew,
+			LoadHubKey: func() (string, error) {
+				return api.LoadOrCreateHubKey(*home)
+			},
+			StartHub: func() error {
+				return startDetached(exe, "supervise", "--port", fmt.Sprint(*port), "--home", *home)
+			},
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "crewbell open: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	res, err := openui.Open(context.Background(), openui.Options{
 		BaseURL:         baseURL,
 		ExpectedVersion: version.Version,
