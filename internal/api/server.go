@@ -601,17 +601,34 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resolved)
 }
 
+func isMCPToolCall(body []byte) bool {
+	var req struct {
+		ID     any    `json:"id"`
+		Method string `json:"method"`
+	}
+	if json.Unmarshal(body, &req) != nil {
+		return false
+	}
+	return req.ID != nil && req.Method == "tools/call"
+}
+
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	l, ok := s.authLaunch(w, r)
 	if !ok {
 		return
 	}
-	// Any authenticated MCP call proves the agent's turn is running; confirm any transport-acked deliveries.
-	_ = s.broker.ConfirmTransportSeen(r.Context(), l.AgentID)
 	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "read body failed")
 		return
+	}
+	// Only an actual tool call (tools/call) proves an agent turn is running.
+	// Startup/keepalive MCP traffic (initialize, notifications/initialized,
+	// tools/list, ping) happens before any turn begins and must NOT promote
+	// SessionStart-injected delivered_transport messages to seen_in_turn.
+	if isMCPToolCall(body) {
+		_ = s.broker.ConfirmTransportSeen(r.Context(), l.AgentID)
+		s.settleSeenSchedulesForAgent(l.AgentID)
 	}
 	out, ok := s.mcp.HandleRequest(r.Context(), l.AgentID, body)
 	if !ok {
