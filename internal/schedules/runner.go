@@ -133,11 +133,13 @@ func (r *Runner) Tick(ctx context.Context) {
 			if MatchCron(sc.CronExpr, now) {
 				due = true
 			} else if sc.LastRunAt > 0 {
-				// Catch-up: check if a cron minute fired within the grace window strictly after LastRunAt.
+				// Catch-up: compare whole minutes so second-offset drift or restarts never re-fire a minute that already ran.
+				lastRunMin := time.Unix(sc.LastRunAt, 0).In(now.Location()).Truncate(time.Minute)
+				nowMin := now.Truncate(time.Minute)
 				graceMins := int(grace / time.Minute)
 				for back := 1; back <= graceMins; back++ {
-					cand := now.Add(-time.Duration(back) * time.Minute)
-					if cand.Unix() <= sc.LastRunAt {
+					cand := nowMin.Add(-time.Duration(back) * time.Minute)
+					if !cand.After(lastRunMin) {
 						break
 					}
 					if MatchCron(sc.CronExpr, cand) {

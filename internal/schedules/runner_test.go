@@ -171,3 +171,101 @@ func TestScheduleStartFailureAlertsAndDoesNotReportFired(t *testing.T) {
 		t.Fatalf("expected Inbox alert naming Insta-Graham for start_failed schedule, got %+v", inbox)
 	}
 }
+
+func TestCronCatchUpMinuteComparisonPreventsDoubleFire(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("restart with later second offset does not re-fire already-run minute", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		log, _ := events.Open("")
+		broker := delivery.NewBroker(st, log)
+		ag, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Levee-Loop", Space: "projects"})
+
+		// c1 ran at 16:10:41.
+		ranAt := time.Date(2026, 12, 29, 16, 10, 41, 0, time.UTC)
+		sc, _ := st.CreateSchedule(ctx, store.Schedule{
+			ID: "c1", Name: "Hourly", Space: "projects", TargetAgentID: ag.ID,
+			Kind: "cron", CronExpr: "10 * * * *", Prompt: "Check",
+			Enabled: true, ApprovalStatus: "approved", LastRunAt: ranAt.Unix(),
+		})
+
+		// New Runner (simulating hub restart at 16:15:48) ticks at 16:16:48 (7s later offset).
+		r := NewRunner(st, broker, log, Hooks{})
+		r.SetNowFunc(func() time.Time { return time.Date(2026, 12, 29, 16, 16, 48, 0, time.UTC) })
+		r.Tick(ctx)
+
+		got, _ := st.GetSchedule(sc.ID)
+		if got.LastRunAt != ranAt.Unix() {
+			t.Fatalf("c1 re-fired across restart with different second offset: LastRunAt=%d want %d", got.LastRunAt, ranAt.Unix())
+		}
+	})
+
+	t.Run("ticker drift of 1 second does not re-fire already-run minute", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		log, _ := events.Open("")
+		broker := delivery.NewBroker(st, log)
+		ag, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Levee-Loop", Space: "projects"})
+
+		ranAt := time.Date(2026, 12, 29, 16, 10, 5, 0, time.UTC)
+		sc, _ := st.CreateSchedule(ctx, store.Schedule{
+			ID: "c1", Name: "Hourly", Space: "projects", TargetAgentID: ag.ID,
+			Kind: "cron", CronExpr: "10 * * * *", Prompt: "Check",
+			Enabled: true, ApprovalStatus: "approved", LastRunAt: ranAt.Unix(),
+		})
+
+		r := NewRunner(st, broker, log, Hooks{})
+		r.SetNowFunc(func() time.Time { return time.Date(2026, 12, 29, 16, 11, 6, 0, time.UTC) })
+		r.Tick(ctx)
+
+		got, _ := st.GetSchedule(sc.ID)
+		if got.LastRunAt != ranAt.Unix() {
+			t.Fatalf("c1 re-fired due to 1s ticker drift: LastRunAt=%d want %d", got.LastRunAt, ranAt.Unix())
+		}
+	})
+
+	t.Run("genuinely missed slot still runs once and does not repeat", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		log, _ := events.Open("")
+		broker := delivery.NewBroker(st, log)
+		ag, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Levee-Loop", Space: "projects"})
+
+		// Last ran at 15:10:41; missed 16:10 while hub was down; hub ticks at 16:16:48.
+		prevRun := time.Date(2026, 12, 29, 15, 10, 41, 0, time.UTC)
+		sc, _ := st.CreateSchedule(ctx, store.Schedule{
+			ID: "c1", Name: "Hourly", Space: "projects", TargetAgentID: ag.ID,
+			Kind: "cron", CronExpr: "10 * * * *", Prompt: "Check",
+			Enabled: true, ApprovalStatus: "approved", LastRunAt: prevRun.Unix(),
+		})
+
+		r := NewRunner(st, broker, log, Hooks{})
+		tick1 := time.Date(2026, 12, 29, 16, 16, 48, 0, time.UTC)
+		r.SetNowFunc(func() time.Time { return tick1 })
+		r.Tick(ctx)
+
+		got1, _ := st.GetSchedule(sc.ID)
+		if got1.LastRunAt != tick1.Unix() || got1.LastStatus != "fired" {
+			t.Fatalf("expected genuinely missed 16:10 slot to fire once, got %+v", got1)
+		}
+
+		// Next tick at 16:17:55 (even on a fresh Runner) must NOT re-fire.
+		r2 := NewRunner(st, broker, log, Hooks{})
+		r2.SetNowFunc(func() time.Time { return time.Date(2026, 12, 29, 16, 17, 55, 0, time.UTC) })
+		r2.Tick(ctx)
+		got2, _ := st.GetSchedule(sc.ID)
+		if got2.LastRunAt != tick1.Unix() {
+			t.Fatalf("missed slot re-fired on subsequent tick: LastRunAt=%d want %d", got2.LastRunAt, tick1.Unix())
+		}
+	})
+}
