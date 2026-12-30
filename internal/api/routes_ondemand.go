@@ -419,8 +419,16 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 			if ierr != nil && !errors.Is(ierr, launcher.ErrTerminalNotFound) && (a.Status == "online" || a.Status == "stuck") {
 				return map[string]any{"status": "already_online", "agent_id": a.ID, "terminal": existingRef, "agent_status": a.Status}, nil
 			}
-			// Terminal confirmed exited or removed (not_found): clear stale terminal ref before relaunching.
+			// Terminal confirmed exited or removed (not_found): clear stale terminal ref and online status before relaunching.
 			s.setTerminal(agentID, "")
+			if a.Status == "online" || a.Status == "stuck" {
+				_, _ = s.store.UpdateAgentFields(ctx, a.ID, func(ag *store.Agent) {
+					if ag.Status == "online" || ag.Status == "stuck" {
+						ag.Status = "offline"
+					}
+				})
+				a.Status = "offline"
+			}
 		} else if a.Status == "online" || a.Status == "stuck" {
 			return map[string]any{"status": "already_online", "agent_id": a.ID, "terminal": existingRef, "agent_status": a.Status}, nil
 		}
@@ -451,7 +459,7 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 	resumeID := ""
 	if mode == "resume" {
 		resumeID = a.LastConversationID
-		if err := s.checkConversationAvailable(ctx, resumeID, ""); err != nil {
+		if err := s.checkConversationAvailable(ctx, resumeID, a.ID); err != nil {
 			return nil, err
 		}
 	}

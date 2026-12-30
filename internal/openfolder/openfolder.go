@@ -283,26 +283,22 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 }
 
 func attachAgentFlow(ctx context.Context, opts Options, hubKey string, ag store.Agent, res Result) (Result, error) {
-	termRef := strings.TrimSpace(ag.TerminalRef)
-	started := false
-
-	// Online with a known terminal ref -> attach directly.
-	// Sleeping, offline, stuck, or missing terminal ref -> start through hub (hub mutex prevents double start).
-	if !strings.EqualFold(strings.TrimSpace(ag.Status), "online") || termRef == "" {
+	// Always call /v1/agents/{id}/start first rather than trusting cached status="online":
+	// if the terminal is live, StartAgent returns already_online with the live ref without
+	// launching a second copy; if the terminal died or exited, StartAgent clears the stale
+	// ref and relaunches the agent cleanly.
+	if !strings.EqualFold(strings.TrimSpace(ag.Status), "online") {
 		fmt.Fprintf(opts.Out, "Starting %s (%s)…\n", ag.CanonicalName, ag.ID)
-		ref, stStatus, err := startAgentViaHub(ctx, opts.HTTPClient, opts.BaseURL, hubKey, ag.ID)
+	}
+	termRef, stStatus, err := startAgentViaHub(ctx, opts.HTTPClient, opts.BaseURL, hubKey, ag.ID)
+	if err != nil {
+		return res, fmt.Errorf("start agent %s (%s): %w", ag.CanonicalName, ag.ID, err)
+	}
+	started := stStatus == "started"
+	if termRef == "" {
+		termRef, err = waitForAgentTerminalRef(ctx, opts.HTTPClient, opts.BaseURL, hubKey, ag.ID, 15*time.Second)
 		if err != nil {
-			return res, fmt.Errorf("start agent %s (%s): %w", ag.CanonicalName, ag.ID, err)
-		}
-		termRef = ref
-		if stStatus == "started" {
-			started = true
-		}
-		if termRef == "" {
-			termRef, err = waitForAgentTerminalRef(ctx, opts.HTTPClient, opts.BaseURL, hubKey, ag.ID, 15*time.Second)
-			if err != nil {
-				return res, err
-			}
+			return res, err
 		}
 	}
 

@@ -514,3 +514,99 @@ func TestOpenFolderAgentFilterRejectsHeldAndAmbiguous(t *testing.T) {
 		t.Fatalf("expected ambiguity error listing %s and %s, got %v", a1.ID, a2.ID, err)
 	}
 }
+
+type deadTerminalLauncher struct {
+	mu       sync.Mutex
+	deadRefs map[string]bool
+	launches []launcher.Spec
+	nextRef  string
+}
+
+var _ launcher.Controller = (*deadTerminalLauncher)(nil)
+
+func (d *deadTerminalLauncher) Name() string    { return "fake-ctrl" }
+func (d *deadTerminalLauncher) Available() bool { return true }
+func (d *deadTerminalLauncher) Launch(_ context.Context, sp launcher.Spec) (launcher.Handle, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.launches = append(d.launches, sp)
+	return launcher.Handle{Backend: "fake-ctrl", TerminalRef: d.nextRef}, nil
+}
+func (d *deadTerminalLauncher) Inspect(_ context.Context, ref string) (launcher.TerminalInfo, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.deadRefs[ref] {
+		return launcher.TerminalInfo{}, launcher.ErrTerminalNotFound
+	}
+	return launcher.TerminalInfo{State: "live", Status: "idle"}, nil
+}
+func (d *deadTerminalLauncher) Send(_ context.Context, _, _ string) error      { return nil }
+func (d *deadTerminalLauncher) Read(_ context.Context, _ string) (string, error) { return "", nil }
+func (d *deadTerminalLauncher) Keys(_ context.Context, _ string, _ ...string) error { return nil }
+func (d *deadTerminalLauncher) Stop(_ context.Context, _ string) error         { return nil }
+
+func TestOpenFolderRelaunchesWhenOnlineAgentTerminalDied(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctrl := &deadTerminalLauncher{
+		deadRefs: map[string]bool{"t5q": true},
+		nextRef:  "t99",
+	}
+	srv.SetLauncher(ctrl, ts.URL)
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	// Agent DB still says status="online" with stale terminal_ref="t5q", whose terminal died.
+	ag, err := st.CreateAgent(ctx, store.Agent{
+		CanonicalName:      "Roger",
+		Space:              "projects",
+		Cwd:                dir,
+		CLIKind:            "claude",
+		Status:             "online",
+		TerminalRef:        "t5q",
+		LastConversationID: "conv-roger-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	attachedRef := ""
+	res, err := Run(ctx, Options{
+		Path:         dir,
+		BaseURL:      ts.URL,
+		HubKey:       srv.HubKey(),
+		Out:          &out,
+		ErrOut:       &out,
+		IsTTY:        boolPtr(true),
+		InHCTerminal: boolPtr(false),
+		AgentFilter:  ag.ID,
+		WaitTerminalUp: func(_ context.Context, ref string) error {
+			if ref == "t5q" {
+				t.Fatalf("must not wait on dead terminal t5q")
+			}
+			return nil
+		},
+		Attach: func(_ context.Context, ref string) error {
+			attachedRef = ref
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected relaunch of dead online agent, got err: %v", err)
+	}
+	if !res.StartedAgent || attachedRef != "t99" || res.TerminalRef != "t99" {
+		t.Fatalf("expected relaunched terminal t99, got res=%+v attachedRef=%q", res, attachedRef)
+	}
+	if len(ctrl.launches) != 1 || ctrl.launches[0].ResumeID != "conv-roger-1" {
+		t.Fatalf("expected 1 relaunch resuming conv-roger-1, got %+v", ctrl.launches)
+	}
+}
