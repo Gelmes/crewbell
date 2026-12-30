@@ -610,3 +610,67 @@ func TestPerScheduleMaxLateMinutes(t *testing.T) {
 		}
 	})
 }
+
+func TestEditingScheduleTimeNeverFiresOrMarksMissedPastSlots(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	broker := delivery.NewBroker(st, log)
+	ag, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Levee-Loop", Space: "projects"})
+
+	// Schedule originally at 22:00, last ran yesterday 22:00.
+	yesterday22 := time.Date(2026, 12, 28, 22, 0, 0, 0, time.UTC)
+	sc, err := st.CreateSchedule(ctx, store.Schedule{
+		ID: "c10", Name: "Nightly", Space: "projects", TargetAgentID: ag.ID,
+		Kind: "cron", CronExpr: "0 22 * * *", Prompt: "Check",
+		Enabled: true, ApprovalStatus: "approved",
+		CreatedAt: yesterday22.Unix(), EnabledAt: yesterday22.Unix(), LastRunAt: yesterday22.Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// At 09:30 today, move the 22:00 schedule to 09:00 (within grace window before 09:30).
+	// UpdateSchedule bumps EnabledAt; simulate edit happening at 09:30.
+	at0930 := time.Date(2026, 12, 29, 9, 30, 0, 0, time.UTC)
+	updated, err := st.UpdateSchedule(ctx, sc.ID, func(s *store.Schedule) {
+		s.CronExpr = "0 9 * * *"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.EnabledAt <= yesterday22.Unix() {
+		t.Fatalf("expected UpdateSchedule to bump EnabledAt when CronExpr changed, got %d", updated.EnabledAt)
+	}
+	// Align EnabledAt to the simulated clock (09:30) for deterministic Tick evaluation.
+	_, _ = st.UpdateSchedule(ctx, sc.ID, func(s *store.Schedule) { s.EnabledAt = at0930.Unix() })
+
+	r := NewRunner(st, broker, log, Hooks{})
+	r.SetNowFunc(func() time.Time { return at0930.Add(time.Minute) }) // 09:31
+	r.Tick(ctx)
+
+	got1, _ := st.GetSchedule(sc.ID)
+	if got1.LastRunAt != yesterday22.Unix() || got1.LastStatus != "" {
+		t.Fatalf("moving 22:00 cron to 09:00 at 09:30 must NOT fire immediately, got %+v", got1)
+	}
+
+	// Now move it to 06:00 at 09:31 (beyond 60m grace) -> must NOT leave a Missed card!
+	_, _ = st.UpdateSchedule(ctx, sc.ID, func(s *store.Schedule) {
+		s.CronExpr = "0 6 * * *"
+		s.EnabledAt = at0930.Add(time.Minute).Unix()
+	})
+	r.SetNowFunc(func() time.Time { return at0930.Add(2 * time.Minute) }) // 09:32
+	r.Tick(ctx)
+
+	got2, _ := st.GetSchedule(sc.ID)
+	if got2.LastStatus == "missed" {
+		t.Fatalf("moving cron to 06:00 at 09:31 must NOT mark missed, got %+v", got2)
+	}
+	if inbox, _ := st.ListInbox("open"); len(inbox) != 0 {
+		t.Fatalf("expected 0 Missed Inbox cards after time edit, got %+v", inbox)
+	}
+}

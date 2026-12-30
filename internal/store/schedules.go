@@ -156,8 +156,11 @@ func (s *Store) UpdateSchedule(ctx context.Context, id string, fn func(*Schedule
 		}
 		wasEnabled := sc.Enabled
 		origEnabledAt := sc.EnabledAt
+		origCron := sc.CronExpr
+		origAt := sc.AtUnix
 		fn(&sc)
-		if !wasEnabled && sc.Enabled && sc.EnabledAt == origEnabledAt {
+		timeChanged := strings.TrimSpace(sc.CronExpr) != strings.TrimSpace(origCron) || sc.AtUnix != origAt
+		if sc.Enabled && (!wasEnabled || timeChanged) && sc.EnabledAt == origEnabledAt {
 			sc.EnabledAt = time.Now().Unix()
 		}
 		sc.MaxLateMinutes = clampMaxLateMinutes(sc.MaxLateMinutes)
