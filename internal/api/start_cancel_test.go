@@ -557,3 +557,81 @@ func TestMissingConversationCreatesInboxCardAndNeverAutoStartsFresh(t *testing.T
 		t.Fatalf("expected fresh launch with empty ResumeID after clicking Start fresh, got %+v", ctrl.launches)
 	}
 }
+
+type timeoutAfterOpenLauncher struct {
+	openedRef  string
+	openedInfo launcher.TerminalInfo
+	opened     bool
+}
+
+var _ launcher.TerminalFinder = (*timeoutAfterOpenLauncher)(nil)
+
+func (l *timeoutAfterOpenLauncher) Name() string    { return "fake-herdr" }
+func (l *timeoutAfterOpenLauncher) Available() bool { return true }
+func (l *timeoutAfterOpenLauncher) Launch(_ context.Context, sp launcher.Spec) (launcher.Handle, error) {
+	// Simulate hc opening the terminal with the newly minted token, then timing out before returning.
+	l.opened = true
+	l.openedInfo = launcher.TerminalInfo{
+		State:  "live",
+		Status: "idle",
+		Cwd:    sp.Dir,
+		Labels: map[string]string{"crewbell.agent": sp.AgentID},
+		Argv:   []string{"crewbell.exe", "exec", "CREWBELL_AGENT=" + sp.AgentID, "CREWBELL_TOKEN=" + sp.Token, "--", "claude.exe"},
+	}
+	return launcher.Handle{}, context.DeadlineExceeded
+}
+func (l *timeoutAfterOpenLauncher) FindByName(_ context.Context, _ string) (launcher.TerminalInfo, string, error) {
+	if !l.opened {
+		return launcher.TerminalInfo{}, "", launcher.ErrTerminalNotFound
+	}
+	return l.openedInfo, l.openedRef, nil
+}
+
+func TestLaunchTimeoutAfterTerminalOpenedKeepsNewTokenValid(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Roger", Space: "projects", Cwd: `C:\Projects\Roger`, CLIKind: "claude", Status: "sleeping",
+	})
+	peer, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Ken", Space: "projects", Status: "online",
+	})
+	fl := &timeoutAfterOpenLauncher{openedRef: "t-timeout-live"}
+	srv.SetLauncher(fl, "http://127.0.0.1:7901")
+
+	res, err := srv.StartAgent(context.Background(), ag.ID, false, true)
+	if err != nil {
+		t.Fatalf("expected adoption of just-opened terminal after timeout, got err: %v", err)
+	}
+	if res["status"] != "started" {
+		t.Fatalf("expected status=started, got %+v", res)
+	}
+
+	// Extract the newly minted token that the just-opened terminal is using and prove it STILL works!
+	var newTok string
+	for _, arg := range fl.openedInfo.Argv {
+		if strings.HasPrefix(arg, "CREWBELL_TOKEN=") {
+			newTok = strings.TrimPrefix(arg, "CREWBELL_TOKEN=")
+		}
+	}
+	if newTok == "" {
+		t.Fatalf("missing CREWBELL_TOKEN in openedInfo")
+	}
+	mcpBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_message","arguments":{"to":"` + peer.ID + `","text":"New token works after timeout adoption"}}}`
+	req := httptest.NewRequest("POST", "http://127.0.0.1:7901/v1/mcp", bytes.NewBufferString(mcpBody))
+	req.Host = "127.0.0.1:7901"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+newTok)
+	req.Header.Set("X-Crewbell-PID", "5151")
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	if rr.Code != 200 {
+		t.Fatalf("just-opened terminal's token must NOT be deleted on timeout: code=%d body=%s", rr.Code, rr.Body.String())
+	}
+}

@@ -519,31 +519,38 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 	defer launchCancel()
 
 	handle, err := s.launcher.Launch(launchCtx, sp)
-	if err != nil && (errors.Is(err, launcher.ErrTerminalNameTaken) || strings.Contains(strings.ToLower(err.Error()), "name_taken")) {
-		// Never treat name_taken as a failed resume and never clear LastConversationID.
-		// Adopt the existing terminal ONLY if it is verified live, runs this agent's program
-		// in this agent's folder, and belongs to this agent; restore the previous launch token
-		// so the already-running agent is not cut off from Crewbell.
+	if err != nil {
+		// Before rolling back the newly minted token, check whether the terminal actually
+		// opened (e.g. a 30s timeout after hc already created it, or a concurrent name_taken).
+		// If a verified live terminal exists:
+		//  - If it carries our newly minted launch.Token, KEEP this launch active (never delete its token!).
+		//  - Otherwise it's an older live terminal, so restore the previous launch token.
+		isNameTaken := errors.Is(err, launcher.ErrTerminalNameTaken) || strings.Contains(strings.ToLower(err.Error()), "name_taken")
 		if finder, ok := s.launcher.(launcher.TerminalFinder); ok {
-			if info, addr, fErr := finder.FindByName(launchCtx, a.CanonicalName); fErr == nil && addr != "" {
+			if info, addr, fErr := finder.FindByName(launchCtx, a.CanonicalName); fErr == nil && addr != "" && strings.EqualFold(strings.TrimSpace(info.State), "live") {
 				if reason := verifyTerminalForAdoption(a, info); reason == "" {
+					if terminalUsesToken(info, launch.Token) {
+						s.setTerminal(a.ID, addr)
+						s.log.Info("agent.adopt_terminal", "agent", a.ID, "name", a.CanonicalName, "terminal", addr, "after_launch_err", true, "kept_new_token", true)
+						return map[string]any{
+							"status": "started", "agent_id": a.ID, "name": a.CanonicalName,
+							"mode": mode, "generation": launch.Generation,
+							"handle": launcher.Handle{Backend: s.launcher.Name(), TerminalRef: addr}, "warning": warning,
+						}, nil
+					}
 					_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
 					s.setTerminal(a.ID, addr)
 					s.log.Info("agent.adopt_terminal", "agent", a.ID, "name", a.CanonicalName, "terminal", addr)
 					return map[string]any{
 						"status": "already_online", "agent_id": a.ID, "terminal": addr, "agent_status": a.Status,
 					}, nil
-				} else {
+				} else if isNameTaken {
 					_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
 					s.log.Info("agent.adopt_terminal_refused", "agent", a.ID, "name", a.CanonicalName, "terminal", addr, "reason", reason)
 					return nil, fmt.Errorf("terminal %s already uses name %q but does not belong to %s (%s): %s", addr, a.CanonicalName, a.CanonicalName, a.ID, reason)
 				}
 			}
 		}
-		_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
-		return nil, err
-	}
-	if err != nil {
 		// Restore the previous launch (and delete the unused launch row) on EVERY failed launch
 		// so a running agent's token is not left fenced and subsequent starts never collide.
 		_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
@@ -645,6 +652,19 @@ func verifyTerminalForAdoption(a store.Agent, info launcher.TerminalInfo) string
 		}
 	}
 	return ""
+}
+
+func terminalUsesToken(info launcher.TerminalInfo, token string) bool {
+	if strings.TrimSpace(token) == "" {
+		return false
+	}
+	want := "CREWBELL_TOKEN=" + token
+	for _, arg := range info.Argv {
+		if strings.TrimSpace(arg) == want {
+			return true
+		}
+	}
+	return false
 }
 
 func isMissingConversationOutput(screen string) bool {
