@@ -893,6 +893,8 @@ function updateInboxBadge(count) {
   }
 }
 
+const lastRenderedInboxHTML = {}; // inbox_id -> last rendered card HTML for careful diffing
+
 function renderInbox(items, isBackground = false) {
   const visibleItems = (items || []).filter((it) => !dismissedPendingIds.has(it.id));
   lastOpenInboxItems = visibleItems;
@@ -905,7 +907,8 @@ function renderInbox(items, isBackground = false) {
   const hasAnyDraft = Object.values(inboxDrafts).some((v) => String(v || '').trim().length > 0);
   // Careful reconciliation when the owner has any draft text, focus inside the inbox,
   // an in-flight resolve, or an inline error/closed notice: remove untouched closed cards,
-  // keep drafted/focused closed cards with an "Already closed" notice, and insert any new cards.
+  // keep drafted/focused closed cards with an "Already closed" notice, redraw untouched open
+  // cards whose content changed, and insert any new cards.
   if (isBackground && root && (hasAnyDraft || root.contains(document.activeElement) || resolvingIds.size > 0 || root.querySelector('.card-error, .card-closed-notice'))) {
     const openById = new Map(visibleItems.map((x) => [x.id, x]));
     const existingIds = new Set();
@@ -913,15 +916,33 @@ function renderInbox(items, isBackground = false) {
       const cid = card.dataset.inboxId;
       if (!cid) return;
       existingIds.add(cid);
-      if (openById.has(cid) || resolvingIds.has(cid)) return;
+      if (resolvingIds.has(cid)) return;
       const ta = card.querySelector('.inbox-draft');
       const hasDraft = Boolean((ta && ta.value.trim()) || (inboxDrafts[cid] && String(inboxDrafts[cid]).trim()));
-      const isFocused = Boolean(ta && document.activeElement === ta);
+      const isFocused = Boolean((ta && document.activeElement === ta) || card.contains(document.activeElement));
+      if (openById.has(cid)) {
+        if (!hasDraft && !isFocused && !card.querySelector('.card-closed-notice, .card-error')) {
+          const it = openById.get(cid);
+          const nextHTML = renderInboxCardHTML(it);
+          if (nextHTML !== lastRenderedInboxHTML[cid]) {
+            const tmp = document.createElement('div');
+            tmp.innerHTML = nextHTML;
+            const newCard = tmp.firstElementChild;
+            if (newCard) {
+              card.replaceWith(newCard);
+              wireInboxCardEvents(newCard);
+              lastRenderedInboxHTML[cid] = nextHTML;
+            }
+          }
+        }
+        return;
+      }
       if (hasDraft || isFocused) {
         if (!card.querySelector('.card-closed-notice')) {
           showCardAlreadyClosed(card, cid, closedItemResolutionCache[cid] || 'closed elsewhere');
         }
       } else {
+        delete lastRenderedInboxHTML[cid];
         card.remove();
       }
     });
@@ -930,21 +951,29 @@ function renderInbox(items, isBackground = false) {
     for (const it of visibleItems) {
       if (existingIds.has(it.id)) continue;
       if (emptyEl) emptyEl.remove();
+      const nextHTML = renderInboxCardHTML(it);
       const tmp = document.createElement('div');
-      tmp.innerHTML = renderInboxCardHTML(it);
+      tmp.innerHTML = nextHTML;
       const newCard = tmp.firstElementChild;
       if (newCard) {
         root.appendChild(newCard);
         wireInboxCardEvents(newCard);
+        lastRenderedInboxHTML[it.id] = nextHTML;
       }
     }
     return;
   }
   if (!visibleItems.length) {
+    for (const k of Object.keys(lastRenderedInboxHTML)) delete lastRenderedInboxHTML[k];
     root.innerHTML = '<div class="empty">Inbox clear — nothing waiting on you.</div>';
     return;
   }
-  root.innerHTML = visibleItems.map(renderInboxCardHTML).join('');
+  const htmls = visibleItems.map((it) => {
+    const h = renderInboxCardHTML(it);
+    lastRenderedInboxHTML[it.id] = h;
+    return h;
+  });
+  root.innerHTML = htmls.join('');
   wireInboxCardEvents(root);
 }
 
