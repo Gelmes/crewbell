@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -303,6 +305,48 @@ func TestStartAgentSurvivesCallerCancelAndAdoptsNameTakenWithoutLosingConversati
 				}
 				if got.LastConversationID != "conv-keep-safe" {
 					t.Fatalf("%s: must preserve LastConversationID, got %q", tc.name, got.LastConversationID)
+				}
+			})
+		}
+	})
+
+	t.Run("hc errors (missing folder / spawn_failed / server down) NEVER clear saved conversation id", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"missing_folder_spawn_failed", errors.New(`hc run failed: exit status 1 ({"error":{"kind":"spawn_failed","message":"The system cannot find the path specified"}})`)},
+			{"server_not_running", errors.New("hc run failed: server not running")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				st, err := store.Open(":memory:")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer st.Close()
+				log, _ := events.Open("")
+				srv := api.New(st, log)
+				missingDir := filepath.Join(t.TempDir(), "renamed-or-gone-folder")
+				ag, _ := st.CreateAgent(context.Background(), store.Agent{
+					CanonicalName:      "Roger",
+					Space:              "projects",
+					Cwd:                missingDir,
+					CLIKind:            "claude",
+					Status:             "sleeping",
+					LastConversationID: "conv-must-survive-999",
+				})
+				fl := &cancelSafeLauncher{launchErr: tc.err}
+				srv.SetLauncher(fl, "http://127.0.0.1:7901")
+
+				if _, err := srv.StartAgent(context.Background(), ag.ID, false, true); err == nil {
+					t.Fatalf("%s: expected StartAgent error, got nil", tc.name)
+				}
+				if fl.launchCount != 1 {
+					t.Fatalf("%s: must NOT retry fresh launch on hc error; launchCount=%d", tc.name, fl.launchCount)
+				}
+				got, _ := st.GetAgent(ag.ID)
+				if got.LastConversationID != "conv-must-survive-999" {
+					t.Fatalf("%s: LastConversationID was wiped on hc error! got %q", tc.name, got.LastConversationID)
 				}
 			})
 		}

@@ -27,6 +27,9 @@ var (
 	ErrSendUncertain = errors.New("terminal send outcome uncertain")
 	// ErrTerminalNameTaken indicates a terminal with this agent's name already exists in the backend.
 	ErrTerminalNameTaken = errors.New("terminal name already taken")
+	// ErrConversationNotFound indicates the CLI itself explicitly reported that the requested
+	// saved conversation does not exist (never returned for hc spawn/folder/server errors).
+	ErrConversationNotFound = errors.New("conversation not found")
 )
 
 // Spec describes an approved agent launch.

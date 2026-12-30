@@ -543,9 +543,11 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
 		return nil, err
 	}
-	if err != nil && mode == "resume" && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		// Automatic resume-failure fallback: clear corrupt/missing session ID and retry fresh + Context Pack.
-		s.log.Info("launch.resume_fallback", "agent", a.ID, "err", err.Error())
+	if err != nil && mode == "resume" && errors.Is(err, launcher.ErrConversationNotFound) {
+		// Clear LastConversationID ONLY when the CLI itself explicitly reported that the
+		// conversation does not exist — NEVER on hc errors (spawn_failed, missing folder,
+		// server not running, etc.). Always log the old ID so it can be restored if needed.
+		s.log.Info("launch.resume_fallback", "agent", a.ID, "old_conversation_id", resumeID, "err", err.Error())
 		_, _ = s.store.UpdateAgentFields(launchCtx, a.ID, func(ag *store.Agent) { ag.LastConversationID = "" })
 		s.setFreshLaunch(a.ID, true)
 		mode = "fresh"
