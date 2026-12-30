@@ -383,6 +383,39 @@ func (b *Broker) DeliveryState(agentID, msgID string) (string, error) {
 	return state, err
 }
 
+// ListUnseen returns non-expired deliveries for agentID still in queued, pushed, or
+// delivered_transport state without advancing retry backoff. Used after promoted or
+// fresh starts so SessionStart's PullDue/Ack(transport) cannot hide a waiting wake.
+func (b *Broker) ListUnseen(ctx context.Context, agentID string) ([]Message, error) {
+	now := time.Now().Unix()
+	rows, err := b.store.DB().QueryContext(ctx, `
+		SELECT m.id, m.ts, m.from_agent_id, m.from_name, m.to_kind, m.to_ref, m.kind, m.text,
+		       m.expects_reply, m.reply_to, m.task_id, m.options_json, m.wake
+		FROM deliveries d JOIN messages m ON m.id = d.msg_id
+		WHERE d.target_agent_id = ?
+		  AND d.state IN ('queued', 'pushed', 'delivered_transport')
+		  AND (? - m.ts) < ?
+		ORDER BY m.ts ASC`, agentID, now, MaxDeliveryAgeS)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var m Message
+		var optsRaw string
+		var exp, wake int
+		if err := rows.Scan(&m.ID, &m.Ts, &m.FromAgentID, &m.FromName, &m.ToKind, &m.ToRef, &m.Kind,
+			&m.Text, &exp, &m.ReplyTo, &m.TaskID, &optsRaw, &wake); err != nil {
+			return nil, err
+		}
+		m.ExpectsReply, m.Wake = exp != 0, wake != 0
+		_ = json.Unmarshal([]byte(optsRaw), &m.Options)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // ConfirmTransportSeen promotes any delivered_transport deliveries for agentID to seen_in_turn.
 // Called when the agent proves its turn actually ran (e.g. an authenticated MCP call or the next Stop hook),
 // preventing duplicate requeues for Stop-block or SessionStart continuations that don't fire UserPromptSubmit.

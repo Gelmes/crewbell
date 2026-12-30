@@ -773,10 +773,10 @@ func isMissingConversationOutput(screen string) bool {
 }
 
 // deliverQueuedAfterFreshStart delivers any messages that were waiting for agentID
-// before a missing-conversation "Start fresh" launch (e.g. agy sitting idle with queued mail).
+// before a missing-conversation "Start fresh" launch or a max_live_agents wake-queue promotion.
 func (s *Server) deliverQueuedAfterFreshStart(agentID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	msgs, err := s.broker.PullDue(ctx, agentID)
+	msgs, err := s.broker.ListUnseen(ctx, agentID)
 	cancel()
 	if err != nil || len(msgs) == 0 {
 		return
@@ -1484,7 +1484,13 @@ func (s *Server) promoteWakeQueue(ctx context.Context) {
 		nextID := s.wakeQueue[0]
 		s.wakeQueue = s.wakeQueue[1:]
 		s.termMu.Unlock()
-		_, _ = s.StartAgent(ctx, nextID, false, false)
+		res, err := s.StartAgent(ctx, nextID, false, false)
+		if err != nil {
+			continue
+		}
+		if st, _ := res["status"].(string); st == "started" || st == "already_online" {
+			go s.deliverQueuedAfterFreshStart(nextID)
+		}
 	}
 }
 

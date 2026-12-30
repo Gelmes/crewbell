@@ -1161,3 +1161,202 @@ func TestMCPToolCallConfirmsTransportSeenAndPreventsSecondTurn(t *testing.T) {
 		t.Fatalf("expected 0 messages on Stop after tools/call, got %+v", stopPulled.Messages)
 	}
 }
+
+func TestPromoteWakeQueueDeliversWaitingMessage(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	srv.SetWakeTiming(3*time.Second, 15*time.Millisecond)
+	ownerKey := srv.HubKey()
+	setReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7901/v1/settings", bytes.NewBufferString(`{"max_live_agents":1}`))
+	setReq.Host = "127.0.0.1:7901"
+	setReq.Header.Set("Content-Type", "application/json")
+	setReq.Header.Set("X-Crewbell-Key", ownerKey)
+	if rr := httptest.NewRecorder(); func() int { srv.ServeHTTP(rr, setReq); return rr.Code }() != http.StatusOK {
+		t.Fatal("failed to set max_live_agents=1")
+	}
+
+	var mu sync.Mutex
+	launchSeq := 0
+	betaToken := ""
+	betaRef := ""
+	betaStatus := "starting"
+	var betaSends []string
+	hb := &launcher.HerdrBackend{
+		HCPath:     "/bin/hc",
+		ClaudePath: "/bin/claude",
+		RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(args) >= 1 && args[0] == "run" {
+				launchSeq++
+				ref := fmt.Sprintf("t%d", launchSeq)
+				if launchSeq == 2 {
+					betaRef = ref
+					for _, a := range args {
+						if strings.HasPrefix(a, "CREWBELL_TOKEN=") {
+							betaToken = strings.TrimPrefix(a, "CREWBELL_TOKEN=")
+						}
+					}
+				}
+				return []byte(fmt.Sprintf(`{"address":%q}`, ref)), nil
+			}
+			if len(args) >= 2 && args[0] == "get" {
+				ref := args[1]
+				if ref == betaRef {
+					return []byte(`{"state":"live","status":{"state":"` + betaStatus + `"}}`), nil
+				}
+				return []byte(`{"state":"live","status":{"state":"idle"}}`), nil
+			}
+			if len(args) >= 1 && args[0] == "send" {
+				// hc send [flags...] <ref> <text>
+				ref := args[len(args)-2]
+				text := args[len(args)-1]
+				if ref == betaRef {
+					betaSends = append(betaSends, text)
+				}
+				return []byte(`{"started":true}`), nil
+			}
+			return nil, nil
+		},
+	}
+	srv.SetLauncher(hb, "http://127.0.0.1:7901")
+
+	alpha, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Alpha", Space: "projects", CLIKind: "claude",
+		RunStyle: "workday", Status: "sleeping",
+	})
+	beta, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Beta", Space: "projects", CLIKind: "claude",
+		RunStyle: "workday", Status: "sleeping",
+	})
+
+	// Fill the 1/1 live slot with Alpha.
+	if _, err := srv.StartAgent(context.Background(), alpha.ID, false, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fire a schedule targeting sleeping Beta while live cap 1/1 is reached.
+	sc, _ := st.CreateSchedule(context.Background(), store.Schedule{
+		Name: "Queued Job", Space: "projects", TargetAgentID: beta.ID,
+		Kind: "cron", CronExpr: "15 8 * * *", Prompt: "Run PROMOTED_JOB_PAYLOAD",
+		StartIfOffline: true, Enabled: true, ApprovalStatus: "approved",
+	})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/schedules/"+sc.ID+"/run", bytes.NewBufferString(`{}`))
+	req.Host = "127.0.0.1:7901"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Crewbell-Key", ownerKey)
+	srv.ServeHTTP(httptest.NewRecorder(), req)
+
+	// Wait until schedule is marked queued due to cap.
+	capDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(capDeadline) {
+		if got, _ := st.GetSchedule(sc.ID); got.LastStatus == "queued" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got, _ := st.GetSchedule(sc.ID); got.LastStatus != "queued" {
+		t.Fatalf("expected schedule last_status=queued at cap, got %q", got.LastStatus)
+	}
+
+	// Put Alpha to sleep -> promoteWakeQueue must start Beta AND deliver its waiting message.
+	if err := srv.SleepAgent(context.Background(), alpha.ID, "done", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for Beta to be launched.
+	launchDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(launchDeadline) {
+		mu.Lock()
+		tok := betaToken
+		mu.Unlock()
+		if tok != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	tok := betaToken
+	mu.Unlock()
+	if tok == "" {
+		t.Fatal("expected promoteWakeQueue to launch Beta after Alpha slept")
+	}
+
+	betaCall := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://127.0.0.1:7901"+path, bytes.NewBufferString(body))
+		r.Host = "127.0.0.1:7901"
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set("X-Crewbell-PID", "6161")
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, r)
+		return rr
+	}
+
+	// Simulate SessionStart pulling & transport-acking the message + MCP handshake while starting.
+	rrPull := betaCall(http.MethodPost, "/v1/deliveries/pull", `{}`)
+	var pulled struct {
+		Messages []struct {
+			ID string `json:"id"`
+		} `json:"messages"`
+	}
+	_ = json.Unmarshal(rrPull.Body.Bytes(), &pulled)
+	if len(pulled.Messages) != 1 {
+		t.Fatalf("expected Beta SessionStart to pull 1 waiting message, got %s", rrPull.Body.String())
+	}
+	msgID := pulled.Messages[0].ID
+	betaCall(http.MethodPost, "/v1/deliveries/ack", fmt.Sprintf(`{"ids":[%q],"stage":"transport"}`, msgID))
+	betaCall(http.MethodPost, "/v1/mcp", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	betaCall(http.MethodPost, "/v1/mcp", `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+
+	// Beta becomes idle -> promoted wake must send exactly 1 short nudge!
+	mu.Lock()
+	betaStatus = "idle"
+	mu.Unlock()
+
+	sendDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(sendDeadline) {
+		mu.Lock()
+		n := len(betaSends)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	gotSends := append([]string(nil), betaSends...)
+	mu.Unlock()
+	if len(gotSends) != 1 {
+		t.Fatalf("expected promoteWakeQueue to deliver 1 wake nudge to Beta, got %d (%v)", len(gotSends), gotSends)
+	}
+	if strings.Contains(gotSends[0], "PROMOTED_JOB_PAYLOAD") {
+		t.Fatalf("expected short nudge for delivered_transport message, got %q", gotSends[0])
+	}
+	if !strings.Contains(gotSends[0], "cb:"+msgID) {
+		t.Fatalf("expected nudge referencing cb:%s, got %q", msgID, gotSends[0])
+	}
+
+	// Turn 1 starts & ends -> Stop returns 0 messages (never a 2nd turn) and schedule is fired.
+	betaCall(http.MethodPost, "/v1/deliveries/ack", fmt.Sprintf(`{"ids":[%q],"stage":"seen_in_turn"}`, msgID))
+	rrStop := betaCall(http.MethodPost, "/v1/deliveries/pull", `{"confirm_transport":true}`)
+	var stopPulled struct {
+		Messages []struct {
+			ID string `json:"id"`
+		} `json:"messages"`
+	}
+	_ = json.Unmarshal(rrStop.Body.Bytes(), &stopPulled)
+	if len(stopPulled.Messages) != 0 {
+		t.Fatalf("expected 0 messages on Stop after turn 1, got %+v", stopPulled.Messages)
+	}
+	if got, _ := st.GetSchedule(sc.ID); got.LastStatus != "fired" {
+		t.Fatalf("expected schedule last_status=fired after promoted wake, got %q", got.LastStatus)
+	}
+}
