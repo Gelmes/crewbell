@@ -408,4 +408,39 @@ func TestProjectRenameBlocksOnUnreadableDBAndRunningHubInFolder(t *testing.T) {
 			t.Fatalf("expected running hub blocker, got %v", plan.Blockers)
 		}
 	})
+
+	t.Run("agent_or_exec_process_running_from_folder_is_blocker", func(t *testing.T) {
+		tmp := t.TempDir()
+		userHome := filepath.Join(tmp, "home")
+		cbHome := filepath.Join(userHome, ".crewbell")
+		oldDir := filepath.Join(tmp, "Projects", "Peerlink Next")
+		_ = os.MkdirAll(oldDir, 0o755)
+		_ = os.MkdirAll(cbHome, 0o755)
+
+		origFind := findProcessesInDirForCheck
+		findProcessesInDirForCheck = func(dir string) []ProcessHit {
+			return []ProcessHit{{PID: 99991, ExePath: filepath.Join(dir, "bin", "crewbell.exe")}}
+		}
+		defer func() { findProcessesInDirForCheck = origFind }()
+
+		plan, err := Execute(context.Background(), Options{
+			OldPath:  oldDir,
+			NewPath:  "Crewbell",
+			HomeDir:  cbHome,
+			UserHome: userHome,
+			DryRun:   false,
+		})
+		if err == nil {
+			t.Fatalf("expected Execute to block when a process is running from inside oldDir")
+		}
+		found := false
+		for _, b := range plan.Blockers {
+			if strings.Contains(b, "pid 99991") && strings.Contains(b, "stop it before renaming") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected running process blocker, got %v", plan.Blockers)
+		}
+	})
 }

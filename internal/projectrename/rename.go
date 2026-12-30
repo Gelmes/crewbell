@@ -20,8 +20,11 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// processExePathForCheck is overridable in tests.
-var processExePathForCheck = processExecutablePath
+// processExePathForCheck and findProcessesInDirForCheck are overridable in tests.
+var (
+	processExePathForCheck     = processExecutablePath
+	findProcessesInDirForCheck = FindProcessesInDir
+)
 
 // Options configures a project folder rename operation.
 type Options struct {
@@ -300,12 +303,21 @@ func BuildPlan(opts Options) (*Plan, error) {
 			plan.Blockers = append(plan.Blockers, fmt.Sprintf("running crewbell binary (%s) is inside %s — stop the hub and run from a copy outside the folder", exe, oldAbs))
 		}
 	}
+	hubPID := 0
 	if lockSt, err := lifecycle.InspectHubLock(homeDir); err == nil && lockSt.Present && lockSt.Alive {
 		if hubExe, err := processExePathForCheck(lockSt.Info.PID); err == nil && hubExe != "" {
 			if ok, _ := hasPathPrefix(hubExe, oldAbs); ok {
+				hubPID = lockSt.Info.PID
 				plan.Blockers = append(plan.Blockers, fmt.Sprintf("Crewbell hub (pid %d) is running from %s inside %s — stop the hub before renaming", lockSt.Info.PID, hubExe, oldAbs))
 			}
 		}
+	}
+	selfPID := os.Getpid()
+	for _, hit := range findProcessesInDirForCheck(oldAbs) {
+		if hit.PID == selfPID || hit.PID == hubPID {
+			continue
+		}
+		plan.Blockers = append(plan.Blockers, fmt.Sprintf("process pid %d is running from %s inside %s — stop it before renaming", hit.PID, hit.ExePath, oldAbs))
 	}
 
 	// 2. Claude Code transcript dirs (~/.claude/projects)
