@@ -25,13 +25,24 @@ var ErrCancelled = errors.New("cancelled")
 // DetachHintLine is printed immediately before attaching the terminal to an agent.
 const DetachHintLine = `ctrl+\ leaves the terminal and the agent keeps running.`
 
+// OSC7501Clear clears any OSC 7501 program status (e.g. "working") on the outer terminal
+// after an attached session ends, so Herdr stops showing a dead or detached tab as active.
+const OSC7501Clear = "\x1b]7501;state=clear\x1b\\"
+
+func clearOuterTerminalStatus(out io.Writer) {
+	if out == nil {
+		return
+	}
+	_, _ = io.WriteString(out, OSC7501Clear)
+}
+
 // Options configures a `crewbell open <path>` invocation.
 type Options struct {
-	Path        string
-	BaseURL     string
-	HubKey      string
-	LoadHubKey  func() (string, error)
-	StartHub    func() error
+	Path         string
+	BaseURL      string
+	HubKey       string
+	LoadHubKey   func() (string, error)
+	StartHub     func() error
 	AgentFilter  string // --agent <name|id>
 	ForceNew     bool   // --new
 	HCPath       string
@@ -43,15 +54,18 @@ type Options struct {
 	HTTPClient *http.Client
 
 	// Overrides for testing (nil = real environment detection / real hc).
-	IsTTY          *bool
-	InHCTerminal   *bool
-	HCTerminalID   string
-	PromptChoice   func(title string, items []string) (int, error)
-	PromptLine     func(prompt, defaultVal string) (string, error)
-	PromptConfirm  func(prompt string, defaultYes bool) (bool, error)
-	WaitTerminalUp func(ctx context.Context, terminalRef string) error
-	Attach         func(ctx context.Context, terminalRef string) error
-	RunHerdrApp    func(ctx context.Context, args ...string) ([]byte, error)
+	IsTTY                *bool
+	InHCTerminal         *bool
+	HCTerminalID         string
+	PromptChoice         func(title string, items []string) (int, error)
+	PromptLine           func(prompt, defaultVal string) (string, error)
+	PromptConfirm        func(prompt string, defaultYes bool) (bool, error)
+	WaitTerminalUp       func(ctx context.Context, terminalRef string) error
+	CheckTerminalLive    func(ctx context.Context, terminalRef string) (bool, error)
+	Attach               func(ctx context.Context, terminalRef string) error
+	WaitAsleepPrompt     func(ctx context.Context) error
+	ReattachPollInterval time.Duration
+	RunHerdrApp          func(ctx context.Context, args ...string) ([]byte, error)
 }
 
 // Result describes what Run did.
@@ -300,35 +314,212 @@ func attachAgentFlow(ctx context.Context, opts Options, hubKey string, ag store.
 			return waitHCTerminalLive(c, opts.HCPath, ref, 15*time.Second)
 		}
 	}
-	if err := waitFn(ctx, termRef); err != nil {
-		return res, fmt.Errorf("wait for terminal %s: %w", termRef, err)
+	checkLiveFn := opts.CheckTerminalLive
+	if checkLiveFn == nil {
+		if opts.Attach != nil {
+			checkLiveFn = func(context.Context, string) (bool, error) { return true, nil }
+		} else {
+			checkLiveFn = func(c context.Context, ref string) (bool, error) {
+				return isHCTerminalLive(c, opts.HCPath, ref)
+			}
+		}
 	}
-
-	fmt.Fprintln(opts.Out, DetachHintLine)
-
-	restoreTab := renameHerdrTabForAttach(ctx, opts, currentTermID, ag.CanonicalName)
-	defer restoreTab()
-
 	attachFn := opts.Attach
 	if attachFn == nil {
 		attachFn = func(c context.Context, ref string) error {
 			return runHCAttach(c, opts.HCPath, ref, opts.In, opts.Out, opts.ErrOut)
 		}
 	}
-	if err := attachFn(ctx, termRef); err != nil {
-		return res, fmt.Errorf("attach to %s (%s): %w", ag.CanonicalName, termRef, err)
+	waitAsleepFn := opts.WaitAsleepPrompt
+	if waitAsleepFn == nil {
+		waitAsleepFn = func(c context.Context) error {
+			return waitEnterOrCancel(c, opts.In)
+		}
 	}
+	pollInterval := opts.ReattachPollInterval
+	if pollInterval <= 0 {
+		pollInterval = 1500 * time.Millisecond
+	}
+
+	restoreTab := renameHerdrTabForAttach(ctx, opts, currentTermID, ag.CanonicalName)
+	defer restoreTab()
+	defer clearOuterTerminalStatus(opts.Out)
 
 	res.AgentID = ag.ID
 	res.AgentName = ag.CanonicalName
-	res.TerminalRef = termRef
 	res.StartedAgent = started
 	if res.CreatedAgent {
 		res.Action = "created_and_attached"
 	} else {
 		res.Action = "attached"
 	}
-	return res, nil
+
+	for {
+		if err := waitFn(ctx, termRef); err != nil {
+			return res, fmt.Errorf("wait for terminal %s: %w", termRef, err)
+		}
+		res.TerminalRef = termRef
+		fmt.Fprintln(opts.Out, DetachHintLine)
+
+		attachErr := attachFn(ctx, termRef)
+		// Always clear outer OSC 7501 status right after attach ends (sleep, kill, ctrl+\ detach, or error).
+		clearOuterTerminalStatus(opts.Out)
+
+		if ctx.Err() != nil {
+			if attachErr != nil {
+				return res, attachErr
+			}
+			return res, nil
+		}
+
+		// If the target terminal is still live, the user detached with ctrl+\ (or attach errored on a live terminal).
+		// Never prompt or auto-reattach after a ctrl+\ detach.
+		// If hc get errors (e.g. transient slowness), retry once and if it still fails, leave cleanly.
+		live, liveErr := checkLiveFn(ctx, termRef)
+		if liveErr != nil {
+			select {
+			case <-ctx.Done():
+				return res, nil
+			case <-time.After(250 * time.Millisecond):
+			}
+			live, liveErr = checkLiveFn(ctx, termRef)
+			if liveErr != nil {
+				if attachErr != nil {
+					return res, fmt.Errorf("attach to %s (%s): %w", ag.CanonicalName, termRef, attachErr)
+				}
+				return res, nil
+			}
+		}
+		if live {
+			if attachErr != nil {
+				return res, fmt.Errorf("attach to %s (%s): %w", ag.CanonicalName, termRef, attachErr)
+			}
+			return res, nil
+		}
+
+		// The target terminal ended (agent went to sleep, stopped, or was killed).
+		cur, found := fetchAgentByID(ctx, opts.HTTPClient, opts.BaseURL, hubKey, ag.ID)
+		if found && cur.RetiredAt != 0 {
+			fmt.Fprintf(opts.Out, "\n%s has been retired.\n", ag.CanonicalName)
+			return res, nil
+		}
+		if found && strings.EqualFold(strings.TrimSpace(cur.Status), "online") {
+			newRef := strings.TrimSpace(cur.TerminalRef)
+			if newRef != "" {
+				if newLive, _ := checkLiveFn(ctx, newRef); newLive {
+					fmt.Fprintf(opts.Out, "\n%s restarted — re-attaching…\n", ag.CanonicalName)
+					termRef = newRef
+					continue
+				}
+			}
+		}
+
+		fmt.Fprintf(opts.Out, "\n%s is asleep. Press Enter to start them again, or close this tab.\n", ag.CanonicalName)
+
+		action, newRef, err := waitAsleepOrReattach(ctx, opts, hubKey, ag.ID, termRef, pollInterval, checkLiveFn, waitAsleepFn)
+		if err != nil {
+			if errors.Is(err, ErrCancelled) || ctx.Err() != nil {
+				return res, nil
+			}
+			return res, err
+		}
+		switch action {
+		case "reattach":
+			fmt.Fprintf(opts.Out, "\n%s started — re-attaching…\n", ag.CanonicalName)
+			termRef = newRef
+			continue
+		case "retired":
+			fmt.Fprintf(opts.Out, "\n%s has been retired.\n", ag.CanonicalName)
+			return res, nil
+		case "start":
+			fmt.Fprintf(opts.Out, "Starting %s (%s)…\n", ag.CanonicalName, ag.ID)
+			startedRef, st, err := startAgentViaHub(ctx, opts.HTTPClient, opts.BaseURL, hubKey, ag.ID)
+			if err != nil {
+				return res, fmt.Errorf("start agent %s (%s): %w", ag.CanonicalName, ag.ID, err)
+			}
+			if st == "started" {
+				res.StartedAgent = true
+			}
+			if startedRef == "" {
+				startedRef, err = waitForAgentTerminalRef(ctx, opts.HTTPClient, opts.BaseURL, hubKey, ag.ID, 15*time.Second)
+				if err != nil {
+					return res, err
+				}
+			}
+			termRef = startedRef
+			continue
+		default:
+			return res, nil
+		}
+	}
+}
+
+func waitAsleepOrReattach(
+	ctx context.Context,
+	opts Options,
+	hubKey, agentID, deadTermRef string,
+	pollInterval time.Duration,
+	checkLiveFn func(ctx context.Context, terminalRef string) (bool, error),
+	waitAsleepFn func(ctx context.Context) error,
+) (action string, newTermRef string, err error) {
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type promptRes struct{ err error }
+	promptCh := make(chan promptRes, 1)
+	go func() {
+		promptCh <- promptRes{err: waitAsleepFn(waitCtx)}
+	}()
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			cancel()
+			return "", "", ctx.Err()
+		case pr := <-promptCh:
+			cancel()
+			if pr.err != nil {
+				return "", "", pr.err
+			}
+			return "start", "", nil
+		case <-ticker.C:
+			cur, found := fetchAgentByID(waitCtx, opts.HTTPClient, opts.BaseURL, hubKey, agentID)
+			if !found {
+				continue
+			}
+			if cur.RetiredAt != 0 {
+				cancel()
+				<-promptCh
+				return "retired", "", nil
+			}
+			if strings.EqualFold(strings.TrimSpace(cur.Status), "online") {
+				ref := strings.TrimSpace(cur.TerminalRef)
+				if ref != "" {
+					if live, _ := checkLiveFn(waitCtx, ref); live {
+						cancel()
+						<-promptCh
+						return "reattach", ref, nil
+					}
+				}
+			}
+		}
+	}
+}
+
+func fetchAgentByID(ctx context.Context, client *http.Client, baseURL, hubKey, agentID string) (store.Agent, bool) {
+	agents, err := fetchAgents(ctx, client, baseURL, hubKey)
+	if err != nil {
+		return store.Agent{}, false
+	}
+	for _, a := range agents {
+		if a.ID == agentID {
+			return a, true
+		}
+	}
+	return store.Agent{}, false
 }
 
 func createAndAttachFlow(
@@ -681,6 +872,49 @@ func waitForAgentTerminalRef(ctx context.Context, client *http.Client, baseURL, 
 		}
 	}
 	return "", fmt.Errorf("timed out waiting for agent %s terminal ref", agentID)
+}
+
+func isHCNotFoundOutput(out []byte, err error) bool {
+	if len(out) > 0 {
+		var errEnv struct {
+			Error *struct {
+				Kind string `json:"kind"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(out, &errEnv) == nil && errEnv.Error != nil && strings.EqualFold(errEnv.Error.Kind, "not_found") {
+			return true
+		}
+		low := strings.ToLower(string(out))
+		if strings.Contains(low, `"not_found"`) || strings.Contains(low, "no terminal ") {
+			return true
+		}
+	}
+	if err != nil {
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "not_found") || strings.Contains(low, "no terminal ") {
+			return true
+		}
+	}
+	return false
+}
+
+func isHCTerminalLive(ctx context.Context, hcPath, terminalRef string) (bool, error) {
+	c, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(c, hcPath, "get", terminalRef, "--json").CombinedOutput()
+	if err != nil {
+		if isHCNotFoundOutput(out, err) {
+			return false, nil
+		}
+		return false, err
+	}
+	var info struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(out, &info); err != nil {
+		return false, err
+	}
+	return strings.EqualFold(strings.TrimSpace(info.State), "live"), nil
 }
 
 func waitHCTerminalLive(ctx context.Context, hcPath, terminalRef string, timeout time.Duration) error {

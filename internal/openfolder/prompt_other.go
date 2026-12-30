@@ -4,6 +4,7 @@ package openfolder
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -91,4 +92,32 @@ func defaultPromptConfirm(in io.Reader, out io.Writer, prompt string, defaultYes
 		return false, ErrCancelled
 	}
 	return s == "y" || s == "yes", nil
+}
+
+func waitEnterOrCancel(ctx context.Context, in *os.File) error {
+	ch := make(chan error, 1)
+	go func() {
+		if in == nil {
+			ch <- ErrCancelled
+			return
+		}
+		br := bufio.NewReader(in)
+		line, err := br.ReadString('\n')
+		if err != nil && len(line) == 0 {
+			ch <- ErrCancelled
+			return
+		}
+		s := strings.TrimSpace(line)
+		if strings.EqualFold(s, "q") || strings.EqualFold(s, "quit") || s == "\x1b" {
+			ch <- ErrCancelled
+			return
+		}
+		ch <- nil
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-ch:
+		return err
+	}
 }

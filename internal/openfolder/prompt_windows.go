@@ -4,6 +4,7 @@ package openfolder
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -392,4 +393,96 @@ func promptConfirmBuffered(in io.Reader, out io.Writer, prompt string, defaultYe
 		return false, ErrCancelled
 	}
 	return s == "y" || s == "yes", nil
+}
+
+// waitEnterOrCancel waits for the user to press Enter (returns nil), or cancel via
+// Esc/Ctrl+C/q/EOF (returns ErrCancelled), or for ctx to be cancelled (returns ctx.Err()).
+// On a native Windows Console it uses WaitForSingleObject with a short poll so cancelling ctx
+// (e.g. when the agent starts elsewhere and auto-reattaches) exits promptly without leaking a
+// blocking Read on stdin.
+func waitEnterOrCancel(ctx context.Context, in *os.File) error {
+	if in != nil && isatty.IsTerminal(in.Fd()) {
+		return waitEnterOrCancelWinConsole(ctx, in)
+	}
+	ch := make(chan error, 1)
+	go func() {
+		if in == nil {
+			ch <- ErrCancelled
+			return
+		}
+		br := bufio.NewReader(in)
+		line, err := br.ReadString('\n')
+		if err != nil && len(line) == 0 {
+			ch <- ErrCancelled
+			return
+		}
+		s := strings.TrimSpace(line)
+		if strings.EqualFold(s, "q") || strings.EqualFold(s, "quit") || s == "\x1b" {
+			ch <- ErrCancelled
+			return
+		}
+		ch <- nil
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-ch:
+		return err
+	}
+}
+
+func waitEnterOrCancelWinConsole(ctx context.Context, in *os.File) error {
+	hIn := syscall.Handle(in.Fd())
+	var oldMode uint32
+	r, _, err := procGetConsoleMode.Call(uintptr(hIn), uintptr(unsafe.Pointer(&oldMode)))
+	if r == 0 {
+		return err
+	}
+	rawMode := oldMode &^ (enableLineInput | enableEchoInput | enableProcessedInput)
+	r, _, err = procSetConsoleMode.Call(uintptr(hIn), uintptr(rawMode))
+	if r == 0 {
+		return err
+	}
+	defer procSetConsoleMode.Call(uintptr(hIn), uintptr(oldMode))
+
+	var rec inputRecord
+	var read uint32
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		ev, werr := syscall.WaitForSingleObject(hIn, 150)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if werr != nil {
+			return werr
+		}
+		if ev == syscall.WAIT_TIMEOUT {
+			continue
+		}
+		if ev != syscall.WAIT_OBJECT_0 {
+			return ErrCancelled
+		}
+		r, _, err := procReadConsoleInputW.Call(
+			uintptr(hIn),
+			uintptr(unsafe.Pointer(&rec)),
+			1,
+			uintptr(unsafe.Pointer(&read)),
+		)
+		if r == 0 {
+			return err
+		}
+		if read == 0 || rec.eventType != keyEventType || rec.keyEvent.bKeyDown == 0 {
+			continue
+		}
+		ke := rec.keyEvent
+		ctrlDown := (ke.dwControlKeyState & (leftCtrlPressed | rightCtrlPressed)) != 0
+		if ke.unicodeChar == 3 || (ctrlDown && (ke.wVirtualKeyCode == 'C' || ke.wVirtualKeyCode == 'c')) || ke.wVirtualKeyCode == vkEscape || ke.unicodeChar == 'q' || ke.unicodeChar == 'Q' {
+			return ErrCancelled
+		}
+		if ke.wVirtualKeyCode == vkReturn {
+			return nil
+		}
+	}
 }
