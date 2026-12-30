@@ -215,6 +215,17 @@ func TestSleepAgentOldUnreadWakeMessageDoesNotRewake(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("broker.Send failed: %v", err)
 	}
+	// Wait for the message's initial delivery attempt to t-old so it doesn't race SleepAgent on a busy host.
+	waitDeliv := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitDeliv) {
+		rl.mu.Lock()
+		n := len(rl.sentTo["t-old"])
+		rl.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	if err := srv.SleepAgent(ctx, ag.ID, "owner_sleep", ""); err != nil {
 		t.Fatalf("SleepAgent(owner_sleep) failed: %v", err)

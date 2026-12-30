@@ -29,10 +29,14 @@ var (
 	ansiEscapeRe  = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
 	scheduleTagRe = regexp.MustCompile(`^\[Schedule (c\d+)\]`)
 
-	// Redaction patterns for terminal screen captures before storing in Inbox cards.
-	redactAssignRe  = regexp.MustCompile(`(?i)\b([A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL|AUTH|COOKIE|BEARER|PRIVATE)[A-Z0-9_.-]*)\s*([=:])\s*([^\s"'` + "`" + `]+)`)
-	redactBearerRe  = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}`)
-	redactPrefixRe  = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[A-Za-z0-9_-]{20,}|act\.[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
+	// Redaction patterns for terminal screen captures and client transcripts.
+	redactAssignRe  = regexp.MustCompile(`(?i)\b([A-Z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL|AUTH|COOKIE|BEARER|PRIVATE)[A-Z0-9_.-]*)(["']?\s*[=:]\s*)("[^"\n]*"|'[^'\n]*'|[^\s"'` + "`" + `]+)`)
+	redactPEMRe     = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`)
+	redactFlagRe    = regexp.MustCompile(`(?i)(--[a-z0-9-]*(?:password|passwd|token|secret|key)[a-z0-9-]*)\s+("[^"\n]*"|'[^'\n]*'|[^\s"'-][^\s"']*)`)
+	redactURLRe     = regexp.MustCompile(`(://[^:/\s@]+:)[^@/\s]+@`)
+	redactBearerRe  = regexp.MustCompile(`(?i)\b(Bearer|Authorization:\s*Basic)\s+[A-Za-z0-9._~+/=-]{12,}`)
+	redactPrefixRe  = regexp.MustCompile(`\b(?:(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{12,}|npm_[A-Za-z0-9]{20,}|tok_[a-z0-9]+_g\d+_[0-9a-f]{12,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[A-Za-z0-9_-]{20,}|act\.[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
+	redactHashRe    = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 	redactLongTokRe = regexp.MustCompile(`\b[A-Za-z0-9+/=_-]{32,}\b`)
 )
 
@@ -107,12 +111,22 @@ func isHighEntropyToken(tok string) bool {
 // redactScreenSecrets strips API keys, tokens, passwords, Bearer headers, and high-entropy secrets
 // from terminal screen captures before storing them in Inbox cards.
 func redactScreenSecrets(s string) string {
+	// Run Bearer/Basic, PEM, CLI flag, and URL credential redaction before generic key=value
+	// assignment so "Authorization: Bearer <tok>" redacts the token rather than only "Bearer".
+	s = redactBearerRe.ReplaceAllString(s, "${1} [REDACTED]")
+	s = redactPEMRe.ReplaceAllString(s, "[REDACTED PRIVATE KEY]")
+	s = redactFlagRe.ReplaceAllString(s, "${1} [REDACTED]")
+	s = redactURLRe.ReplaceAllString(s, "${1}[REDACTED]@")
 	s = redactAssignRe.ReplaceAllString(s, "${1}${2}[REDACTED]")
-	s = redactBearerRe.ReplaceAllString(s, "Bearer [REDACTED]")
 	s = redactPrefixRe.ReplaceAllString(s, "[REDACTED]")
 	s = redactLongTokRe.ReplaceAllStringFunc(s, func(tok string) string {
-		if isHighEntropyToken(tok) {
-			return "[REDACTED]"
+		if redactHashRe.MatchString(tok) {
+			return tok[:8] + "…" // commit or file hash: keep the prefix so it stays recognisable
+		}
+		for _, part := range strings.Split(tok, "/") { // judge file paths segment by segment
+			if isHighEntropyToken(part) {
+				return "[REDACTED]"
+			}
 		}
 		return tok
 	})

@@ -729,6 +729,8 @@ func (s *Server) handleClientTasks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": nonNil(list)})
 }
 
+// handleClientMessages serves the inbox message feed (requires inbox:read; intentionally
+// returns full message text matching Inbox cards, unlike /v1/client/sessions/{id}/transcript).
 func (s *Server) handleClientMessages(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := s.requireClient(w, r, "inbox:read"); !ok {
 		return
@@ -817,6 +819,9 @@ func (s *Server) handleClientTranscript(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range msgs {
+		msgs[i].Text = redactScreenSecrets(msgs[i].Text)
+	}
 	screen := ""
 	if ref := s.getTerminal(id); ref != "" {
 		if ctrl, ok := s.launcher.(launcher.Controller); ok {
@@ -825,6 +830,7 @@ func (s *Server) handleClientTranscript(w http.ResponseWriter, r *http.Request) 
 			cancel()
 		}
 	}
+	screen = redactScreenSecrets(screen)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session_id": id,
 		"messages":   nonNil(msgs),
@@ -996,6 +1002,7 @@ func (s *Server) handleClientTerminalRead(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	screen = redactScreenSecrets(screen)
 	info, _ := ctrl.Inspect(r.Context(), ref)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"agent_id": id, "terminal": ref, "screen": screen, "state": info.State, "status": info.Status, "turn": info.Turn,
