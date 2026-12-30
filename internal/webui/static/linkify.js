@@ -17,56 +17,72 @@
     if (typeof raw !== 'string') return null;
     const trimmed = raw.trim();
     if (!trimmed || trimmed.length > 2048) return null;
-    if (/[\u0000-\u001f\u007f\s<>"'`]/.test(trimmed)) return null;
+    // Refuse truncated URLs (e.g. cut-off titles ending with "…") and control/unsafe chars.
+    if (trimmed.includes('\u2026') || /[\u0000-\u001f\u007f\s<>"'`]/.test(trimmed)) return null;
     if (!/^https?:\/\//i.test(trimmed)) return null;
     try {
       const u = new URL(trimmed);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
       if (!u.hostname) return null;
-      return { href: u.href, host: u.hostname.replace(/^www\./i, '') };
+      return {
+        href: u.href,
+        host: u.hostname.replace(/^www\./i, ''),
+        pathPart: (u.pathname === '/' ? '' : u.pathname) + u.search + u.hash,
+      };
     } catch {
       return null;
     }
   }
 
-  // Strip trailing sentence punctuation and unmatched closing brackets from a plain URL.
+  // O(n) strip of trailing sentence/markdown punctuation and unmatched closing brackets.
+  const TRAIL_CHARS = new Set([
+    '.', ',', ';', ':', '!', '?', "'", '"', '>', '*', '_', '~', '`',
+    '\u201d', '\u2019', '\u2014', '\u2013', // ” ’ — –
+  ]);
+
   function trimPlainURL(raw) {
-    let url = raw;
-    let trail = '';
-    while (url.length > 0) {
-      const ch = url[url.length - 1];
-      if ('.,;:!?\'">'.includes(ch)) {
-        trail = ch + trail;
-        url = url.slice(0, -1);
+    let end = raw.length;
+    let openParens = 0, closeParens = 0;
+    let openBrackets = 0, closeBrackets = 0;
+    for (let i = 0; i < end; i++) {
+      const c = raw[i];
+      if (c === '(') openParens++;
+      else if (c === ')') closeParens++;
+      else if (c === '[') openBrackets++;
+      else if (c === ']') closeBrackets++;
+    }
+    while (end > 0) {
+      const ch = raw[end - 1];
+      if (TRAIL_CHARS.has(ch)) {
+        end--;
         continue;
       }
-      if (ch === ')') {
-        const opens = (url.match(/\(/g) || []).length;
-        const closes = (url.match(/\)/g) || []).length;
-        if (closes > opens) {
-          trail = ch + trail;
-          url = url.slice(0, -1);
-          continue;
-        }
+      if (ch === ')' && closeParens > openParens) {
+        closeParens--;
+        end--;
+        continue;
       }
-      if (ch === ']') {
-        const opens = (url.match(/\[/g) || []).length;
-        const closes = (url.match(/\]/g) || []).length;
-        if (closes > opens) {
-          trail = ch + trail;
-          url = url.slice(0, -1);
-          continue;
-        }
+      if (ch === ']' && closeBrackets > openBrackets) {
+        closeBrackets--;
+        end--;
+        continue;
       }
       break;
     }
-    return { url, trail };
+    return { url: raw.slice(0, end), trail: raw.slice(end) };
   }
 
-  function shortenURLDisplay(raw) {
-    const clean = raw.replace(/^https?:\/\//i, '');
-    if (clean.length <= 64) return clean;
-    return clean.slice(0, 61) + '…';
+  // Always show the full real parsed host first (prevents subdomain/user@host spoofing);
+  // only shorten the path/query portion when total length exceeds 64 chars.
+  function shortenURLDisplay(parsed) {
+    const host = parsed.host;
+    const path = parsed.pathPart || '';
+    if (!path) return host;
+    const full = host + path;
+    if (full.length <= 64) return full;
+    const avail = Math.max(8, 63 - host.length);
+    if (path.length <= avail) return full;
+    return host + path.slice(0, avail) + '\u2026';
   }
 
   function labelDiffersFromDest(label, parsed) {
@@ -86,8 +102,9 @@
     return html;
   }
 
-  // Combined tokenizer: markdown links [label](url) OR plain http(s):// URLs.
-  const TOKEN_RE = /\[([^\]\r\n]+)\]\(([^)\s\r\n]+)\)|(https?:\/\/[^\s<>"'`]+)/gi;
+  // Combined tokenizer: markdown links [label](url) allowing one level of balanced parens in url,
+  // OR plain http(s):// URLs (stopping before curly quotes and em/en dashes).
+  const TOKEN_RE = /\[([^\]\r\n]+)\]\(((?:[^()\s\r\n]|\([^()\s\r\n]*\))+)\)|(https?:\/\/[^\s<>"'`\u201c\u201d\u2018\u2019\u2014\u2013]+)/gi;
 
   function render(rawText, opts) {
     const text = String(rawText == null ? '' : rawText);
@@ -120,7 +137,7 @@
         if (!parsed) {
           out += renderPlainSegment(m[0], opts);
         } else {
-          const display = shortenURLDisplay(url);
+          const display = shortenURLDisplay(parsed);
           out += `<a class="cb-ext-link" href="${esc(parsed.href)}" target="_blank" rel="noopener noreferrer" title="${esc(parsed.href)}">${esc(display)}</a>`;
           if (trail) {
             out += renderPlainSegment(trail, opts);
@@ -135,18 +152,10 @@
     return out;
   }
 
-  // Prevent tapping an external link from triggering parent card clicks/dismiss/expand.
-  if (typeof document !== 'undefined') {
-    document.addEventListener('click', function (e) {
-      if (e.target && e.target.closest && e.target.closest('a.cb-ext-link')) {
-        e.stopPropagation();
-      }
-    }, false);
-  }
-
   return {
     render: render,
     parseSafeHttpURL: parseSafeHttpURL,
     trimPlainURL: trimPlainURL,
+    shortenURLDisplay: shortenURLDisplay,
   };
 });

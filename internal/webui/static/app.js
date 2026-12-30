@@ -535,8 +535,11 @@ function dedupeTitleAndBody(rawTitle, rawBody) {
   const body = String(rawBody || '').trim();
   if (!body) return { title: trimWords(title, 90), body: '' };
   if (!title) return { title: '', body };
-  // Exact match: show once in body (or title), never twice.
-  if (body === title) return { title: trimWords(title, 90), body: '' };
+  // Exact match: if short, show as title; if > 90 chars, show full text as body so links aren't cut off.
+  if (body === title) {
+    if (body.length > 90) return { title: '', body };
+    return { title, body: '' };
+  }
   // If title is a truncated prefix of body's start (e.g. "D:\Family Photos fro…"), don't show the cut-off snippet above the full body.
   if (title.endsWith('…')) {
     const prefix = title.slice(0, -1).trim();
@@ -1644,6 +1647,7 @@ window.renderOpenInboxCards = renderInbox;
 window.CrewbellAvatar = { html: avatarHTML, resolveUrl: resolveAvatarUrl };
 window.CrewbellTime = { short: formatShortTime, full: formatFullTime, badge: timeBadgeHTML };
 window.CrewbellSchedules = { linkify: linkifyScheduleIds, open: openScheduleById };
+window.CrewbellText = { dedupeTitleAndBody: dedupeTitleAndBody };
 applyTheme(localStorage.getItem('crewbell-theme') || 'light');
 initNav();
 if (window.CrewbellDevices) window.CrewbellDevices.initDevicesUI();

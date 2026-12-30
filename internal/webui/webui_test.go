@@ -114,12 +114,37 @@ assert.ok(!out.includes('<b>hi</b>'));
 assert.ok(out.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
 assert.ok(out.includes('&lt;b&gt;hi&lt;/b&gt;'));
 
-// 7. Long URL display is shortened while preserving full href & title
+// 7. Long URL display always shows full real parsed host and only shortens path (prevents subdomain/user@host spoofing)
 const longUrl = 'https://example.com/' + 'a'.repeat(90);
 out = L.render(longUrl);
 assert.ok(out.includes('href="' + longUrl + '"'));
 assert.ok(out.includes('title="' + longUrl + '"'));
 assert.ok(out.includes('…</a>'));
+
+const spoofSub = 'https://accounts.trusted.example.' + 'x'.repeat(50) + '.evil.example/login';
+out = L.render(spoofSub);
+assert.ok(out.includes('evil.example'), 'full real host must stay visible: ' + out);
+
+const userAt = 'https://trusted.example@evil.example/path';
+out = L.render(userAt);
+assert.ok(out.includes('>evil.example/path</a>'), 'user@host must display real host only: ' + out);
+
+// 8. Truncated URLs ending in "…" are NOT turned into broken links
+out = L.render('Preview https://example.com/preview/…');
+assert.ok(!out.includes('<a '), 'truncated URL ending in ellipsis must not link: ' + out);
+
+// 9. Bold markdown **url** strips trailing *, and markdown links with one level of parens work
+out = L.render('**https://example.com/b** and [Go](https://en.wikipedia.org/wiki/Go_(lang))');
+assert.match(out, /href="https:\/\/example\.com\/b"[^>]*>example\.com\/b<\/a>\*\*/);
+assert.match(out, /href="https:\/\/en\.wikipedia\.org\/wiki\/Go_\(lang\)"[^>]*>Go<\/a>/);
+
+// 10. Curly quotes / em-dash trailing punctuation stripped, and O(n) on 20,000 ")"
+out = L.render('“https://example.com/q”—done');
+assert.match(out, /href="https:\/\/example\.com\/q"[^>]*>example\.com\/q<\/a>\u201d\u2014done/);
+const t0 = Date.now();
+const many = L.trimPlainURL('https://example.com/x' + ')'.repeat(20000));
+assert.equal(many.url, 'https://example.com/x');
+assert.ok(Date.now() - t0 < 500, 'trimPlainURL must be O(n), took ' + (Date.now() - t0) + 'ms');
 
 console.log('LINKIFY_TESTS_OK');
 `
