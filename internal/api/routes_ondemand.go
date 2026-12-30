@@ -436,6 +436,30 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		}
 	}
 
+	// Before minting a new launch token (which would fence the running agent's token),
+	// check if this agent already has a verified live terminal we can adopt directly.
+	if finder, ok := s.launcher.(launcher.TerminalFinder); ok {
+		findCtx, findCancel := context.WithTimeout(ctx, 2*time.Second)
+		info, addr, fErr := finder.FindByName(findCtx, a.CanonicalName)
+		findCancel()
+		if fErr == nil && addr != "" && strings.EqualFold(strings.TrimSpace(info.State), "live") {
+			if reason := verifyTerminalForAdoption(a, info); reason == "" {
+				s.setTerminal(a.ID, addr)
+				if a.Status != "online" {
+					_, _ = s.store.UpdateAgentFields(ctx, a.ID, func(ag *store.Agent) { ag.Status = "online" })
+					a.Status = "online"
+				}
+				s.log.Info("agent.adopt_terminal", "agent", a.ID, "name", a.CanonicalName, "terminal", addr, "pre_mint", true)
+				return map[string]any{
+					"status": "already_online", "agent_id": a.ID, "terminal": addr, "agent_status": a.Status,
+				}, nil
+			} else {
+				s.log.Info("agent.adopt_terminal_refused", "agent", a.ID, "name", a.CanonicalName, "terminal", addr, "reason", reason)
+				return nil, fmt.Errorf("terminal %s already uses name %q but does not belong to %s (%s): %s", addr, a.CanonicalName, a.CanonicalName, a.ID, reason)
+			}
+		}
+	}
+
 	warning := ""
 	live := s.countLiveAgents()
 	capLimit := s.maxLiveAgents()
@@ -498,21 +522,25 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 	if err != nil && (errors.Is(err, launcher.ErrTerminalNameTaken) || strings.Contains(strings.ToLower(err.Error()), "name_taken")) {
 		// Never treat name_taken as a failed resume and never clear LastConversationID.
 		// Adopt the existing terminal ONLY if it is verified live, runs this agent's program
-		// in this agent's folder, and belongs to this agent (label, env, or conversation ID).
+		// in this agent's folder, and belongs to this agent; restore the previous launch token
+		// so the already-running agent is not cut off from Crewbell.
 		if finder, ok := s.launcher.(launcher.TerminalFinder); ok {
 			if info, addr, fErr := finder.FindByName(launchCtx, a.CanonicalName); fErr == nil && addr != "" {
 				if reason := verifyTerminalForAdoption(a, info); reason == "" {
+					_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
 					s.setTerminal(a.ID, addr)
 					s.log.Info("agent.adopt_terminal", "agent", a.ID, "name", a.CanonicalName, "terminal", addr)
 					return map[string]any{
 						"status": "already_online", "agent_id": a.ID, "terminal": addr, "agent_status": a.Status,
 					}, nil
 				} else {
+					_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
 					s.log.Info("agent.adopt_terminal_refused", "agent", a.ID, "name", a.CanonicalName, "terminal", addr, "reason", reason)
 					return nil, fmt.Errorf("terminal %s already uses name %q but does not belong to %s (%s): %s", addr, a.CanonicalName, a.CanonicalName, a.ID, reason)
 				}
 			}
 		}
+		_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
 		return nil, err
 	}
 	if err != nil && mode == "resume" && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {

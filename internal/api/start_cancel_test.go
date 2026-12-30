@@ -1,7 +1,10 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -130,8 +133,8 @@ func TestStartAgentSurvivesCallerCancelAndAdoptsNameTakenWithoutLosingConversati
 		if res["status"] != "already_online" || res["terminal"] != "t77" {
 			t.Fatalf("expected adopted already_online terminal t77, got %+v", res)
 		}
-		if fl.launchCount != 1 {
-			t.Fatalf("must NOT retry fresh launch on name_taken; launchCount=%d", fl.launchCount)
+		if fl.launchCount != 0 {
+			t.Fatalf("pre-mint adoption should not even invoke Launch; launchCount=%d", fl.launchCount)
 		}
 		got, _ := st.GetAgent(ag.ID)
 		if got.TerminalRef != "t77" {
@@ -139,6 +142,85 @@ func TestStartAgentSurvivesCallerCancelAndAdoptsNameTakenWithoutLosingConversati
 		}
 		if got.LastConversationID != "conv-precious-123" {
 			t.Fatalf("conversation ID must NEVER be cleared on name_taken; got %q", got.LastConversationID)
+		}
+	})
+
+	t.Run("adopted running agent keeps its live token and can still send a message", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		log, _ := events.Open("")
+		srv := api.New(st, log)
+		key := srv.HubKey()
+
+		ag, _ := st.CreateAgent(context.Background(), store.Agent{
+			CanonicalName:      "Roger",
+			Space:              "projects",
+			Cwd:                `C:\Projects\Roger`,
+			CLIKind:            "claude",
+			Status:             "online",
+			LastConversationID: "conv-live-1",
+		})
+		peer, _ := st.CreateAgent(context.Background(), store.Agent{
+			CanonicalName: "Ken",
+			Space:         "projects",
+			Status:        "online",
+		})
+
+		do := func(method, path, body, token string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(method, "http://127.0.0.1:7901"+path, bytes.NewBufferString(body))
+			req.Host = "127.0.0.1:7901"
+			if body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			if token == "owner" {
+				req.Header.Set("X-Crewbell-Key", key)
+			} else if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+				req.Header.Set("X-Crewbell-PID", "4242")
+			}
+			rr := httptest.NewRecorder()
+			srv.ServeHTTP(rr, req)
+			return rr
+		}
+
+		// 1. Mint launch token for running Roger.
+		rrL := do("POST", "/v1/agents/"+ag.ID+"/launches", `{"intent":"launch"}`, "owner")
+		var lResp struct {
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(rrL.Body.Bytes(), &lResp)
+		if lResp.Token == "" {
+			t.Fatalf("failed to mint initial token: %d %s", rrL.Code, rrL.Body.String())
+		}
+
+		// 2. Simulate orphan live terminal (hub has no terminal_ref, but hc has Roger's live terminal t77).
+		fl := &cancelSafeLauncher{
+			launchErr: launcher.ErrTerminalNameTaken,
+			findRef:   "t77",
+			findInfo: launcher.TerminalInfo{
+				State:  "live",
+				Status: "idle",
+				Cwd:    `C:\Projects\Roger`,
+				Labels: map[string]string{"crewbell.agent": ag.ID},
+				Argv:   []string{"crewbell.exe", "exec", "CREWBELL_AGENT=" + ag.ID, "--", "claude.exe", "--resume", "conv-live-1"},
+			},
+		}
+		srv.SetLauncher(fl, "http://127.0.0.1:7901")
+
+		// 3. StartAgent adopts t77 WITHOUT minting a new token.
+		res, err := srv.StartAgent(context.Background(), ag.ID, false, true)
+		if err != nil || res["status"] != "already_online" || res["terminal"] != "t77" {
+			t.Fatalf("expected adoption of t77, got res=%+v err=%v", res, err)
+		}
+
+		// 4. Running Roger's original token MUST STILL WORK to send a message (no 409 generation superseded!).
+		mcpBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_message","arguments":{"to":"` + peer.ID + `","text":"Still connected after adoption!"}}}`
+		rrMsg := do("POST", "/v1/mcp", mcpBody, lResp.Token)
+		if rrMsg.Code != 200 {
+			t.Fatalf("adopted agent's token failed after adoption: code=%d body=%s", rrMsg.Code, rrMsg.Body.String())
 		}
 	})
 
