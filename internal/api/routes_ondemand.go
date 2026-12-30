@@ -487,15 +487,34 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		CLIKind: a.CLIKind, Token: launch.Token, BaseURL: s.baseURL, CrewbellEx: exe,
 		ResumeID: resumeID, Model: a.Model, Effort: a.Effort, PermissionMode: a.PermissionMode,
 	}
-	handle, err := s.launcher.Launch(ctx, sp)
-	if err != nil && mode == "resume" {
+	// Decouple the actual launch + terminal registration from the caller's request context
+	// so cancelling `crewbell open` mid-launch cannot strand an untracked terminal or lose state.
+	launchCtx, launchCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer launchCancel()
+
+	handle, err := s.launcher.Launch(launchCtx, sp)
+	if err != nil && (errors.Is(err, launcher.ErrTerminalNameTaken) || strings.Contains(strings.ToLower(err.Error()), "name_taken")) {
+		// Never treat name_taken as a failed resume and never clear LastConversationID.
+		// Adopt the already-running terminal instead.
+		if finder, ok := s.launcher.(launcher.TerminalFinder); ok {
+			if info, addr, fErr := finder.FindByName(launchCtx, a.CanonicalName); fErr == nil && addr != "" && (info.State == "" || info.State == "live") {
+				s.setTerminal(a.ID, addr)
+				s.log.Info("agent.adopt_terminal", "agent", a.ID, "name", a.CanonicalName, "terminal", addr)
+				return map[string]any{
+					"status": "already_online", "agent_id": a.ID, "terminal": addr, "agent_status": a.Status,
+				}, nil
+			}
+		}
+		return nil, err
+	}
+	if err != nil && mode == "resume" && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		// Automatic resume-failure fallback: clear corrupt/missing session ID and retry fresh + Context Pack.
 		s.log.Info("launch.resume_fallback", "agent", a.ID, "err", err.Error())
-		_, _ = s.store.UpdateAgentFields(ctx, a.ID, func(ag *store.Agent) { ag.LastConversationID = "" })
+		_, _ = s.store.UpdateAgentFields(launchCtx, a.ID, func(ag *store.Agent) { ag.LastConversationID = "" })
 		s.setFreshLaunch(a.ID, true)
 		mode = "fresh"
 		sp.ResumeID = ""
-		handle, err = s.launcher.Launch(ctx, sp)
+		handle, err = s.launcher.Launch(launchCtx, sp)
 	}
 	if err != nil {
 		return nil, err

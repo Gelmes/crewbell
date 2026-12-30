@@ -25,6 +25,8 @@ var (
 	// ErrSendUncertain indicates `hc send` ran and failed/timed out after readiness, so it is unknown
 	// whether text was already typed into the terminal; callers must NOT blindly retry.
 	ErrSendUncertain = errors.New("terminal send outcome uncertain")
+	// ErrTerminalNameTaken indicates a terminal with this agent's name already exists in the backend.
+	ErrTerminalNameTaken = errors.New("terminal name already taken")
 )
 
 // Spec describes an approved agent launch.
@@ -99,6 +101,12 @@ type Controller interface {
 	Keys(ctx context.Context, terminalRef string, keys ...string) error
 	Stop(ctx context.Context, terminalRef string) error
 	Inspect(ctx context.Context, terminalRef string) (TerminalInfo, error)
+}
+
+// TerminalFinder is an optional interface for looking up an existing terminal by agent name
+// (used to adopt an already-running terminal when Launch reports ErrTerminalNameTaken).
+type TerminalFinder interface {
+	FindByName(ctx context.Context, name string) (TerminalInfo, string, error)
 }
 
 // HerdrBackend launches approved agents inside a detached herdr terminal (`hc run`),
@@ -266,7 +274,11 @@ func (h *HerdrBackend) Launch(ctx context.Context, sp Spec) (Handle, error) {
 	}
 	out, err := h.RunCmd(ctx, h.HCPath, argv...)
 	if err != nil {
-		return Handle{}, fmt.Errorf("hc run failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		msg := strings.TrimSpace(string(out))
+		if strings.Contains(strings.ToLower(msg), "name_taken") {
+			return Handle{}, fmt.Errorf("%w: %s", ErrTerminalNameTaken, msg)
+		}
+		return Handle{}, fmt.Errorf("hc run failed: %w (%s)", err, msg)
 	}
 	ref := strings.TrimSpace(string(out))
 	var parsed struct {
@@ -410,6 +422,43 @@ func (h *HerdrBackend) Inspect(ctx context.Context, terminalRef string) (Termina
 		ti.StatusMsg = strings.TrimSpace(raw.Status.Msg)
 	}
 	return ti, nil
+}
+
+// FindByName looks up an existing herdr terminal by its agent name (`hc get <name>`).
+func (h *HerdrBackend) FindByName(ctx context.Context, name string) (TerminalInfo, string, error) {
+	if !h.Available() {
+		return TerminalInfo{}, "", fmt.Errorf("hc not available")
+	}
+	clean := sanitizeHCName(name)
+	if clean == "" {
+		return TerminalInfo{}, "", ErrTerminalNotFound
+	}
+	out, err := h.RunCmd(ctx, h.HCPath, "get", clean)
+	if err != nil {
+		if isHCNotFound(out, err) {
+			return TerminalInfo{}, "", fmt.Errorf("%w: %s", ErrTerminalNotFound, clean)
+		}
+		return TerminalInfo{}, "", fmt.Errorf("hc get %s: %w (%s)", clean, err, strings.TrimSpace(string(out)))
+	}
+	var raw struct {
+		Address string `json:"address"`
+		State   string `json:"state"`
+		Turn    int    `json:"turn"`
+		PID     int    `json:"pid"`
+		Status  *struct {
+			State string `json:"state"`
+			Msg   string `json:"msg"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return TerminalInfo{}, "", err
+	}
+	ti := TerminalInfo{State: raw.State, Turn: raw.Turn, PID: raw.PID}
+	if raw.Status != nil {
+		ti.Status = strings.ToLower(raw.Status.State)
+		ti.StatusMsg = strings.TrimSpace(raw.Status.Msg)
+	}
+	return ti, strings.TrimSpace(raw.Address), nil
 }
 
 func (h *HerdrBackend) waitUntilReady(ctx context.Context, terminalRef string) (string, error) {
