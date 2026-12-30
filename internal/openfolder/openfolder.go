@@ -32,9 +32,10 @@ type Options struct {
 	HubKey      string
 	LoadHubKey  func() (string, error)
 	StartHub    func() error
-	AgentFilter string // --agent <name|id>
-	ForceNew    bool   // --new
-	HCPath      string
+	AgentFilter  string // --agent <name|id>
+	ForceNew     bool   // --new
+	HCPath       string
+	HerdrAppPath string
 
 	In         *os.File
 	Out        io.Writer
@@ -50,6 +51,7 @@ type Options struct {
 	PromptConfirm  func(prompt string, defaultYes bool) (bool, error)
 	WaitTerminalUp func(ctx context.Context, terminalRef string) error
 	Attach         func(ctx context.Context, terminalRef string) error
+	RunHerdrApp    func(ctx context.Context, args ...string) ([]byte, error)
 }
 
 // Result describes what Run did.
@@ -303,6 +305,9 @@ func attachAgentFlow(ctx context.Context, opts Options, hubKey string, ag store.
 	}
 
 	fmt.Fprintln(opts.Out, DetachHintLine)
+
+	restoreTab := renameHerdrTabForAttach(ctx, opts, currentTermID, ag.CanonicalName)
+	defer restoreTab()
 
 	attachFn := opts.Attach
 	if attachFn == nil {
