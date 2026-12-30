@@ -217,4 +217,8 @@ body.hub-disconnected [data-askform] button { opacity: .5; pointer-events: none;
   .skel { animation: none !important; opacity: 0.6; }
 }
 
+.cb-ext-link { color: var(--blue); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; word-break: break-word; }
+.cb-ext-link:hover { opacity: .82; }
+.cb-link-host { font-size: 11.5px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+
 @media (max-width: 960px) { aside.sidebar { display: none; } main { padding: 18px; } .term-panel { position: fixed; right: 0; top: 0; z-index: 30; } .wf-layout, .sched-layout { grid-template-columns: 1fr; } }

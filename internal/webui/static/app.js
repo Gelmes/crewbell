@@ -853,7 +853,7 @@ function renderInbox(items, isBackground = false) {
             avatarUrl: isUser ? '' : (m.from_agent_id === it.agent_id ? it.agent_avatar_url : ''),
             size: 'xs',
           });
-          return `<div class="thread-msg">${av}<div class="thread-msg-body"><strong>${esc(senderName)}:</strong> ${linkifyScheduleIds(esc(m.text))} ${m.ts ? timeBadgeHTML(m.ts) : ''}</div></div>`;
+          return `<div class="thread-msg">${av}<div class="thread-msg-body"><strong>${esc(senderName)}:</strong> ${richText(m.text)} ${m.ts ? timeBadgeHTML(m.ts) : ''}</div></div>`;
         }).join('')}</div>`
       : '';
     const savedDraft = inboxDrafts[it.id] || '';
@@ -881,7 +881,7 @@ function renderInbox(items, isBackground = false) {
           ${schedRefChip}
           ${whoChip}
           ${viaChip}
-          ${displayTitle ? `<strong>${linkifyScheduleIds(esc(displayTitle))}</strong>` : ''}
+          ${displayTitle ? `<strong>${richText(displayTitle)}</strong>` : ''}
           <span class="chip neutral">${esc(it.space || 'default')}</span>
           <span class="id-tag">${esc(it.id)}</span>
         </div>
@@ -890,7 +890,7 @@ function renderInbox(items, isBackground = false) {
       ${dupWarn}
       ${heldNote}
       ${offlinePeerlinkNote}
-      ${displayBody ? `<div style="white-space:pre-wrap">${linkifyScheduleIds(esc(displayBody))}</div>` : ''}
+      ${displayBody ? `<div style="white-space:pre-wrap">${richText(displayBody)}</div>` : ''}
       ${inboxImageThumbsHTML(it)}
       ${threadHTML}
       <div class="card-actions">${opts}${fallback}</div>
@@ -1002,7 +1002,7 @@ function renderAgents(agents) {
         </div>
         ${note}
         ${ctxBarHTML(a.context_tokens, a.context_limit_tokens, a.context_source)}
-        <div class="subtitle" style="margin-top:6px">${esc(a.summary || a.cwd || 'No summary yet')}</div>
+        <div class="subtitle" style="margin-top:6px">${richText(a.summary || a.cwd || 'No summary yet')}</div>
         <div class="card-actions">
           ${hasTerm
             ? `<button class="btn primary" data-open="${esc(a.id)}" data-name="${esc(a.canonical_name)}">Open</button>
@@ -1053,6 +1053,13 @@ function renderAgents(agents) {
   }
 }
 
+function richText(s) {
+  if (window.CrewbellLinks && typeof window.CrewbellLinks.render === 'function') {
+    return window.CrewbellLinks.render(s, { linkifyIds: linkifyScheduleIds });
+  }
+  return linkifyScheduleIds(esc(s));
+}
+
 function renderTasks(tasks) {
   $('navTaskCount').textContent = String(tasks.length);
   const root = $('taskList');
@@ -1060,9 +1067,9 @@ function renderTasks(tasks) {
     root.innerHTML = '<div class="empty">No tasks tracked yet.</div>';
     return;
   }
-  root.innerHTML = tasks.map((t) => `<div class="card">
+  root.innerHTML = tasks.map((t) => `<div class="card" data-task-id="${esc(t.id)}">
     <div class="card-top">
-      <div class="meta"><span class="id-tag">${esc(t.id)}</span><strong>${esc(t.title)}</strong></div>
+      <div class="meta"><span class="id-tag">${esc(t.id)}</span><strong>${richText(t.title)}</strong></div>
       <span class="chip neutral">${esc(t.status)}</span>
     </div>
     <div class="subtitle">Space: ${esc(t.space)} · Owner: ${esc(t.owner_agent_id || 'unassigned')}</div>
@@ -1171,10 +1178,10 @@ function renderScheduleDetail(sc) {
     <div class="subtitle"><strong>Catch-up limit:</strong> ${sc.max_late_minutes > 0 ? `${sc.max_late_minutes} min` : '60 min (default)'}</div>
     ${sc.cwd ? `<div class="subtitle"><strong>Folder:</strong> <code>${esc(sc.cwd)}</code></div>` : ''}
     ${plWarn}
-    ${sc.prompt ? `<div class="subtitle"><strong>Prompt:</strong></div><pre class="wf-pre">${esc(sc.prompt)}</pre>` : ''}
+    ${sc.prompt ? `<div class="subtitle"><strong>Prompt:</strong></div><pre class="wf-pre">${richText(sc.prompt)}</pre>` : ''}
     ${sc.prompt_file ? `<div class="subtitle"><strong>Prompt file:</strong> <code>${esc(sc.prompt_file)}</code></div>` : ''}
     ${sc.gate_cmd ? `<div class="subtitle"><strong>Gate command:</strong></div><pre class="wf-pre">${esc(sc.gate_cmd)}</pre>` : ''}
-    ${sc.last_run_at || sc.last_status ? `<div class="subtitle">Last run: ${esc(sc.last_status || '—')} ${sc.last_run_at ? `(${fmtLocalScheduleTime(sc.last_run_at)})` : ''} ${sc.last_note ? `· ${esc(sc.last_note)}` : ''}</div>` : ''}
+    ${sc.last_run_at || sc.last_status ? `<div class="subtitle">Last run: ${esc(sc.last_status || '—')} ${sc.last_run_at ? `(${fmtLocalScheduleTime(sc.last_run_at)})` : ''} ${sc.last_note ? `· ${richText(sc.last_note)}` : ''}</div>` : ''}
     ${actions.length ? `<div class="card-actions">${actions.join('')}</div>` : ''}
   `;
   box.querySelectorAll('[data-sched-toggle]').forEach((b) => {
@@ -1561,7 +1568,7 @@ function renderSetup(rules, settings, isBackground = false) {
       </div>
     </div>
     <div class="card"><strong>Inbox-Safety Policy</strong><div class="subtitle">Minimum fallback default delay: 24h (1 day). Unanswered user items require an explicit reason to close.</div></div>
-    <div class="card"><strong>Standing Rules (${rules.length})</strong><div class="subtitle">${rules.length ? rules.map((r) => `${esc(r.id)}: ${esc(r.text)}`).join('<br>') : 'No active standing rules yet.'}</div></div>
+    <div class="card"><strong>Standing Rules (${rules.length})</strong><div class="subtitle">${rules.length ? rules.map((r) => `${esc(r.id)}: ${richText(r.text)}`).join('<br>') : 'No active standing rules yet.'}</div></div>
   `;
   $('saveSettingsBtn').addEventListener('click', async () => {
     try {
