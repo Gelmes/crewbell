@@ -31,7 +31,7 @@ func defaultPromptChoice(in *os.File, out io.Writer, title string, items []strin
 	for i, item := range items {
 		fmt.Fprintf(out, "  %d. %s\n", i+1, item)
 	}
-	fmt.Fprintf(out, "Choose [1-%d] (Enter for 1, q to cancel): ", len(items))
+	fmt.Fprintf(out, `Choose [1-%d] (Enter for 1, q to cancel; ctrl+\ leaves an attached terminal): `, len(items))
 	br := bufio.NewReader(in)
 	line, err := br.ReadString('\n')
 	if err != nil && len(line) == 0 {
@@ -49,4 +49,46 @@ func defaultPromptChoice(in *os.File, out io.Writer, title string, items []strin
 		return -1, fmt.Errorf("invalid choice %q (expected 1-%d)", s, len(items))
 	}
 	return n - 1, nil
+}
+
+func defaultPromptLine(in io.Reader, out io.Writer, prompt, defaultVal string) (string, error) {
+	if defaultVal != "" {
+		fmt.Fprintf(out, "%s [%s]: ", prompt, defaultVal)
+	} else {
+		fmt.Fprintf(out, "%s: ", prompt)
+	}
+	br := bufio.NewReader(in)
+	line, err := br.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return "", ErrCancelled
+	}
+	s := strings.TrimSpace(line)
+	if s == "\x1b" {
+		return "", ErrCancelled
+	}
+	if s == "" {
+		return defaultVal, nil
+	}
+	return s, nil
+}
+
+func defaultPromptConfirm(in io.Reader, out io.Writer, prompt string, defaultYes bool) (bool, error) {
+	hint := "[y/N]"
+	if defaultYes {
+		hint = "[Y/n]"
+	}
+	fmt.Fprintf(out, "%s %s: ", prompt, hint)
+	br := bufio.NewReader(in)
+	line, err := br.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return false, ErrCancelled
+	}
+	s := strings.ToLower(strings.TrimSpace(line))
+	if s == "" {
+		return defaultYes, nil
+	}
+	if s == "\x1b" {
+		return false, ErrCancelled
+	}
+	return s == "y" || s == "yes", nil
 }

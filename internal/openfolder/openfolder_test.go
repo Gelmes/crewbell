@@ -370,34 +370,102 @@ func TestOpenFolderNonTTYListsAndExitsWithoutStarting(t *testing.T) {
 	}
 }
 
-func TestOpenFolderRefusesNestingInsideHCTerminal(t *testing.T) {
+func TestOpenFolderAllowsNestingInsideHCTerminalAndDetectsSelfAttach(t *testing.T) {
 	hub := newScratchHub(t)
 	ctx := context.Background()
 	dir := t.TempDir()
-	_, _ = hub.st.CreateAgent(ctx, store.Agent{CanonicalName: "Roger", Space: "projects", Cwd: dir, Status: "online", TerminalRef: "t1"})
+	ag, _ := hub.st.CreateAgent(ctx, store.Agent{CanonicalName: "Roger", Space: "projects", Cwd: dir, Status: "online", TerminalRef: "t1"})
 
+	// 1. Inside a DIFFERENT hc terminal (t5g): shows menu and attaches to t1 normally.
 	var out bytes.Buffer
+	attachedRef := ""
 	opts := baseOpts(hub, dir, &out)
 	opts.InHCTerminal = boolPtr(true)
 	opts.HCTerminalID = "t5g"
-
-	_, err := Run(ctx, opts)
-	if err == nil || !strings.Contains(err.Error(), `ctrl+\`) || !strings.Contains(err.Error(), "t5g") {
-		t.Fatalf("expected nesting error explaining ctrl+\\, got %v", err)
+	opts.PromptChoice = func(_ string, items []string) (int, error) {
+		if len(items) < 1 || !strings.Contains(items[0], "Roger (online)") {
+			t.Fatalf("expected Roger in menu inside hc terminal, got %v", items)
+		}
+		return 0, nil
+	}
+	opts.Attach = func(_ context.Context, ref string) error {
+		attachedRef = ref
+		return nil
+	}
+	res, err := Run(ctx, opts)
+	if err != nil {
+		t.Fatalf("nesting inside a different hc terminal should succeed, got err=%v", err)
+	}
+	if res.Action != "attached" || attachedRef != "t1" {
+		t.Fatalf("expected attached to t1, got res=%+v attachedRef=%q", res, attachedRef)
 	}
 
-	// Non-TTY inside an hc terminal must still print the list and exit 0 without starting/attaching.
+	// 2. Inside the SAME hc terminal (t1 == Roger's terminal): prints friendly message and exits 0 without attaching.
+	var selfOut bytes.Buffer
+	selfAttached := false
+	selfOpts := baseOpts(hub, dir, &selfOut)
+	selfOpts.InHCTerminal = boolPtr(true)
+	selfOpts.HCTerminalID = "t1"
+	selfOpts.AgentFilter = ag.ID
+	selfOpts.Attach = func(_ context.Context, _ string) error {
+		selfAttached = true
+		return nil
+	}
+	selfRes, err := Run(ctx, selfOpts)
+	if err != nil {
+		t.Fatalf("self-attach check should exit 0 (nil error), got err=%v", err)
+	}
+	if selfRes.Action != "already_in_terminal" || selfAttached {
+		t.Fatalf("expected already_in_terminal without attach, got res=%+v attached=%v", selfRes, selfAttached)
+	}
+	if !strings.Contains(selfOut.String(), "You're already in Roger's terminal") {
+		t.Fatalf("expected friendly self-terminal message, got: %q", selfOut.String())
+	}
+
+	// 3. Non-TTY inside an hc terminal still prints the list and exits 0 without starting/attaching.
 	var nonTTYOut bytes.Buffer
 	nonTTYOpts := baseOpts(hub, dir, &nonTTYOut)
 	nonTTYOpts.IsTTY = boolPtr(false)
 	nonTTYOpts.InHCTerminal = boolPtr(true)
 	nonTTYOpts.HCTerminalID = "t5f"
-	res, err := Run(ctx, nonTTYOpts)
+	res3, err := Run(ctx, nonTTYOpts)
 	if err != nil {
 		t.Fatalf("non-TTY inside hc terminal should list and succeed, got err=%v", err)
 	}
-	if res.Action != "listed" || !strings.Contains(nonTTYOut.String(), "Roger (online") {
-		t.Fatalf("expected listed Roger in non-TTY hc output, got res=%+v out=%s", res, nonTTYOut.String())
+	if res3.Action != "listed" || !strings.Contains(nonTTYOut.String(), "Roger (online") {
+		t.Fatalf("expected listed Roger in non-TTY hc output, got res=%+v out=%s", res3, nonTTYOut.String())
+	}
+}
+
+func TestOpenFolderDotIgnoresStalePWDEnvVar(t *testing.T) {
+	hub := newScratchHub(t)
+	ctx := context.Background()
+	staleDir := t.TempDir()
+	realDir := t.TempDir()
+	canonReal, _ := CanonicalDir(realDir)
+
+	_, _ = hub.st.CreateAgent(ctx, store.Agent{CanonicalName: "TheoriesAgent", Space: "projects", Cwd: staleDir, Status: "online", TerminalRef: "t10"})
+	_, _ = hub.st.CreateAgent(ctx, store.Agent{CanonicalName: "StorageAgent", Space: "projects", Cwd: canonReal, Status: "online", TerminalRef: "t11"})
+
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(realDir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(origWD)
+	t.Setenv("PWD", staleDir)
+
+	var out bytes.Buffer
+	opts := baseOpts(hub, ".", &out)
+	opts.IsTTY = boolPtr(false)
+	res, err := Run(ctx, opts)
+	if err != nil {
+		t.Fatalf("open '.' with stale PWD failed: %v", err)
+	}
+	if NormalizeForCompare(res.Folder) != NormalizeForCompare(canonReal) {
+		t.Fatalf("expected real cwd %q, got %q", canonReal, res.Folder)
+	}
+	if !strings.Contains(out.String(), "StorageAgent") || strings.Contains(out.String(), "TheoriesAgent") {
+		t.Fatalf("expected StorageAgent from real cwd, not TheoriesAgent from stale PWD; out:\n%s", out.String())
 	}
 }
 

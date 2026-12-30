@@ -1,7 +1,6 @@
 package openfolder
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -87,7 +86,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 
-	// 1. Resolve and validate target folder path.
+	// 1. Resolve and validate target folder path (always uses OS process cwd via filepath.Abs, never $PWD).
 	folder, err := CanonicalDir(opts.Path)
 	if err != nil {
 		return Result{}, err
@@ -97,32 +96,6 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	isTTY := IsInteractiveTTY(opts.In)
 	if opts.IsTTY != nil {
 		isTTY = *opts.IsTTY
-	}
-
-	// Detect whether we are inside an hc terminal; only refuse nesting when we would attach (interactive TTY).
-	inHC := false
-	hcTermID := strings.TrimSpace(opts.HCTerminalID)
-	if opts.InHCTerminal != nil {
-		inHC = *opts.InHCTerminal
-	} else {
-		if id := strings.TrimSpace(os.Getenv("HC_TERMINAL_ID")); id != "" {
-			inHC = true
-			if hcTermID == "" {
-				hcTermID = id
-			}
-		} else if id := strings.TrimSpace(os.Getenv("HERDR_TERMINAL")); id != "" {
-			inHC = true
-			if hcTermID == "" {
-				hcTermID = id
-			}
-		}
-	}
-	if isTTY && inHC {
-		where := "an hc terminal"
-		if hcTermID != "" {
-			where = fmt.Sprintf("hc terminal %s", hcTermID)
-		}
-		return Result{}, fmt.Errorf(`already inside %s — don't nest terminals; press ctrl+\ to leave first, then run crewbell open again`, where)
 	}
 
 	promptChoice := opts.PromptChoice
@@ -299,6 +272,23 @@ func attachAgentFlow(ctx context.Context, opts Options, hubKey string, ag store.
 		termRef, err = waitForAgentTerminalRef(ctx, opts.HTTPClient, opts.BaseURL, hubKey, ag.ID, 15*time.Second)
 		if err != nil {
 			return res, err
+		}
+	}
+
+	// Self-attach and direct-loop check when running inside an hc terminal.
+	currentTermID := resolveCurrentHCTerminalID(opts)
+	if currentTermID != "" {
+		if strings.EqualFold(termRef, currentTermID) {
+			fmt.Fprintf(opts.Out, "You're already in %s's terminal.\n", ag.CanonicalName)
+			res.AgentID = ag.ID
+			res.AgentName = ag.CanonicalName
+			res.TerminalRef = termRef
+			res.StartedAgent = started
+			res.Action = "already_in_terminal"
+			return res, nil
+		}
+		if opts.Attach == nil && isHCTerminalAttachedTo(ctx, opts.HCPath, termRef, currentTermID) {
+			return res, fmt.Errorf("%s's terminal (%s) is already attached to this terminal (%s); refusing to create an attach loop", ag.CanonicalName, termRef, currentTermID)
 		}
 	}
 
@@ -546,48 +536,6 @@ func printFolderListing(out io.Writer, folder string, matches []store.Agent, nea
 	}
 }
 
-func defaultPromptLine(in io.Reader, out io.Writer, prompt, defaultVal string) (string, error) {
-	if defaultVal != "" {
-		fmt.Fprintf(out, "%s [%s]: ", prompt, defaultVal)
-	} else {
-		fmt.Fprintf(out, "%s: ", prompt)
-	}
-	br := bufio.NewReader(in)
-	line, err := br.ReadString('\n')
-	if err != nil && len(line) == 0 {
-		return "", ErrCancelled
-	}
-	s := strings.TrimSpace(line)
-	if s == "\x1b" {
-		return "", ErrCancelled
-	}
-	if s == "" {
-		return defaultVal, nil
-	}
-	return s, nil
-}
-
-func defaultPromptConfirm(in io.Reader, out io.Writer, prompt string, defaultYes bool) (bool, error) {
-	hint := "[y/N]"
-	if defaultYes {
-		hint = "[Y/n]"
-	}
-	fmt.Fprintf(out, "%s %s: ", prompt, hint)
-	br := bufio.NewReader(in)
-	line, err := br.ReadString('\n')
-	if err != nil && len(line) == 0 {
-		return false, ErrCancelled
-	}
-	s := strings.ToLower(strings.TrimSpace(line))
-	if s == "" {
-		return defaultYes, nil
-	}
-	if s == "\x1b" {
-		return false, ErrCancelled
-	}
-	return s == "y" || s == "yes", nil
-}
-
 // --- Hub HTTP helpers ---
 
 func hubHealthy(ctx context.Context, client *http.Client, baseURL string) bool {
@@ -759,4 +707,47 @@ func runHCAttach(ctx context.Context, hcPath, terminalRef string, in *os.File, o
 	cmd.Stdout = out
 	cmd.Stderr = errOut
 	return cmd.Run()
+}
+
+func resolveCurrentHCTerminalID(opts Options) string {
+	if opts.InHCTerminal != nil && !*opts.InHCTerminal {
+		return ""
+	}
+	if id := strings.TrimSpace(opts.HCTerminalID); id != "" {
+		return id
+	}
+	if id := strings.TrimSpace(os.Getenv("HC_TERMINAL_ID")); id != "" {
+		return id
+	}
+	return strings.TrimSpace(os.Getenv("HERDR_TERMINAL"))
+}
+
+// isHCTerminalAttachedTo checks `hc get <targetRef>` foreground.argv as a best-effort
+// guard against a direct two-terminal attach loop (hc get does not expose an attachment graph).
+func isHCTerminalAttachedTo(ctx context.Context, hcPath, targetRef, selfRef string) bool {
+	c, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(c, hcPath, "get", targetRef).Output()
+	if err != nil {
+		return false
+	}
+	var info struct {
+		Foreground *struct {
+			Argv []string `json:"argv"`
+		} `json:"foreground"`
+	}
+	if json.Unmarshal(out, &info) != nil || info.Foreground == nil {
+		return false
+	}
+	argv := info.Foreground.Argv
+	for i := 0; i < len(argv)-1; i++ {
+		if strings.EqualFold(strings.TrimSpace(argv[i]), "attach") {
+			for j := i + 1; j < len(argv); j++ {
+				if strings.EqualFold(strings.TrimSpace(argv[j]), selfRef) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
