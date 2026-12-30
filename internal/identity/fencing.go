@@ -89,15 +89,14 @@ func (m *Manager) MintLaunch(ctx context.Context, agentID, intent string) (Launc
 	return out, err
 }
 
-// RestorePreviousLaunch rolls back an unused MintLaunch (e.g. when a concurrent start
-// adopts an already-running terminal instead of spawning a new one) so the live
-// terminal's previous token remains valid.
+// RestorePreviousLaunch rolls back an unused MintLaunch (deleting the unused launches row
+// so a subsequent MintLaunch never collides on (agent_id, generation)) and un-fences the
+// previous generation so a running terminal's token remains valid.
 func (m *Manager) RestorePreviousLaunch(ctx context.Context, agentID string, unusedGen int64) error {
-	if unusedGen <= 1 {
+	if unusedGen <= 0 {
 		return nil
 	}
 	prevGen := unusedGen - 1
-	now := time.Now().Unix()
 	return m.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		var curGen int64
 		if err := tx.QueryRow(`SELECT active_generation FROM agents WHERE id = ?`, agentID).Scan(&curGen); err != nil {
@@ -106,11 +105,13 @@ func (m *Manager) RestorePreviousLaunch(ctx context.Context, agentID string, unu
 		if curGen != unusedGen {
 			return nil
 		}
-		if _, err := tx.Exec(`UPDATE launches SET fenced_at = ? WHERE agent_id = ? AND generation = ?`, now, agentID, unusedGen); err != nil {
+		if _, err := tx.Exec(`DELETE FROM launches WHERE agent_id = ? AND generation >= ?`, agentID, unusedGen); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE launches SET fenced_at = 0 WHERE agent_id = ? AND generation = ?`, agentID, prevGen); err != nil {
-			return err
+		if prevGen > 0 {
+			if _, err := tx.Exec(`UPDATE launches SET fenced_at = 0 WHERE agent_id = ? AND generation = ?`, agentID, prevGen); err != nil {
+				return err
+			}
 		}
 		_, err := tx.Exec(`UPDATE agents SET active_generation = ? WHERE id = ?`, prevGen, agentID)
 		return err

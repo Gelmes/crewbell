@@ -555,6 +555,9 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		handle, err = s.launcher.Launch(launchCtx, sp)
 	}
 	if err != nil {
+		// Restore the previous launch (and delete the unused launch row) on EVERY failed launch
+		// so a running agent's token is not left fenced and subsequent starts never collide.
+		_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
 		return nil, err
 	}
 	s.setTerminal(a.ID, handle.TerminalRef)

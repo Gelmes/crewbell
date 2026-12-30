@@ -373,4 +373,84 @@ func TestStartAgentSurvivesCallerCancelAndAdoptsNameTakenWithoutLosingConversati
 			})
 		}
 	})
+
+	t.Run("failed launch after mint deletes unused launch row, restores running token, and allows next start", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		log, _ := events.Open("")
+		srv := api.New(st, log)
+		key := srv.HubKey()
+
+		ag, _ := st.CreateAgent(context.Background(), store.Agent{
+			CanonicalName:      "Roger",
+			Space:              "projects",
+			Cwd:                `C:\Projects\Roger`,
+			CLIKind:            "claude",
+			Status:             "online",
+			LastConversationID: "conv-live-2",
+		})
+		peer, _ := st.CreateAgent(context.Background(), store.Agent{
+			CanonicalName: "Ken",
+			Space:         "projects",
+			Status:        "online",
+		})
+
+		do := func(method, path, body, token string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(method, "http://127.0.0.1:7901"+path, bytes.NewBufferString(body))
+			req.Host = "127.0.0.1:7901"
+			if body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			if token == "owner" {
+				req.Header.Set("X-Crewbell-Key", key)
+			} else if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+				req.Header.Set("X-Crewbell-PID", "4242")
+			}
+			rr := httptest.NewRecorder()
+			srv.ServeHTTP(rr, req)
+			return rr
+		}
+
+		// 1. Mint initial live token (gen 1) for Roger.
+		rrL := do("POST", "/v1/agents/"+ag.ID+"/launches", `{"intent":"launch"}`, "owner")
+		var lResp struct {
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(rrL.Body.Bytes(), &lResp)
+		if lResp.Token == "" {
+			t.Fatalf("failed to mint initial token: %d %s", rrL.Code, rrL.Body.String())
+		}
+
+		// 2. Simulate pre-mint FindByName returning nothing, and hc run failing with an error.
+		fl := &cancelSafeLauncher{
+			launchErr: errors.New("hc run failed: transient error"),
+			launchRef: "t99",
+		}
+		srv.SetLauncher(fl, "http://127.0.0.1:7901")
+
+		if _, err := srv.StartAgent(context.Background(), ag.ID, false, true); err == nil {
+			t.Fatalf("expected failed launch error")
+		}
+
+		// 3. Running Roger's gen 1 token MUST still work after the failed launch!
+		mcpBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_message","arguments":{"to":"` + peer.ID + `","text":"Token survived failed hc run"}}}`
+		rrMsg := do("POST", "/v1/mcp", mcpBody, lResp.Token)
+		if rrMsg.Code != 200 {
+			t.Fatalf("running agent token should be restored after failed launch: code=%d body=%s", rrMsg.Code, rrMsg.Body.String())
+		}
+
+		// 4. Subsequent StartAgent MUST succeed (no UNIQUE constraint failed on launches.agent_id, launches.generation)!
+		fl.launchErr = nil
+		res, err := srv.StartAgent(context.Background(), ag.ID, false, true)
+		if err != nil {
+			t.Fatalf("subsequent StartAgent after RestorePreviousLaunch failed: %v", err)
+		}
+		if res["status"] != "started" || res["generation"] != int64(2) {
+			t.Fatalf("expected clean start at gen 2, got %+v", res)
+		}
+	})
 }
