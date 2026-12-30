@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -482,17 +481,20 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Resolution string `json:"resolution"`
 		Note       string `json:"note"`
+		Typed      bool   `json:"typed"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	resText := strings.TrimSpace(body.Resolution)
-	if note := strings.TrimSpace(body.Note); note != "" {
+	rawRes := strings.TrimSpace(body.Resolution)
+	rawNote := strings.TrimSpace(body.Note)
+	resText := rawRes
+	if rawNote != "" {
 		if resText == "" {
-			resText = note
+			resText = rawNote
 		} else {
-			resText = resText + "\n\nNote: " + note
+			resText = resText + "\n\nNote: " + rawNote
 		}
 	}
 	body.Resolution = resText
@@ -507,13 +509,15 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	mirrored := false
+	sentTo := ""
 	var mirrorFallbackMeta *peerlinkMirrorMeta
 	if curErr == nil && curItem.Status == "open" {
 		if meta, isMir := parsePeerlinkMirrorMeta(curItem.PayloadJSON); isMir {
 			if s.peerlinkMirrorEnabled() {
-				handled, fwErr := s.forwardMirroredResolution(r.Context(), curItem, body.Resolution)
+				handled, fwSentTo, fwErr := s.forwardMirroredResolution(r.Context(), curItem, body.Resolution)
 				if handled {
 					mirrored = true
+					sentTo = fwSentTo
 					if fwErr != nil {
 						writeErr(w, http.StatusBadGateway, fwErr.Error())
 						return
@@ -526,6 +530,18 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 				mirrorFallbackMeta = &mCopy
 			}
 		}
+	}
+	// If this resolve should deliver a reply to a local Crewbell agent, verify the target BEFORE
+	// closing the card so a reply with no active agent or space lead is never silently dropped.
+	var replyTarget *inboxReplyTarget
+	if curErr == nil && curItem.Status == "open" && (!mirrored || mirrorFallbackMeta != nil) &&
+		shouldDeliverInboxReply(curItem, rawRes, rawNote, body.Typed, mirrorFallbackMeta != nil) {
+		t, tErr := s.resolveInboxReplyTarget(curItem, mirrorFallbackMeta)
+		if tErr != nil {
+			writeErr(w, http.StatusUnprocessableEntity, tErr.Error())
+			return
+		}
+		replyTarget = &t
 	}
 	resolved, err := s.store.ResolveInboxItem(r.Context(), id, body.Resolution)
 	if errors.Is(err, store.ErrNotFound) {
@@ -545,19 +561,13 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("inbox.resolve", "item", resolved.ID, "resolution", resolved.Resolution)
-	if mirrorFallbackMeta != nil {
-		s.deliverLocalMirroredFallback(r.Context(), resolved, *mirrorFallbackMeta)
-	} else if !mirrored && resolved.Kind == "question" && resolved.AgentID != "" && resolved.AgentID != "user" {
-		_, _ = s.broker.Send(r.Context(), delivery.Message{
-			FromAgentID: "user",
-			FromName:    "user",
-			ToKind:      "agent",
-			ToRef:       resolved.AgentID,
-			Kind:        "message",
-			ReplyTo:     resolved.RefID,
-			Text:        fmt.Sprintf("Owner answered (%s): %s", resolved.ID, resolved.Resolution),
-			Wake:        true,
-		})
+	if replyTarget != nil {
+		if toName, sendErr := s.deliverInboxReply(r.Context(), resolved, *replyTarget); sendErr != nil {
+			writeErr(w, http.StatusInternalServerError, "reply delivery failed: "+sendErr.Error())
+			return
+		} else {
+			sentTo = toName
+		}
 	}
 	if resolved.Kind == "workflow_gate" {
 		s.workflows.OnApprovalResolved(r.Context(), resolved)
@@ -596,7 +606,18 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if extra != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"item": resolved, "spawn": extra})
+		resp := map[string]any{"item": resolved, "spawn": extra}
+		if sentTo != "" {
+			resp["sent_to"] = sentTo
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	if sentTo != "" {
+		writeJSON(w, http.StatusOK, struct {
+			store.InboxItem
+			SentTo string `json:"sent_to,omitempty"`
+		}{InboxItem: resolved, SentTo: sentTo})
 		return
 	}
 	writeJSON(w, http.StatusOK, resolved)

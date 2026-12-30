@@ -741,8 +741,8 @@ async function resolveInbox(id, resolution, cardEl, btnEl, itemKind, extraNote) 
 
   // Approvals & answers (including button + typed note or custom answer): keep card locked with "Sending..." until server accepts.
   try {
-    const payload = noteToSend ? { resolution, note: noteToSend } : { resolution };
-    await api('POST', `/v1/inbox/${encodeURIComponent(id)}/resolve`, payload);
+    const payload = noteToSend ? { resolution, note: noteToSend, typed: true } : (isCustomAnswer ? { resolution, typed: true } : { resolution });
+    const res = await api('POST', `/v1/inbox/${encodeURIComponent(id)}/resolve`, payload);
     delete inboxDrafts[id];
     lastOpenInboxItems = lastOpenInboxItems.filter((x) => x.id !== id);
     updateInboxBadge(lastOpenInboxItems.length);
@@ -750,7 +750,11 @@ async function resolveInbox(id, resolution, cardEl, btnEl, itemKind, extraNote) 
       resolvingIds.delete(id);
       refreshInboxOnly();
     });
-    showToast(`Resolved ${id}: ${noteToSend ? `${resolution} (+ note)` : resolution}`);
+    if (res && res.sent_to) {
+      showToast(`Sent to ${res.sent_to}`);
+    } else {
+      showToast(`Resolved ${id}: ${noteToSend ? `${resolution} (+ note)` : resolution}`);
+    }
   } catch (e) {
     resolvingIds.delete(id);
     setCardLocked(card, false, btnEl);

@@ -593,17 +593,20 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 	var body struct {
 		Resolution string `json:"resolution"`
 		Note       string `json:"note"`
+		Typed      bool   `json:"typed"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "resolution is required")
 		return
 	}
-	resText := strings.TrimSpace(body.Resolution)
-	if note := strings.TrimSpace(body.Note); note != "" {
+	rawRes := strings.TrimSpace(body.Resolution)
+	rawNote := strings.TrimSpace(body.Note)
+	resText := rawRes
+	if rawNote != "" {
 		if resText == "" {
-			resText = note
+			resText = rawNote
 		} else {
-			resText = resText + "\n\nNote: " + note
+			resText = resText + "\n\nNote: " + rawNote
 		}
 	}
 	if resText == "" {
@@ -618,13 +621,17 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 		return
 	}
 	mirrored := false
+	sentTo := ""
 	var mirrorFallbackMeta *peerlinkMirrorMeta
 	if existErr == nil && existing.Status == "open" {
 		if meta, isMir := parsePeerlinkMirrorMeta(existing.PayloadJSON); isMir {
 			if s.peerlinkMirrorEnabled() {
-				if handled, fwErr := s.forwardMirroredResolution(r.Context(), existing, body.Resolution); handled && fwErr != nil {
-					writeErr(w, http.StatusBadGateway, fwErr.Error())
-					return
+				if handled, fwSentTo, fwErr := s.forwardMirroredResolution(r.Context(), existing, body.Resolution); handled {
+					if fwErr != nil {
+						writeErr(w, http.StatusBadGateway, fwErr.Error())
+						return
+					}
+					sentTo = fwSentTo
 				}
 				mirrored = true
 			} else {
@@ -633,6 +640,16 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 				mirrorFallbackMeta = &mCopy
 			}
 		}
+	}
+	var replyTarget *inboxReplyTarget
+	if existErr == nil && existing.Status == "open" && (!mirrored || mirrorFallbackMeta != nil) &&
+		shouldDeliverInboxReply(existing, rawRes, rawNote, body.Typed, mirrorFallbackMeta != nil) {
+		t, tErr := s.resolveInboxReplyTarget(existing, mirrorFallbackMeta)
+		if tErr != nil {
+			writeErr(w, http.StatusUnprocessableEntity, tErr.Error())
+			return
+		}
+		replyTarget = &t
 	}
 	item, err := s.store.ResolveInboxItem(r.Context(), id, strings.TrimSpace(body.Resolution))
 	if errors.Is(err, store.ErrNotFound) {
@@ -651,22 +668,20 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if mirrorFallbackMeta != nil {
-		s.deliverLocalMirroredFallback(r.Context(), item, *mirrorFallbackMeta)
-	} else if !mirrored && item.Kind == "question" && item.AgentID != "" && item.AgentID != "user" {
-		_, _ = s.broker.Send(r.Context(), delivery.Message{
-			FromAgentID: "user",
-			FromName:    "user",
-			ToKind:      "agent",
-			ToRef:       item.AgentID,
-			Kind:        "message",
-			ReplyTo:     item.RefID,
-			Text:        fmt.Sprintf("Owner answered (%s): %s", item.ID, item.Resolution),
-			Wake:        true,
-		})
+	if replyTarget != nil {
+		if toName, sendErr := s.deliverInboxReply(r.Context(), item, *replyTarget); sendErr != nil {
+			writeErr(w, http.StatusInternalServerError, "reply delivery failed: "+sendErr.Error())
+			return
+		} else {
+			sentTo = toName
+		}
 	}
 	s.log.Info("inbox.resolve", "item", item.ID, "kind", item.Kind, "resolution", item.Resolution, "via", "client")
-	writeJSON(w, http.StatusOK, map[string]any{"item": formatClientInboxItem(item)})
+	resp := map[string]any{"item": formatClientInboxItem(item)}
+	if sentTo != "" {
+		resp["sent_to"] = sentTo
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleClientAgents(w http.ResponseWriter, r *http.Request) {
