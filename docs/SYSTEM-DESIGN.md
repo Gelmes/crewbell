@@ -274,7 +274,7 @@ Users should never have to relaunch the hub or re-sign into the web UI by hand a
   - **macOS:** Per-user `LaunchAgent` (`~/Library/LaunchAgents/`).
   - **Linux:** `systemd --user` service (with XDG `~/.config/autostart` fallback).
 - **Optional System Tray / Menu Bar Companion (thin `/v1` client):** A separate, optional tray client (Windows system tray, macOS menu bar, Linux AppIndicator) that talks to the hub strictly over `/v1` REST + SSE. It shows live status, unread Inbox badge, and quick actions (**Open Inbox**, **Pause Notifications**, **Restart Hub**, **Quit**). If the tray crashes or is never installed, the hub does not notice—the CLI and web UI are complete on their own, keeping per-OS GUI code out of the hub core.
-- **Idempotent Open-UI Command (`crewbell open` / `/crewbell web`):**
+- **Idempotent Open-UI Command (`crewbell web`):**
   - Checks if the hub is already healthy on localhost.
   - If **running**: opens the existing web URL directly in the default browser (preserving the active signed browser session—no re-authentication or second instance).
   - If **not running**: starts the hub cleanly in the background, waits for `/v1/health`, and then opens the browser once ready.
@@ -286,7 +286,7 @@ Users should never have to relaunch the hub or re-sign into the web UI by hand a
 A new open-source user on Windows, macOS, or Linux goes from zero to a working multi-agent team in under two minutes:
 
 1. **Install (15s):** `winget install crewbell` / `brew install crewbell` / `curl -fsSL ... | sh` (single binary, zero Python/Node setup).
-2. **Start & pin at login (5s):** `crewbell open` — starts the local hub on `127.0.0.1`, offers to enable **Start at login + Tray icon**, and opens the Web UI (Inbox). Future runs of `crewbell open` simply focus/open the already-running web session.
+2. **Start & pin at login (5s):** `crewbell web` — starts the local hub on `127.0.0.1`, offers to enable **Start at login + Tray icon**, and opens the Web UI (Inbox). Future runs of `crewbell web` simply focus/open the already-running web session.
 3. **Connect agents (45s):**
    - Run `crewbell connect claude` or `crewbell connect agy` (installs thin hooks + points the CLI at `crewbell mcp`).
    - Open two terminals in `/projects/acme/api` and `/projects/acme/web`. Each prompts once to register (`api` / `web`)—one tap/enter, no invisible drafts, no guessing.

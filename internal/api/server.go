@@ -198,7 +198,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requireOwner(w http.ResponseWriter, r *http.Request) bool {
 	if !s.auth.IsOwner(r) {
-		writeErr(w, http.StatusUnauthorized, "owner authentication required — run 'crewbell open' to sign in")
+		writeErr(w, http.StatusUnauthorized, "owner authentication required — run 'crewbell web' to sign in")
 		return false
 	}
 	return true

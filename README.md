@@ -22,7 +22,7 @@ Requires Go 1.24+.
 
 ```bash
 go build -o bin/crewbell ./cmd/crewbell
-./bin/crewbell open --home ~/.crewbell --port 7901
+./bin/crewbell web --home ~/.crewbell --port 7901
 ```
 
 ## Log in
@@ -30,10 +30,12 @@ go build -o bin/crewbell ./cmd/crewbell
 Opening `http://127.0.0.1:7901` directly returns `"owner authentication required"` because the hub requires a signed-in browser session. To open the Web UI already signed in, run:
 
 ```bash
-crewbell open --home ~/.crewbell --port 7901
+crewbell web --home ~/.crewbell --port 7901
 ```
 
-`crewbell open` mints a one-time login link with your local `hub.key`, sets an `HttpOnly` session cookie, and opens the tab. Owner sessions are persisted in `crewbell.db` for 30 days, so hub restarts keep you signed in.
+`crewbell web` mints a one-time login link with your local `hub.key`, sets an `HttpOnly` session cookie, and opens the tab. Owner sessions are persisted in `crewbell.db` for 30 days, so hub restarts keep you signed in.
+
+To open or start an agent terminal for the current folder (or a specific path), run `crewbell open` (or `crewbell open <path>`).
 
 To pair a phone, open the **Devices** tab in the Web UI and click **Pair a phone** (or run `crewbell pair --home ~/.crewbell --port 7901`).
 

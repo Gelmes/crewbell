@@ -52,8 +52,10 @@ func main() {
 		runMCP(args)
 	case "status":
 		runStatus(args)
-	case "open", "web":
+	case "open":
 		runOpen(args)
+	case "web":
+		runWeb(args)
 	case "pair":
 		runPair(args)
 	case "stop":
@@ -364,8 +366,8 @@ func runOpen(args []string) {
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage:")
-		fmt.Fprintln(os.Stderr, "  crewbell open [--port N] [--home DIR]                      Open the Crewbell Web UI")
-		fmt.Fprintln(os.Stderr, "  crewbell open <path> [--agent NAME|ID] [--new] [flags]     Open or create an agent in a folder")
+		fmt.Fprintln(os.Stderr, "  crewbell open [path] [--agent NAME|ID] [--new] [flags]     Open or create an agent in a folder (default: current folder)")
+		fmt.Fprintln(os.Stderr, "  crewbell web  [--port N] [--home DIR]                      Open the Crewbell Web UI in your browser")
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, "Flags:")
 		fs.PrintDefaults()
@@ -394,30 +396,53 @@ func runOpen(args []string) {
 	}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", *port)
 
-	// Folder mode: `crewbell open <path>`, `crewbell open --new`, or `crewbell open --agent <name|id>`.
-	if len(pos) == 1 || strings.TrimSpace(*agentRef) != "" || *forceNew {
-		targetPath := "."
-		if len(pos) == 1 {
-			targetPath = pos[0]
-		}
-		_, err := openfolder.Run(context.Background(), openfolder.Options{
-			Path:        targetPath,
-			BaseURL:     baseURL,
-			AgentFilter: *agentRef,
-			ForceNew:    *forceNew,
-			LoadHubKey: func() (string, error) {
-				return api.LoadOrCreateHubKey(*home)
-			},
-			StartHub: func() error {
-				return startDetached(exe, "supervise", "--port", fmt.Sprint(*port), "--home", *home)
-			},
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "crewbell open: %v\n", err)
-			os.Exit(1)
-		}
-		return
+	targetPath := "."
+	if len(pos) == 1 {
+		targetPath = pos[0]
 	}
+	_, err = openfolder.Run(context.Background(), openfolder.Options{
+		Path:        targetPath,
+		BaseURL:     baseURL,
+		AgentFilter: *agentRef,
+		ForceNew:    *forceNew,
+		LoadHubKey: func() (string, error) {
+			return api.LoadOrCreateHubKey(*home)
+		},
+		StartHub: func() error {
+			return startDetached(exe, "supervise", "--port", fmt.Sprint(*port), "--home", *home)
+		},
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell open: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runWeb(args []string) {
+	fs := flag.NewFlagSet("web", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage:")
+		fmt.Fprintln(os.Stderr, "  crewbell web [--port N] [--home DIR]    Open the Crewbell Web UI in your browser")
+		fmt.Fprintln(os.Stderr, "")
+		fmt.Fprintln(os.Stderr, "Flags:")
+		fs.PrintDefaults()
+	}
+	port := fs.Int("port", version.DefaultPort, "hub port")
+	home := fs.String("home", defaultHome(), "data directory")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crewbell web: %v\n", err)
+		os.Exit(1)
+	}
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", *port)
 
 	res, err := openui.Open(context.Background(), openui.Options{
 		BaseURL:         baseURL,
@@ -463,13 +488,17 @@ func runOpen(args []string) {
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "crewbell open: %v\n", err)
+		if res.URL != "" {
+			fmt.Fprintf(os.Stderr, "crewbell web: could not open browser automatically (%v)\nOpen this link manually:\n%s\n", err, res.URL)
+		} else {
+			fmt.Fprintf(os.Stderr, "crewbell web: %v\n", err)
+		}
 		os.Exit(1)
 	}
 	if res.StartedHub {
-		fmt.Printf("Started Crewbell hub and opened %s\n", res.URL)
+		fmt.Printf("Started Crewbell hub and opened %s/\n", baseURL)
 	} else {
-		fmt.Printf("Opened running Crewbell web UI at %s\n", res.URL)
+		fmt.Printf("Opened running Crewbell web UI at %s/\n", baseURL)
 	}
 }
 
@@ -842,7 +871,7 @@ func runHook(args []string) {
 		return buf.Bytes(), nil
 	}
 	unreachableMsg := func(err error) string {
-		msg := fmt.Sprintf("[Crewbell] Hub unreachable at %s (%v). Peer messages and Inbox are offline until the hub is restarted (crewbell open).", baseURL, err)
+		msg := fmt.Sprintf("[Crewbell] Hub unreachable at %s (%v). Peer messages and Inbox are offline until the hub is restarted (crewbell web).", baseURL, err)
 		fmt.Fprintln(os.Stderr, msg)
 		return msg
 	}

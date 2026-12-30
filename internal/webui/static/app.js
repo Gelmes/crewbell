@@ -1610,9 +1610,9 @@ async function refreshAll(isBackground = false) {
     const msg = String((e && e.message) || e || '');
     if (msg.toLowerCase().includes('owner authentication required')) {
       $('hubStatus').textContent = 'Sign in required';
-      $('hubMeta').textContent = 'Run crewbell open';
+      $('hubMeta').textContent = 'Run crewbell web';
       if (!isBackground) {
-        $('inboxList').innerHTML = `<div class="card"><strong>Owner sign-in required</strong><div class="subtitle" style="margin-top:6px">Opening the hub port directly does not sign you in. Run <code>crewbell open --home ~/.crewbell --port 7901</code> (or click the Crewbell dashboard tile) to open an authenticated tab.</div></div>`;
+        $('inboxList').innerHTML = `<div class="card"><strong>Owner sign-in required</strong><div class="subtitle" style="margin-top:6px">Opening the hub port directly does not sign you in. Run <code>crewbell web --home ~/.crewbell --port 7901</code> (or click the Crewbell dashboard tile) to open an authenticated tab.</div></div>`;
       }
       return;
     }

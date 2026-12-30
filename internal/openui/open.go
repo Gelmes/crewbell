@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// Options configures the idempotent `crewbell open` flow.
+// Options configures the idempotent `crewbell web` flow.
 type Options struct {
 	BaseURL         string
 	ExpectedVersion string
