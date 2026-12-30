@@ -299,24 +299,34 @@ func TestInboxApproveWithNoteOnAgentlessCardAndShortPhoneRepliesAndStartFreshNot
 	ownerKey := srv.HubKey()
 	ctx := context.Background()
 
-	// 1. Should 1: Approve + note on an agentless system card (no space lead) MUST succeed,
-	//    saving the note on the card and reporting sent_note.
-	itSys, _ := st.CreateInboxItem(ctx, store.InboxItem{
-		Kind: "push_key_approval", Space: "no-lead-space", Title: "Approve push key", Options: []string{"Approve", "Deny"},
-	})
-	r1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/inbox/"+itSys.ID+"/resolve",
-		bytes.NewBufferString(`{"resolution":"Approve","note":"Rotated on laptop"}`))
-	r1.Host = "127.0.0.1:7901"
-	r1.Header.Set("Content-Type", "application/json")
-	r1.Header.Set("X-Crewbell-Key", ownerKey)
-	rr1 := httptest.NewRecorder()
-	srv.ServeHTTP(rr1, r1)
-	if rr1.Code != http.StatusOK {
-		t.Fatalf("expected 200 for Approve+note on agentless card, got %d %s", rr1.Code, rr1.Body.String())
-	}
-	gotSys, _ := st.GetInboxItem(itSys.ID)
-	if gotSys.Status != "resolved" || !strings.Contains(gotSys.Resolution, "Rotated on laptop") {
-		t.Fatalf("expected agentless card resolved with note kept, got %+v", gotSys)
+	// 1. Should 1: Approve + note on system cards with empty AgentID, device ID ("d1"),
+	//    or workflow ID ("workflow:w1") in a space with no lead MUST succeed, saving the note.
+	for _, sc := range []struct {
+		kind    string
+		agentID string
+		title   string
+	}{
+		{"push_key_approval", "", "Approve push key"},
+		{"webauthn_approval", "d1", "Approve passkey for device d1"},
+		{"workflow_gate", "workflow:w1", "Approve workflow gate"},
+	} {
+		itSys, _ := st.CreateInboxItem(ctx, store.InboxItem{
+			Kind: sc.kind, AgentID: sc.agentID, Space: "no-lead-space", Title: sc.title, Options: []string{"Approve", "Deny"},
+		})
+		r1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/inbox/"+itSys.ID+"/resolve",
+			bytes.NewBufferString(`{"resolution":"Approve","note":"Rotated on laptop"}`))
+		r1.Host = "127.0.0.1:7901"
+		r1.Header.Set("Content-Type", "application/json")
+		r1.Header.Set("X-Crewbell-Key", ownerKey)
+		rr1 := httptest.NewRecorder()
+		srv.ServeHTTP(rr1, r1)
+		if rr1.Code != http.StatusOK {
+			t.Fatalf("expected 200 for Approve+note on %s (agent_id=%q), got %d %s", sc.kind, sc.agentID, rr1.Code, rr1.Body.String())
+		}
+		gotSys, _ := st.GetInboxItem(itSys.ID)
+		if gotSys.Status != "resolved" || !strings.Contains(gotSys.Resolution, "Rotated on laptop") {
+			t.Fatalf("expected %s card resolved with note kept, got %+v", sc.kind, gotSys)
+		}
 	}
 
 	// 2. Should 3: Phone route without typed:true must deliver short replies ("ok", "got it", "Done") on FYI cards.

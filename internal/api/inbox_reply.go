@@ -69,12 +69,11 @@ func hasInboxAgent(item store.InboxItem, hasMirrorFallback bool) bool {
 }
 
 // isButtonWithNoteOnAgentlessCard reports whether the owner pressed a non-answer button
-// AND attached a note on a card with no agent behind it (e.g. push_key_approval,
-// webauthn_approval, workflow_gate). In that case the button must still execute even if
-// there is no space lead to notify; the note is kept on the card and reported to the UI.
-func isButtonWithNoteOnAgentlessCard(item store.InboxItem, rawRes, rawNote string, hasMirrorFallback bool) bool {
-	return !hasInboxAgent(item, hasMirrorFallback) &&
-		strings.TrimSpace(rawRes) != "" &&
+// AND attached a note when no active agent or space lead exists to receive the note
+// (e.g. push_key_approval with device ID "d1", webauthn_approval, or workflow_gate with
+// "workflow:w1"). In that case the pressed button must still execute and keep the note.
+func isButtonWithNoteOnAgentlessCard(item store.InboxItem, rawRes, rawNote string, _ bool) bool {
+	return strings.TrimSpace(rawRes) != "" &&
 		strings.TrimSpace(rawNote) != "" &&
 		isInboxNonAnswerButton(item, rawRes)
 }
