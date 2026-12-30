@@ -113,3 +113,34 @@ func TestStoreInboxSafetyPolicyEnforces24hMinimum(t *testing.T) {
 		t.Fatalf("resolve failed: %+v err=%v", resolved, err)
 	}
 }
+
+func TestMigrationTxIsAtomicOnFailure(t *testing.T) {
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+
+	var beforeVer int
+	_ = s.db.QueryRow(`PRAGMA user_version`).Scan(&beforeVer)
+
+	// A migration whose first ALTER succeeds and second statement fails must roll back completely
+	// (neither the new column nor the bumped user_version may persist).
+	badDDL := `
+ALTER TABLE schedules ADD COLUMN temp_rollback_col INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nonexistent_table_xyz ADD COLUMN boom INTEGER;
+`
+	if err := applyMigrationTx(s.db, beforeVer+1, badDDL); err == nil {
+		t.Fatalf("expected failing migration to return an error")
+	}
+
+	var afterVer int
+	_ = s.db.QueryRow(`PRAGMA user_version`).Scan(&afterVer)
+	if afterVer != beforeVer {
+		t.Fatalf("failed migration must not bump user_version: got %d want %d", afterVer, beforeVer)
+	}
+	// Re-applying just the first ALTER must succeed (proving it was rolled back cleanly).
+	if err := applyMigrationTx(s.db, beforeVer+1, `ALTER TABLE schedules ADD COLUMN temp_rollback_col INTEGER NOT NULL DEFAULT 0;`); err != nil {
+		t.Fatalf("first ALTER should have rolled back and be cleanly re-applicable, got: %v", err)
+	}
+}

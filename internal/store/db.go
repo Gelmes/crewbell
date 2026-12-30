@@ -79,121 +79,52 @@ func (s *Store) migrate() error {
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
 		return err
 	}
-	if v < 1 {
-		if _, err := s.db.Exec(schemaV1); err != nil {
-			return fmt.Errorf("apply schema v1: %w", err)
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 1`); err != nil {
-			return err
-		}
-		v = 1
+	migrations := []struct {
+		ver int
+		sql string
+	}{
+		{1, schemaV1},
+		{2, schemaV2},
+		{3, schemaV3},
+		{4, schemaV4},
+		{5, schemaV5},
+		{6, schemaV6},
+		{7, schemaV7},
+		{8, schemaV8},
+		{9, schemaV9},
+		{10, schemaV10},
+		{11, schemaV11},
+		{12, schemaV12},
+		{13, schemaV13},
 	}
-	if v < 2 {
-		if _, err := s.db.Exec(schemaV2); err != nil {
-			return fmt.Errorf("apply schema v2: %w", err)
+	for _, m := range migrations {
+		if v >= m.ver {
+			continue
 		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 2`); err != nil {
+		if err := applyMigrationTx(s.db, m.ver, m.sql); err != nil {
 			return err
 		}
-		v = 2
+		v = m.ver
 	}
-	if v < 3 {
-		if _, err := s.db.Exec(schemaV3); err != nil {
-			return fmt.Errorf("apply schema v3: %w", err)
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 3`); err != nil {
-			return err
-		}
-		v = 3
+	return nil
+}
+
+func applyMigrationTx(db *sql.DB, ver int, ddl string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin migration v%d: %w", ver, err)
 	}
-	if v < 4 {
-		if _, err := s.db.Exec(schemaV4); err != nil {
-			return fmt.Errorf("apply schema v4: %w", err)
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 4`); err != nil {
-			return err
-		}
-		v = 4
+	if _, err := tx.Exec(ddl); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("apply schema v%d: %w", ver, err)
 	}
-	if v < 5 {
-		if _, err := s.db.Exec(schemaV5); err != nil {
-			return fmt.Errorf("apply schema v5: %w", err)
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 5`); err != nil {
-			return err
-		}
-		v = 5
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, ver)); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("bump user_version to %d: %w", ver, err)
 	}
-	if v < 6 {
-		if _, err := s.db.Exec(schemaV6); err != nil {
-			return fmt.Errorf("apply schema v6: %w", err)
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 6`); err != nil {
-			return err
-		}
-		v = 6
-	}
-	if v < 7 {
-		if _, err := s.db.Exec(schemaV7); err != nil {
-			return fmt.Errorf("apply schema v7: %w", err)
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 7`); err != nil {
-			return err
-		}
-		v = 7
-	}
-	if v < 8 {
-		if _, err := s.db.Exec(schemaV8); err != nil {
-			return fmt.Errorf("apply schema v8: %w", err)
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 8`); err != nil {
-			return err
-		}
-		v = 8
-	}
-	if v < 9 {
-		if _, err := s.db.Exec(schemaV9); err != nil {
-			return fmt.Errorf("apply schema v9: %w", err)
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 9`); err != nil {
-			return err
-		}
-		v = 9
-	}
-	if v < 10 {
-		if _, err := s.db.Exec(schemaV10); err != nil {
-			return fmt.Errorf("apply schema v10: %w", err)
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 10`); err != nil {
-			return err
-		}
-		v = 10
-	}
-	if v < 11 {
-		if _, err := s.db.Exec(schemaV11); err != nil {
-			return fmt.Errorf("apply schema v11: %w", err)
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 11`); err != nil {
-			return err
-		}
-		v = 11
-	}
-	if v < 12 {
-		if _, err := s.db.Exec(schemaV12); err != nil {
-			return fmt.Errorf("apply schema v12: %w", err)
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 12`); err != nil {
-			return err
-		}
-		v = 12
-	}
-	if v < 13 {
-		if _, err := s.db.Exec(schemaV13); err != nil {
-			return fmt.Errorf("apply schema v13: %w", err)
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 13`); err != nil {
-			return err
-		}
+	if err := tx.Commit(); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("commit migration v%d: %w", ver, err)
 	}
 	return nil
 }
