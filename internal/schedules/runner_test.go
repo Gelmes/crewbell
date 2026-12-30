@@ -743,4 +743,22 @@ func TestRetimingOneTimeScheduleClearsLastRunAndFiresOnce(t *testing.T) {
 	if len(due2) != 1 {
 		t.Fatalf("deliberately re-timing an already-fired one-time schedule should fire once; got %d new deliveries", len(due2))
 	}
+
+	// 4. Re-timing a "done" or "cancelled" schedule must NOT clear its status or LastRunAt.
+	for _, stLabel := range []string{"done", "cancelled"} {
+		scFin, _ := st.CreateSchedule(ctx, store.Schedule{
+			Name: "Finished-" + stLabel, Space: "cave", TargetAgentID: ag.ID,
+			Kind: "at", AtUnix: t0.Unix(), Prompt: "Old",
+			Enabled: false, ApprovalStatus: stLabel, LastStatus: stLabel, LastRunAt: t0.Unix(),
+		})
+		upd, err := st.UpdateSchedule(ctx, scFin.ID, func(s *store.Schedule) {
+			s.AtUnix = thirdTime.Add(time.Hour).Unix()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if upd.LastStatus != stLabel || upd.LastRunAt != t0.Unix() {
+			t.Fatalf("re-timing %q schedule must preserve status & LastRunAt; got status=%q lastRunAt=%d", stLabel, upd.LastStatus, upd.LastRunAt)
+		}
+	}
 }

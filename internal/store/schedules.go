@@ -158,12 +158,15 @@ func (s *Store) UpdateSchedule(ctx context.Context, id string, fn func(*Schedule
 		origEnabledAt := sc.EnabledAt
 		origCron := sc.CronExpr
 		origAt := sc.AtUnix
+		origLastStatus := strings.ToLower(strings.TrimSpace(sc.LastStatus))
+		origApproval := strings.ToLower(strings.TrimSpace(sc.ApprovalStatus))
 		fn(&sc)
 		timeChanged := strings.TrimSpace(sc.CronExpr) != strings.TrimSpace(origCron) || sc.AtUnix != origAt
-		if sc.Kind == "at" && sc.AtUnix != origAt && sc.AtUnix > 0 {
+		isFinished := origLastStatus == "done" || origLastStatus == "cancelled" || origApproval == "done" || origApproval == "cancelled"
+		if sc.Kind == "at" && sc.AtUnix != origAt && sc.AtUnix > 0 && !isFinished {
 			// Deliberately re-timing a missed or already-fired one-time schedule resets its
-			// run state so it will fire once at the new time. Switching it on without changing
-			// AtUnix leaves LastRunAt intact so it never repeats.
+			// run state so it will fire once at the new time. Never clear "done" or "cancelled",
+			// and switching on without changing AtUnix leaves LastRunAt intact so it never repeats.
 			sc.LastRunAt = 0
 			sc.LastStatus = ""
 			sc.LastNote = ""
