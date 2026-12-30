@@ -263,6 +263,8 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 	runtimeChanged := false
 	permChanged := false
 	oldPerm := ""
+	oldConvID := ""
+	convReplaced := false
 	updated, err := s.store.UpdateAgentFields(r.Context(), id, func(a *store.Agent) {
 		if body.RunStyle != nil {
 			a.RunStyle = strings.ToLower(strings.TrimSpace(*body.RunStyle))
@@ -316,6 +318,10 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if body.LastConversationID != nil {
+			if a.LastConversationID != "" && a.LastConversationID != *body.LastConversationID {
+				oldConvID = a.LastConversationID
+				convReplaced = true
+			}
 			a.LastConversationID = *body.LastConversationID
 		}
 	})
@@ -326,6 +332,9 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if convReplaced {
+		s.log.Info("agent.conversation_replaced", "agent", id, "old_conversation_id", oldConvID, "new_conversation_id", updated.LastConversationID, "via", "patch")
 	}
 	if clearAvatar {
 		if delErr := s.store.DeleteAgentAvatar(r.Context(), id); delErr != nil {
@@ -487,6 +496,17 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		resumeID = a.LastConversationID
 		if err := s.checkConversationAvailable(ctx, resumeID, a.ID); err != nil {
 			return nil, err
+		}
+		// For agy, verify ~/.gemini/antigravity-cli/conversations/<id>.db exists BEFORE
+		// launching: agy keeps running and silently starts a fresh empty chat if missing.
+		if strings.EqualFold(strings.TrimSpace(a.CLIKind), "agy") && strings.TrimSpace(resumeID) != "" {
+			if dbPath, ok := agyConversationDBPath(resumeID); ok {
+				if _, statErr := os.Stat(dbPath); os.IsNotExist(statErr) {
+					s.log.Info("launch.conversation_missing", "agent", a.ID, "name", a.CanonicalName, "old_conversation_id", resumeID, "reason", "agy_db_missing", "path", dbPath)
+					s.postMissingConversationCard(a.ID, a.CanonicalName, a.Space, resumeID)
+					return nil, fmt.Errorf("saved agy conversation %s not found (%s); posted Inbox card offering Start fresh", resumeID, dbPath)
+				}
+			}
 		}
 	}
 
@@ -667,10 +687,49 @@ func terminalUsesToken(info launcher.TerminalInfo, token string) bool {
 	return false
 }
 
+func agyConversationDBPath(resumeID string) (string, bool) {
+	id := strings.TrimPrefix(strings.TrimSpace(resumeID), "agy-")
+	if id == "" || strings.ContainsAny(id, `/\`) {
+		return "", false
+	}
+	dir := strings.TrimSpace(os.Getenv("CREWBELL_AGY_CONVERSATIONS_DIR"))
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", false
+		}
+		dir = filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
+	}
+	return filepath.Join(dir, id+".db"), true
+}
+
+func (s *Server) postMissingConversationCard(agentID, agentName, space, resumeID string) {
+	refKey := "missing_conv:" + agentID + ":" + resumeID
+	if openItems, lErr := s.store.ListInbox("open"); lErr == nil {
+		for _, it := range openItems {
+			if it.RefID == refKey {
+				return
+			}
+		}
+	}
+	cCtx, cCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cCancel()
+	_, _ = s.store.CreateInboxItem(cCtx, store.InboxItem{
+		Kind:    "resume_missing",
+		AgentID: agentID,
+		Space:   space,
+		RefID:   refKey,
+		Title:   fmt.Sprintf("%s's saved conversation wasn't found", agentName),
+		Body:    fmt.Sprintf("%s (%s) could not resume its saved conversation ID (%s) because it was not found.\n\nNothing was erased or started fresh automatically. Choose \"Start fresh\" to launch %s with a new conversation, or \"Dismiss\" to leave it offline.", agentName, agentID, resumeID, agentName),
+		Options: []string{"Start fresh", "Dismiss"},
+	})
+}
+
 func isMissingConversationOutput(screen string) bool {
 	low := strings.ToLower(screen)
 	return strings.Contains(low, "no conversation found with session id") ||
-		strings.Contains(low, "conversation not found")
+		strings.Contains(low, "conversation not found") ||
+		(strings.Contains(low, `conversation "`) && strings.Contains(low, `" not found`))
 }
 
 // watchResumeLaunch watches a freshly launched resume terminal briefly to detect if the CLI
@@ -725,30 +784,7 @@ func (s *Server) watchResumeLaunch(agentID, agentName, space, resumeID, ref stri
 			offCancel()
 
 			s.log.Info("launch.conversation_missing", "agent", agentID, "name", agentName, "old_conversation_id", resumeID, "terminal", ref)
-
-			refKey := "missing_conv:" + agentID + ":" + resumeID
-			alreadyOpen := false
-			if openItems, lErr := s.store.ListInbox("open"); lErr == nil {
-				for _, it := range openItems {
-					if it.RefID == refKey {
-						alreadyOpen = true
-						break
-					}
-				}
-			}
-			if !alreadyOpen {
-				cCtx, cCancel := context.WithTimeout(context.Background(), 3*time.Second)
-				_, _ = s.store.CreateInboxItem(cCtx, store.InboxItem{
-					Kind:    "resume_missing",
-					AgentID: agentID,
-					Space:   space,
-					RefID:   refKey,
-					Title:   fmt.Sprintf("%s's saved conversation wasn't found", agentName),
-					Body:    fmt.Sprintf("%s (%s) exited because its saved conversation ID (%s) was not found.\n\nNothing was erased or started fresh automatically. Choose \"Start fresh\" to launch %s with a new conversation, or \"Dismiss\" to leave it offline.", agentName, agentID, resumeID, agentName),
-					Options: []string{"Start fresh", "Dismiss"},
-				})
-				cCancel()
-			}
+			s.postMissingConversationCard(agentID, agentName, space, resumeID)
 			return
 		}
 	}
@@ -1078,8 +1114,12 @@ func (s *Server) handleAgentTelemetry(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	workday := ondemand.WorkdayKey(now, s.dayEndCutoff())
+	var oldTelemetryConv string
 	_, err := s.store.UpdateAgentFields(r.Context(), l.AgentID, func(a *store.Agent) {
 		if body.SessionID != "" {
+			if a.LastConversationID != "" && a.LastConversationID != body.SessionID {
+				oldTelemetryConv = a.LastConversationID
+			}
 			a.LastConversationID = body.SessionID
 		}
 		a.LastSessionDay = workday
@@ -1100,6 +1140,9 @@ func (s *Server) handleAgentTelemetry(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if oldTelemetryConv != "" {
+		s.log.Info("agent.conversation_replaced", "agent", l.AgentID, "old_conversation_id", oldTelemetryConv, "new_conversation_id", body.SessionID, "via", "telemetry")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

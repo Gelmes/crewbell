@@ -635,3 +635,56 @@ func TestLaunchTimeoutAfterTerminalOpenedKeepsNewTokenValid(t *testing.T) {
 		t.Fatalf("just-opened terminal's token must NOT be deleted on timeout: code=%d body=%s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestAgyMissingConversationDBBlocksStartAndPostsCard(t *testing.T) {
+	convDir := t.TempDir()
+	t.Setenv("CREWBELL_AGY_CONVERSATIONS_DIR", convDir)
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	rec := &launcher.RecordBackend{}
+	srv.SetLauncher(rec, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName:      "Linc-Test",
+		Space:              "projects",
+		CLIKind:            "agy",
+		Status:             "sleeping",
+		LastConversationID: "agy-missing-uuid-1234",
+	})
+
+	// 1. Resume when missing-uuid-1234.db does NOT exist: refuses start, keeps ID, posts resume_missing card.
+	if _, err := srv.StartAgent(context.Background(), ag.ID, false, true); err == nil {
+		t.Fatalf("expected error when agy conversation .db is missing")
+	}
+	if len(rec.Launched) != 0 {
+		t.Fatalf("must NOT launch agy when conversation .db is missing; launched=%d", len(rec.Launched))
+	}
+	got, _ := st.GetAgent(ag.ID)
+	if got.LastConversationID != "agy-missing-uuid-1234" {
+		t.Fatalf("saved agy conversation ID must be preserved, got %q", got.LastConversationID)
+	}
+	items, _ := st.ListInbox("open")
+	found := false
+	for _, it := range items {
+		if it.Kind == "resume_missing" && it.AgentID == ag.ID && strings.Contains(it.Body, "agy-missing-uuid-1234") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected resume_missing Inbox card naming agy-missing-uuid-1234, got %+v", items)
+	}
+
+	// 2. Explicit forceFresh=true STILL starts fresh without requiring the missing .db.
+	if _, err := srv.StartAgent(context.Background(), ag.ID, true, true); err != nil {
+		t.Fatalf("forceFresh should bypass missing .db check: %v", err)
+	}
+	if len(rec.Launched) != 1 || rec.Launched[0].ResumeID != "" {
+		t.Fatalf("expected 1 fresh launch, got %+v", rec.Launched)
+	}
+}
