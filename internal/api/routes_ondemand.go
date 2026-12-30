@@ -558,6 +558,15 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		// Restore the previous launch (and delete the unused launch row) on EVERY failed launch
 		// so a running agent's token is not left fenced and subsequent starts never collide.
 		_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
+		// Never leave an agent marked "online" with no terminal after a failed launch,
+		// so the next incoming message will wake it once the problem is resolved.
+		if s.getTerminal(a.ID) == "" {
+			_, _ = s.store.UpdateAgentFields(launchCtx, a.ID, func(ag *store.Agent) {
+				if ag.Status == "online" {
+					ag.Status = "offline"
+				}
+			})
+		}
 		return nil, err
 	}
 	s.setTerminal(a.ID, handle.TerminalRef)

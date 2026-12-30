@@ -370,6 +370,9 @@ func TestStartAgentSurvivesCallerCancelAndAdoptsNameTakenWithoutLosingConversati
 				if got.LastConversationID != "conv-must-survive-999" {
 					t.Fatalf("%s: LastConversationID was wiped on hc error! got %q", tc.name, got.LastConversationID)
 				}
+				if got.Status == "online" {
+					t.Fatalf("%s: failed start must not leave agent status='online' with no terminal; got %q", tc.name, got.Status)
+				}
 			})
 		}
 	})
