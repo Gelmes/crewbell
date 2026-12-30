@@ -295,7 +295,9 @@ func SampleProcessTreeRAMMB(pid int) int {
 				`while($changed){$changed=$false;foreach($x in $p){if($seen[$x.ParentProcessId] -and -not $seen[$x.ProcessId]){$seen[$x.ProcessId]=$true;$changed=$true}}};`+
 				`$sum=($p | Where-Object {$seen[$_.ProcessId]} | Measure-Object -Property WorkingSetSize -Sum).Sum;`+
 				`[int]([math]::Round([double]$sum / 1MB))`, pid)
-		out, err := exec.Command("powershell", "-NoProfile", "-Command", script).Output()
+		cmd := exec.Command("powershell", "-NoProfile", "-Command", script)
+		hideChildWindow(cmd)
+		out, err := cmd.Output()
 		if err != nil {
 			return 0
 		}

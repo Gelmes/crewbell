@@ -9,7 +9,6 @@ import (
 )
 
 const (
-	detachedProcess        = 0x00000008
 	createBreakawayFromJob = 0x01000000
 	createNoWindow         = 0x08000000
 )
@@ -19,7 +18,10 @@ func detachCmd(cmd *exec.Cmd) {
 }
 
 func detachCmdWithBreakaway(cmd *exec.Cmd, breakaway bool) {
-	flags := uint32(syscall.CREATE_NEW_PROCESS_GROUP | detachedProcess | createNoWindow)
+	// Never combine DETACHED_PROCESS (0x08) with CREATE_NO_WINDOW (0x08000000):
+	// Windows ignores CREATE_NO_WINDOW when DETACHED_PROCESS is also set, leaving the
+	// child console-less so every console subcommand it spawns opens a visible terminal window.
+	flags := uint32(syscall.CREATE_NEW_PROCESS_GROUP | createNoWindow)
 	if breakaway {
 		flags |= createBreakawayFromJob
 	}

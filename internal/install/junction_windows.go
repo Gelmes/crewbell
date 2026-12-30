@@ -8,9 +8,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/crewbell/crewbell/internal/openfolder"
 )
+
+const createNoWindow = 0x08000000
 
 func exeName() string { return "crewbell.exe" }
 
@@ -30,6 +33,10 @@ func SetCurrentLink(linkPath, targetDir string) error {
 		}
 	}
 	cmd := exec.Command("cmd", "/c", "mklink", "/J", linkPath, absTarget)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("create junction %s -> %s: %w (%s)", linkPath, absTarget, err, strings.TrimSpace(string(out)))
 	}

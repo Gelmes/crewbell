@@ -877,6 +877,7 @@ func rewriteRailwayConfig(railPath, oldAbs, newAbs string) ([]byte, error) {
 
 func findGitWorktrees(oldAbs, newAbs string) []string {
 	cmd := exec.Command("git", "-C", oldAbs, "worktree", "list", "--porcelain")
+	hideChildWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return []string{}
@@ -903,6 +904,7 @@ func findGitWorktrees(oldAbs, newAbs string) []string {
 func repairGitWorktrees(repoDir string, worktrees []string) error {
 	args := append([]string{"-C", repoDir, "worktree", "repair"}, worktrees...)
 	cmd := exec.Command("git", args...)
+	hideChildWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -954,6 +956,7 @@ func recreateJunction(linkPath, newTarget string) error {
 	}
 	if runtime.GOOS == "windows" {
 		cmd := exec.Command("cmd", "/C", "mklink", "/J", linkPath, newTarget)
+		hideChildWindow(cmd)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
