@@ -160,6 +160,9 @@ func resolveClaudePluginDir() string {
 	var cands []string
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
+		if eval, err := filepath.EvalSymlinks(dir); err == nil && eval != "" {
+			dir = eval
+		}
 		cands = append(cands,
 			filepath.Join(dir, "..", "plugins", "claude-code"),
 			filepath.Join(dir, "plugins", "claude-code"),

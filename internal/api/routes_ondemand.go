@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/crewbell/crewbell/internal/install"
 	"github.com/crewbell/crewbell/internal/launcher"
 	"github.com/crewbell/crewbell/internal/ondemand"
 	"github.com/crewbell/crewbell/internal/store"
@@ -534,6 +535,7 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		return map[string]any{"status": "minted_no_launcher", "agent_id": a.ID, "mode": mode, "generation": launch.Generation, "warning": warning}, nil
 	}
 	exe, _ := os.Executable()
+	exe = install.ResolveRealExePath(exe)
 	sp := launcher.Spec{
 		AgentID: a.ID, Name: a.CanonicalName, Space: a.Space, Dir: a.Cwd,
 		CLIKind: a.CLIKind, Token: launch.Token, BaseURL: s.baseURL, CrewbellEx: exe,
