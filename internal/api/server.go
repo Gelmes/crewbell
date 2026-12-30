@@ -580,6 +580,12 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 	if resolved.Kind == "webauthn_approval" {
 		s.handleWebAuthnApprovalResolved(r.Context(), resolved)
 	}
+	if resolved.Kind == "resume_missing" && strings.EqualFold(strings.TrimSpace(resolved.Resolution), "start fresh") && resolved.AgentID != "" {
+		if _, startErr := s.StartAgent(r.Context(), resolved.AgentID, true, true); startErr != nil {
+			writeErr(w, http.StatusConflict, startErr.Error())
+			return
+		}
+	}
 	extra, launchErr := s.maybeLaunchApprovedSpawn(r.Context(), resolved)
 	if launchErr != nil {
 		writeErr(w, http.StatusConflict, launchErr.Error())

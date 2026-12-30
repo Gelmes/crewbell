@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -456,4 +457,103 @@ func TestStartAgentSurvivesCallerCancelAndAdoptsNameTakenWithoutLosingConversati
 			t.Fatalf("expected clean start at gen 2, got %+v", res)
 		}
 	})
+}
+
+type missingConvController struct {
+	launches []launcher.Spec
+	screen   string
+	exited   bool
+}
+
+var _ launcher.Controller = (*missingConvController)(nil)
+
+func (m *missingConvController) Name() string    { return "fake-ctrl" }
+func (m *missingConvController) Available() bool { return true }
+func (m *missingConvController) Launch(_ context.Context, sp launcher.Spec) (launcher.Handle, error) {
+	m.launches = append(m.launches, sp)
+	return launcher.Handle{Backend: "fake-ctrl", TerminalRef: "t-resume"}, nil
+}
+func (m *missingConvController) Send(_ context.Context, _, _ string) error      { return nil }
+func (m *missingConvController) Read(_ context.Context, _ string) (string, error) { return m.screen, nil }
+func (m *missingConvController) Keys(_ context.Context, _ string, _ ...string) error { return nil }
+func (m *missingConvController) Stop(_ context.Context, _ string) error         { return nil }
+func (m *missingConvController) Inspect(_ context.Context, _ string) (launcher.TerminalInfo, error) {
+	if m.exited {
+		return launcher.TerminalInfo{State: "exited"}, nil
+	}
+	return launcher.TerminalInfo{State: "live", Status: "idle"}, nil
+}
+
+func TestMissingConversationCreatesInboxCardAndNeverAutoStartsFresh(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	srv.SetWakeTiming(0, 15*time.Millisecond)
+
+	ctrl := &missingConvController{
+		exited: true,
+		screen: "Error: No conversation found with session ID: conv-gone-777",
+	}
+	srv.SetLauncher(ctrl, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName:      "Roger",
+		Space:              "projects",
+		CLIKind:            "claude",
+		Status:             "sleeping",
+		LastConversationID: "conv-gone-777",
+	})
+
+	if _, err := srv.StartAgent(context.Background(), ag.ID, false, true); err != nil {
+		t.Fatalf("StartAgent failed: %v", err)
+	}
+
+	// Wait briefly for watchResumeLaunch to observe the exited terminal & screen.
+	var card store.InboxItem
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		items, _ := st.ListInbox("open")
+		for _, it := range items {
+			if it.Kind == "resume_missing" && it.AgentID == ag.ID {
+				card = it
+				break
+			}
+		}
+		if card.ID != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if card.ID == "" {
+		t.Fatalf("expected resume_missing Inbox card to be created")
+	}
+	if !strings.Contains(card.Body, "conv-gone-777") {
+		t.Fatalf("Inbox card must include old conversation ID conv-gone-777, got: %s", card.Body)
+	}
+	if len(ctrl.launches) != 1 {
+		t.Fatalf("must NEVER auto-start fresh; launches=%d", len(ctrl.launches))
+	}
+	got, _ := st.GetAgent(ag.ID)
+	if got.LastConversationID != "conv-gone-777" || got.Status != "offline" {
+		t.Fatalf("expected LastConversationID preserved and status=offline, got conv=%q status=%q", got.LastConversationID, got.Status)
+	}
+
+	// Clicking "Start fresh" on the Inbox card starts Roger fresh (forceFresh=true, ResumeID="").
+	ctrl.exited = false
+	req := httptest.NewRequest("POST", "http://127.0.0.1:7901/v1/inbox/"+card.ID+"/resolve", bytes.NewBufferString(`{"resolution":"Start fresh"}`))
+	req.Host = "127.0.0.1:7901"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Crewbell-Key", srv.HubKey())
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	if rr.Code != 200 {
+		t.Fatalf("resolve Start fresh failed: %d %s", rr.Code, rr.Body.String())
+	}
+	if len(ctrl.launches) != 2 || ctrl.launches[1].ResumeID != "" {
+		t.Fatalf("expected fresh launch with empty ResumeID after clicking Start fresh, got %+v", ctrl.launches)
+	}
 }

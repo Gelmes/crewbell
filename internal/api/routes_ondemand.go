@@ -543,17 +543,6 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
 		return nil, err
 	}
-	if err != nil && mode == "resume" && errors.Is(err, launcher.ErrConversationNotFound) {
-		// Clear LastConversationID ONLY when the CLI itself explicitly reported that the
-		// conversation does not exist — NEVER on hc errors (spawn_failed, missing folder,
-		// server not running, etc.). Always log the old ID so it can be restored if needed.
-		s.log.Info("launch.resume_fallback", "agent", a.ID, "old_conversation_id", resumeID, "err", err.Error())
-		_, _ = s.store.UpdateAgentFields(launchCtx, a.ID, func(ag *store.Agent) { ag.LastConversationID = "" })
-		s.setFreshLaunch(a.ID, true)
-		mode = "fresh"
-		sp.ResumeID = ""
-		handle, err = s.launcher.Launch(launchCtx, sp)
-	}
 	if err != nil {
 		// Restore the previous launch (and delete the unused launch row) on EVERY failed launch
 		// so a running agent's token is not left fenced and subsequent starts never collide.
@@ -570,6 +559,11 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		return nil, err
 	}
 	s.setTerminal(a.ID, handle.TerminalRef)
+	if mode == "resume" && resumeID != "" {
+		if ctrl, ok := s.launcher.(launcher.Controller); ok {
+			go s.watchResumeLaunch(a.ID, a.CanonicalName, a.Space, resumeID, handle.TerminalRef, ctrl)
+		}
+	}
 	s.log.Info("agent.start", "agent", a.ID, "mode", mode, "gen", launch.Generation, "terminal", handle.TerminalRef)
 	return map[string]any{
 		"status": "started", "agent_id": a.ID, "name": a.CanonicalName,
@@ -651,6 +645,93 @@ func verifyTerminalForAdoption(a store.Agent, info launcher.TerminalInfo) string
 		}
 	}
 	return ""
+}
+
+func isMissingConversationOutput(screen string) bool {
+	low := strings.ToLower(screen)
+	return strings.Contains(low, "no conversation found with session id") ||
+		strings.Contains(low, "conversation not found")
+}
+
+// watchResumeLaunch watches a freshly launched resume terminal briefly to detect if the CLI
+// immediately exits because the saved conversation ID doesn't exist (e.g. Claude printing
+// "No conversation found with session ID"). It NEVER starts fresh automatically or erases
+// the saved ID; instead it marks the agent offline, logs the old ID, and creates an owner
+// Inbox card offering "Start fresh".
+func (s *Server) watchResumeLaunch(agentID, agentName, space, resumeID, ref string, ctrl launcher.Controller) {
+	poll := 400 * time.Millisecond
+	if p := s.recoveryPollInterval(); p > 0 && p < poll {
+		poll = p
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		if time.Now().After(deadline) {
+			return
+		}
+		if s.getTerminal(agentID) != ref {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		info, err := ctrl.Inspect(ctx, ref)
+		cancel()
+		if err != nil {
+			if errors.Is(err, launcher.ErrTerminalNotFound) {
+				return
+			}
+			continue
+		}
+		st := strings.ToLower(strings.TrimSpace(info.Status))
+		if (info.State == "" || strings.EqualFold(info.State, "live")) && (st == "idle" || st == "done" || st == "working") {
+			// CLI is running normally; resume succeeded.
+			return
+		}
+		if info.State != "" && !strings.EqualFold(info.State, "live") {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			screen, _ := ctrl.Read(rCtx, ref)
+			rCancel()
+			if !isMissingConversationOutput(screen) {
+				return
+			}
+			s.setTerminal(agentID, "")
+			offCtx, offCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _ = s.store.UpdateAgentFields(offCtx, agentID, func(ag *store.Agent) {
+				if ag.Status == "online" || ag.Status == "stuck" {
+					ag.Status = "offline"
+				}
+			})
+			offCancel()
+
+			s.log.Info("launch.conversation_missing", "agent", agentID, "name", agentName, "old_conversation_id", resumeID, "terminal", ref)
+
+			refKey := "missing_conv:" + agentID + ":" + resumeID
+			alreadyOpen := false
+			if openItems, lErr := s.store.ListInbox("open"); lErr == nil {
+				for _, it := range openItems {
+					if it.RefID == refKey {
+						alreadyOpen = true
+						break
+					}
+				}
+			}
+			if !alreadyOpen {
+				cCtx, cCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_, _ = s.store.CreateInboxItem(cCtx, store.InboxItem{
+					Kind:    "resume_missing",
+					AgentID: agentID,
+					Space:   space,
+					RefID:   refKey,
+					Title:   fmt.Sprintf("%s's saved conversation wasn't found", agentName),
+					Body:    fmt.Sprintf("%s (%s) exited because its saved conversation ID (%s) was not found.\n\nNothing was erased or started fresh automatically. Choose \"Start fresh\" to launch %s with a new conversation, or \"Dismiss\" to leave it offline.", agentName, agentID, resumeID, agentName),
+					Options: []string{"Start fresh", "Dismiss"},
+				})
+				cCancel()
+			}
+			return
+		}
+	}
 }
 
 func (s *Server) handleStartAgent(w http.ResponseWriter, r *http.Request) {
