@@ -144,3 +144,67 @@ ALTER TABLE nonexistent_table_xyz ADD COLUMN boom INTEGER;
 		t.Fatalf("first ALTER should have rolled back and be cleanly re-applicable, got: %v", err)
 	}
 }
+
+func TestStoreDBMinReaderGuard(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := dir + "/crewbell.db"
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("initial open: %v", err)
+	}
+	s.Close()
+
+	ver, minR, err := ReadDBSchemaInfo(dbPath)
+	if err != nil {
+		t.Fatalf("ReadDBSchemaInfo: %v", err)
+	}
+	if ver != CurrentSchemaVersion || minR != 11 {
+		t.Fatalf("expected (ver=%d, minReader=11), got (%d, %d)", CurrentSchemaVersion, ver, minR)
+	}
+
+	// 1. Raising db_min_reader_version to 99 must cause Open to refuse with a clear error.
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.SetConfig(context.Background(), MinReaderConfigKey, "99"); err != nil {
+		t.Fatal(err)
+	}
+	s2.Close()
+
+	if _, err := Open(dbPath); err == nil {
+		t.Fatalf("expected Open to refuse database with min_reader=99")
+	}
+
+	// 2. Setting user_version=99 with min_reader=11 (additive compatible) must succeed.
+	sRaw, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sRaw.Close()
+	// Reset min_reader to 11 directly via sqlite and bump user_version=99.
+	rawDB, err := Open(dir + "/compat.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = rawDB.db.Exec(`PRAGMA user_version = 99`)
+	rawDB.Close()
+	if compatOpen, err := Open(dir + "/compat.db"); err != nil {
+		t.Fatalf("expected additive-compatible v99 DB (min_reader=11) to open cleanly, got: %v", err)
+	} else {
+		compatOpen.Close()
+	}
+
+	// 3. Setting user_version=99 with NO min_reader marker must be refused.
+	rawDB2, err := Open(dir + "/unmarked.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = rawDB2.db.Exec(`DELETE FROM kv_config WHERE key = ?`, MinReaderConfigKey)
+	_, _ = rawDB2.db.Exec(`PRAGMA user_version = 99`)
+	rawDB2.Close()
+	if _, err := Open(dir + "/unmarked.db"); err == nil {
+		t.Fatalf("expected Open to refuse v99 DB with no min_reader compatibility marker")
+	}
+}

@@ -329,3 +329,14 @@ ALTER TABLE schedules ADD COLUMN enabled_at INTEGER NOT NULL DEFAULT 0;
 const schemaV13 = `
 ALTER TABLE schedules ADD COLUMN max_late_minutes INTEGER NOT NULL DEFAULT 0;
 `
+
+// CurrentSchemaVersion is the highest SQLite schema version this build understands.
+const CurrentSchemaVersion = 14
+
+// MinReaderConfigKey stores the oldest schema version permitted to open this database.
+// Additive migrations leave it unchanged; breaking migrations raise it in their transaction.
+const MinReaderConfigKey = "db_min_reader_version"
+
+const schemaV14 = `
+INSERT OR IGNORE INTO kv_config(key, value) VALUES('db_min_reader_version', '11');
+`

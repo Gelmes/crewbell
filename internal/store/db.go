@@ -79,6 +79,17 @@ func (s *Store) migrate() error {
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
 		return err
 	}
+	// Check db_min_reader_version before touching the database so an older build
+	// refuses cleanly when a newer breaking migration has raised the minimum reader.
+	if v > 0 {
+		minReader := readMinReaderFromDB(s.db)
+		if minReader > CurrentSchemaVersion {
+			return fmt.Errorf("database requires Crewbell schema >= v%d (this build supports up to v%d); upgrade Crewbell or restore a pre-migration backup", minReader, CurrentSchemaVersion)
+		}
+		if v > CurrentSchemaVersion && minReader == 0 {
+			return fmt.Errorf("database schema is v%d with no compatibility marker (this build supports up to v%d); upgrade Crewbell or restore a pre-migration backup", v, CurrentSchemaVersion)
+		}
+	}
 	migrations := []struct {
 		ver int
 		sql string
@@ -96,6 +107,7 @@ func (s *Store) migrate() error {
 		{11, schemaV11},
 		{12, schemaV12},
 		{13, schemaV13},
+		{14, schemaV14},
 	}
 	for _, m := range migrations {
 		if v >= m.ver {
@@ -127,6 +139,34 @@ func applyMigrationTx(db *sql.DB, ver int, ddl string) error {
 		return fmt.Errorf("commit migration v%d: %w", ver, err)
 	}
 	return nil
+}
+
+func readMinReaderFromDB(db *sql.DB) int {
+	var raw string
+	if err := db.QueryRow(`SELECT value FROM kv_config WHERE key = ?`, MinReaderConfigKey).Scan(&raw); err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// ReadDBSchemaInfo inspects PRAGMA user_version and db_min_reader_version strictly read-only
+// without running migrations or modifying the database file.
+func ReadDBSchemaInfo(dbPath string) (userVersion, minReader int, err error) {
+	dsn := "file:" + filepath.ToSlash(dbPath) + "?mode=ro&_pragma=busy_timeout(2000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer db.Close()
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&userVersion); err != nil {
+		return 0, 0, err
+	}
+	minReader = readMinReaderFromDB(db)
+	return userVersion, minReader, nil
 }
 
 // WriteTx executes fn inside a serialized, atomic SQLite transaction.
