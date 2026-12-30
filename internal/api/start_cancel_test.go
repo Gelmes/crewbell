@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -693,6 +694,122 @@ func TestAgyMissingConversationDBBlocksStartAndPostsCard(t *testing.T) {
 	}
 	if len(rec.Launched) != 1 || rec.Launched[0].ResumeID != "" {
 		t.Fatalf("expected 1 fresh launch, got %+v", rec.Launched)
+	}
+}
+
+type agyDeliverController struct {
+	mu       sync.Mutex
+	launches []launcher.Spec
+	sent     []string
+}
+
+var _ launcher.Controller = (*agyDeliverController)(nil)
+
+func (c *agyDeliverController) Name() string    { return "fake-agy-ctrl" }
+func (c *agyDeliverController) Available() bool { return true }
+func (c *agyDeliverController) Launch(_ context.Context, sp launcher.Spec) (launcher.Handle, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.launches = append(c.launches, sp)
+	return launcher.Handle{Backend: "fake-agy-ctrl", TerminalRef: "t-agy-fresh"}, nil
+}
+func (c *agyDeliverController) Send(_ context.Context, _, text string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sent = append(c.sent, text)
+	return nil
+}
+func (c *agyDeliverController) Read(_ context.Context, _ string) (string, error) { return "", nil }
+func (c *agyDeliverController) Keys(_ context.Context, _ string, _ ...string) error { return nil }
+func (c *agyDeliverController) Stop(_ context.Context, _ string) error         { return nil }
+func (c *agyDeliverController) Inspect(_ context.Context, _ string) (launcher.TerminalInfo, error) {
+	return launcher.TerminalInfo{State: "live", Status: "idle"}, nil
+}
+
+func TestAgyWaitingMessageDeliveredAfterStartFresh(t *testing.T) {
+	convDir := t.TempDir()
+	t.Setenv("CREWBELL_AGY_CONVERSATIONS_DIR", convDir)
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	srv.SetWakeTiming(2*time.Second, 15*time.Millisecond)
+	ctrl := &agyDeliverController{}
+	srv.SetLauncher(ctrl, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName:      "Linc-Fresh",
+		Space:              "projects",
+		CLIKind:            "agy",
+		Status:             "sleeping",
+		LastConversationID: "agy-missing-for-msg",
+	})
+	sender, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Ken", Space: "projects", Status: "online",
+	})
+
+	// 1. Send a message to sleeping agy -> pre-check blocks start and posts resume_missing card.
+	msgReq := httptest.NewRequest("POST", "http://127.0.0.1:7901/v1/messages", bytes.NewBufferString(`{"from_agent_id":"`+sender.ID+`","from_name":"Ken","to_kind":"agent","to_ref":"`+ag.ID+`","text":"Please handle after fresh start"}`))
+	msgReq.Host = "127.0.0.1:7901"
+	msgReq.Header.Set("Content-Type", "application/json")
+	msgReq.Header.Set("X-Crewbell-Key", srv.HubKey())
+	rrMsg := httptest.NewRecorder()
+	srv.ServeHTTP(rrMsg, msgReq)
+	if rrMsg.Code != 201 {
+		t.Fatalf("send message failed: %d %s", rrMsg.Code, rrMsg.Body.String())
+	}
+
+	var card store.InboxItem
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		items, _ := st.ListInbox("open")
+		for _, it := range items {
+			if it.Kind == "resume_missing" && it.AgentID == ag.ID {
+				card = it
+				break
+			}
+		}
+		if card.ID != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if card.ID == "" {
+		t.Fatalf("expected resume_missing card after message to agy with missing .db")
+	}
+
+	// 2. Click "Start fresh" -> agy launches fresh AND receives the waiting message!
+	resReq := httptest.NewRequest("POST", "http://127.0.0.1:7901/v1/inbox/"+card.ID+"/resolve", bytes.NewBufferString(`{"resolution":"Start fresh"}`))
+	resReq.Host = "127.0.0.1:7901"
+	resReq.Header.Set("Content-Type", "application/json")
+	resReq.Header.Set("X-Crewbell-Key", srv.HubKey())
+	rrRes := httptest.NewRecorder()
+	srv.ServeHTTP(rrRes, resReq)
+	if rrRes.Code != 200 {
+		t.Fatalf("resolve Start fresh failed: %d %s", rrRes.Code, rrRes.Body.String())
+	}
+
+	gotMsg := false
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ctrl.mu.Lock()
+		for _, s := range ctrl.sent {
+			if strings.Contains(s, "Please handle after fresh start") {
+				gotMsg = true
+			}
+		}
+		ctrl.mu.Unlock()
+		if gotMsg {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !gotMsg {
+		t.Fatalf("waiting message was NOT delivered to agy after Start fresh! sent=%+v", ctrl.sent)
 	}
 }
 

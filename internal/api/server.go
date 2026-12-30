@@ -587,6 +587,7 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, startErr.Error())
 			return
 		}
+		go s.deliverQueuedAfterFreshStart(resolved.AgentID)
 	}
 	extra, launchErr := s.maybeLaunchApprovedSpawn(r.Context(), resolved)
 	if launchErr != nil {

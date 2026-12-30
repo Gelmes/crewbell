@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -752,11 +753,37 @@ func (s *Server) postMissingConversationCard(agentID, agentName, space, resumeID
 	})
 }
 
+var (
+	missingConvClaudeRe = regexp.MustCompile(`(?i)^(error:\s*)?no conversation found with session id\b`)
+	missingConvAgyRe    = regexp.MustCompile(`(?i)^(warning|error):\s*conversation\s+"[^"]+"\s+not found\b`)
+	missingConvPlainRe  = regexp.MustCompile(`(?i)^conversation not found\b`)
+)
+
 func isMissingConversationOutput(screen string) bool {
-	low := strings.ToLower(screen)
-	return strings.Contains(low, "no conversation found with session id") ||
-		strings.Contains(low, "conversation not found") ||
-		(strings.Contains(low, `conversation "`) && strings.Contains(low, `" not found`))
+	for _, rawLine := range strings.Split(screen, "\n") {
+		line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
+		if line == "" {
+			continue
+		}
+		if missingConvClaudeRe.MatchString(line) || missingConvAgyRe.MatchString(line) || missingConvPlainRe.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+// deliverQueuedAfterFreshStart delivers any messages that were waiting for agentID
+// before a missing-conversation "Start fresh" launch (e.g. agy sitting idle with queued mail).
+func (s *Server) deliverQueuedAfterFreshStart(agentID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	msgs, err := s.broker.PullDue(ctx, agentID)
+	cancel()
+	if err != nil || len(msgs) == 0 {
+		return
+	}
+	for _, m := range msgs {
+		s.deliverOrRecover(agentID, m)
+	}
 }
 
 // watchResumeLaunch watches a freshly launched resume terminal briefly to detect if the CLI
