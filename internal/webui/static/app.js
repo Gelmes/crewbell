@@ -182,7 +182,12 @@ async function api(method, path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -680,16 +685,75 @@ function setCardLocked(card, locked, activeBtn) {
 
 function showCardError(card, msg, onRetry) {
   if (!card) return;
-  const prev = card.querySelector('.card-error');
+  const prev = card.querySelector('.card-error, .card-closed-notice');
   if (prev) prev.remove();
   const box = document.createElement('div');
   box.className = 'card-error';
-  box.innerHTML = `<span>${esc(msg)}</span><button class="btn" type="button">Retry</button>`;
-  const btn = box.querySelector('button');
-  btn.addEventListener('click', () => {
+  box.innerHTML = `<span>${esc(msg)}</span><span class="card-error-actions"><button class="btn" type="button" data-err-retry>Retry</button><button class="btn subtle" type="button" data-err-dismiss>Dismiss</button></span>`;
+  box.querySelector('[data-err-retry]').addEventListener('click', () => {
     box.remove();
     if (onRetry) onRetry();
   });
+  box.querySelector('[data-err-dismiss]').addEventListener('click', () => {
+    box.remove();
+  });
+  card.appendChild(box);
+}
+
+function formatAlreadyClosedText(resolution) {
+  const r = String(resolution || '').trim();
+  if (!r) return 'Already closed.';
+  if (/^closed by\s+/i.test(r)) {
+    return 'Already ' + r;
+  }
+  return `Already closed: ${r}`;
+}
+
+function showCardAlreadyClosed(card, id, resolution, typedFallback) {
+  if (!card) return;
+  const prev = card.querySelector('.card-error, .card-closed-notice');
+  if (prev) prev.remove();
+  const ta = card.querySelector('.inbox-draft');
+  const draftText = String((ta && ta.value) || inboxDrafts[id] || typedFallback || '').trim();
+  const agentId = (card.dataset && card.dataset.agentId) || '';
+  const agentName = (card.dataset && card.dataset.agentName) || agentId;
+
+  const box = document.createElement('div');
+  box.className = 'card-closed-notice';
+  const sendAnywayBtn = (draftText && agentId && agentId !== 'user')
+    ? `<button class="btn primary" type="button" data-closed-send>Send to ${esc(agentName)} anyway</button>`
+    : '';
+  box.innerHTML = `<span>${esc(formatAlreadyClosedText(resolution))}</span><span class="card-error-actions">${sendAnywayBtn}<button class="btn" type="button" data-closed-dismiss>Dismiss</button></span>`;
+
+  const dismissCard = () => {
+    delete inboxDrafts[id];
+    lastOpenInboxItems = lastOpenInboxItems.filter((x) => x.id !== id);
+    updateInboxBadge(lastOpenInboxItems.length);
+    animateCardExit(card, () => refreshInboxOnly());
+  };
+  box.querySelector('[data-closed-dismiss]').addEventListener('click', dismissCard);
+
+  const sendBtn = box.querySelector('[data-closed-send]');
+  if (sendBtn) {
+    sendBtn.addEventListener('click', async () => {
+      const textNow = String((ta && ta.value) || draftText || '').trim();
+      if (!textNow) { dismissCard(); return; }
+      sendBtn.disabled = true;
+      try {
+        await api('POST', '/v1/messages', {
+          to_kind: 'agent',
+          to_ref: agentId,
+          text: textNow,
+          wake: true,
+        });
+        showToast(`Sent to ${agentName}`);
+        dismissCard();
+      } catch (err) {
+        sendBtn.disabled = false;
+        showToast(`Couldn't send: ${err.message}`);
+      }
+    });
+  }
   card.appendChild(box);
 }
 
@@ -763,6 +827,11 @@ async function resolveInbox(id, resolution, cardEl, btnEl, itemKind, extraNote) 
   } catch (e) {
     resolvingIds.delete(id);
     setCardLocked(card, false, btnEl);
+    if (e && e.status === 409 && e.data && e.data.already_closed) {
+      const typedText = isCustomAnswer ? resolution : noteToSend;
+      showCardAlreadyClosed(card, id, e.data.resolution || '', typedText);
+      return;
+    }
     showCardError(card, `Couldn't send: ${e.message}`, () => resolveInbox(id, resolution, card, btnEl, itemKind, extraNote));
     showToast(e.message);
   }
@@ -821,8 +890,27 @@ function renderInbox(items, isBackground = false) {
     return;
   }
   const root = $('inboxList');
-  // Never wipe cards while user is typing in an Ask box, mid-resolve, or viewing an inline retry error.
-  if (isBackground && root && (root.contains(document.activeElement) || resolvingIds.size > 0 || root.querySelector('.card-error'))) return;
+  // Never wipe a card while the owner is typing in it, mid-resolve, or viewing an inline notice.
+  // Instead, reconcile cards closed elsewhere: remove untouched closed cards immediately, and
+  // show "Already closed" on any card the owner is actively typing in without losing their text.
+  if (isBackground && root && (root.contains(document.activeElement) || resolvingIds.size > 0 || root.querySelector('.card-error, .card-closed-notice'))) {
+    const openIds = new Set(visibleItems.map((x) => x.id));
+    root.querySelectorAll('article.card[data-inbox-id]').forEach((card) => {
+      const cid = card.dataset.inboxId;
+      if (!cid || openIds.has(cid) || resolvingIds.has(cid)) return;
+      const ta = card.querySelector('.inbox-draft');
+      const hasDraft = Boolean((ta && ta.value.trim()) || (inboxDrafts[cid] && String(inboxDrafts[cid]).trim()));
+      const isFocused = Boolean(ta && document.activeElement === ta);
+      if (hasDraft || isFocused) {
+        if (!card.querySelector('.card-closed-notice')) {
+          showCardAlreadyClosed(card, cid, 'closed elsewhere');
+        }
+      } else {
+        card.remove();
+      }
+    });
+    return;
+  }
   if (!visibleItems.length) {
     root.innerHTML = '<div class="empty">Inbox clear — nothing waiting on you.</div>';
     return;
@@ -876,7 +964,7 @@ function renderInbox(items, isBackground = false) {
       : '';
     const timeEl = timeBadgeHTML(it.created_at);
     const { title: displayTitle, body: displayBody } = dedupeTitleAndBody(it.title, it.body);
-    return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}" data-inbox-id="${esc(it.id)}">
+    return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}" data-inbox-id="${esc(it.id)}" data-agent-id="${esc(it.agent_id || '')}" data-agent-name="${esc(who || '')}">
       <div class="card-top">
         <div class="meta">
           ${cardAvatar}
@@ -1648,8 +1736,26 @@ window.CrewbellAvatar = { html: avatarHTML, resolveUrl: resolveAvatarUrl };
 window.CrewbellTime = { short: formatShortTime, full: formatFullTime, badge: timeBadgeHTML };
 window.CrewbellSchedules = { linkify: linkifyScheduleIds, open: openScheduleById };
 window.CrewbellText = { dedupeTitleAndBody: dedupeTitleAndBody };
+let inboxEventsES = null;
+let inboxEventsDebounce = null;
+function initInboxEventStream() {
+  if (typeof EventSource === 'undefined' || inboxEventsES) return;
+  try {
+    const es = new EventSource('/v1/client/events');
+    inboxEventsES = es;
+    es.addEventListener('inbox', () => {
+      clearTimeout(inboxEventsDebounce);
+      inboxEventsDebounce = setTimeout(() => refreshInboxOnly(), 150);
+    });
+    es.onerror = () => {
+      // EventSource reconnects automatically; polling also continues as fallback.
+    };
+  } catch { /* ignore if unavailable */ }
+}
+
 applyTheme(localStorage.getItem('crewbell-theme') || 'light');
 initNav();
 if (window.CrewbellDevices) window.CrewbellDevices.initDevicesUI();
 refreshAll(false);
+initInboxEventStream();
 setInterval(() => refreshAll(true), 10000);

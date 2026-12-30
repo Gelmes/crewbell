@@ -565,7 +565,16 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"item": curItem, "idempotent": true})
 			return
 		}
-		writeErr(w, http.StatusConflict, "inbox item already resolved")
+		payload := map[string]any{
+			"error":          "inbox item already resolved",
+			"already_closed": true,
+		}
+		if curErr == nil {
+			payload["item"] = curItem
+			payload["status"] = curItem.Status
+			payload["resolution"] = curItem.Resolution
+		}
+		writeJSON(w, http.StatusConflict, payload)
 		return
 	}
 	if err != nil {

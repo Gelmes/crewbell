@@ -560,8 +560,18 @@ func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []stri
 	reason = strings.TrimSpace(reason)
 	var closed []string
 	var userNotices []string
+	var closedInboxItems []store.InboxItem
 	err := b.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		now := time.Now().Unix()
+		closerLabel := "agent"
+		if agentID == "" {
+			closerLabel = "owner"
+		} else {
+			var cname string
+			if err := tx.QueryRow(`SELECT canonical_name FROM agents WHERE id = ?`, agentID).Scan(&cname); err == nil && strings.TrimSpace(cname) != "" {
+				closerLabel = strings.TrimSpace(cname)
+			}
+		}
 		for _, mid := range msgIDs {
 			var fromAgentID, toKind string
 			var inboxDone int
@@ -589,8 +599,22 @@ func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []stri
 					return fmt.Errorf("inbox-safety policy: closing unanswered user item %s requires a non-empty reason", mid)
 				}
 				userNotices = append(userNotices, mid)
-				_, _ = tx.Exec(`UPDATE inbox_items SET status='dismissed', resolution=?, resolved_at=? WHERE ref_id=? AND status='open'`,
-					"closed by agent: "+reason, now, mid)
+				closeRes := fmt.Sprintf("closed by %s: %s", closerLabel, reason)
+				var inboxID string
+				if qErr := tx.QueryRow(`SELECT id FROM inbox_items WHERE ref_id = ? AND status = 'open'`, mid).Scan(&inboxID); qErr == nil && inboxID != "" {
+					_, _ = tx.Exec(`UPDATE inbox_items SET status='dismissed', resolution=?, resolved_at=? WHERE id=? AND status='open'`,
+						closeRes, now, inboxID)
+					var it store.InboxItem
+					var optsRaw string
+					if sErr := tx.QueryRow(`SELECT id, kind, agent_id, space, ref_id, title, body, payload_json, options_json,
+						default_value, default_at, status, resolution, created_at, resolved_at FROM inbox_items WHERE id=?`, inboxID).Scan(
+						&it.ID, &it.Kind, &it.AgentID, &it.Space, &it.RefID, &it.Title, &it.Body,
+						&it.PayloadJSON, &optsRaw, &it.DefaultValue, &it.DefaultAt, &it.Status, &it.Resolution,
+						&it.CreatedAt, &it.ResolvedAt); sErr == nil {
+						_ = json.Unmarshal([]byte(optsRaw), &it.Options)
+						closedInboxItems = append(closedInboxItems, it)
+					}
+				}
 			}
 			if isOwner || isSender {
 				if _, err := tx.Exec(`UPDATE messages SET handled=1, inbox_done=1, close_reason=? WHERE id=?`, reason, mid); err != nil {
@@ -626,6 +650,9 @@ func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []stri
 	})
 	if err != nil {
 		return nil, err
+	}
+	for _, it := range closedInboxItems {
+		b.store.NotifyInbox(it)
 	}
 	if len(userNotices) > 0 {
 		space := "default"

@@ -416,3 +416,108 @@ func TestInboxApproveWithNoteOnAgentlessCardAndShortPhoneRepliesAndStartFreshNot
 		t.Fatalf("expected note queued for fresh session, got %d deliveries", noteCount)
 	}
 }
+
+func TestCloseThreadNotifiesInboxSubscribersAndAlreadyClosedReturnsDetails(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	ownerKey := srv.HubKey()
+	ctx := context.Background()
+
+	ctrl := &fakeControllerBackend{ready: true}
+	srv.SetLauncher(ctrl, "http://127.0.0.1:7901")
+	ag, _ := st.CreateAgent(ctx, store.Agent{
+		CanonicalName: "Lead-Worker", Space: "work", CLIKind: "claude", RunStyle: "workday", Status: "sleeping",
+	})
+	if _, err := srv.StartAgent(ctx, ag.ID, false, true); err != nil {
+		t.Fatal(err)
+	}
+	tok := ctrl.launched[0].Token
+
+	// Subscribe to inbox notifications (feeds SSE /v1/client/events).
+	subCh := make(chan store.InboxItem, 16)
+	st.OnInboxChanged(func(it store.InboxItem) {
+		select {
+		case subCh <- it:
+		default:
+		}
+	})
+
+	// Agent sends a question to user -> creates open inbox item.
+	sendReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/messages",
+		bytes.NewBufferString(`{"to_kind":"user","to_ref":"user","text":"Approve deploy?","expects_reply":true,"options":["Yes","No"]}`))
+	sendReq.Host = "127.0.0.1:7901"
+	sendReq.Header.Set("Content-Type", "application/json")
+	sendReq.Header.Set("Authorization", "Bearer "+tok)
+	sendReq.Header.Set("X-Crewbell-PID", "9191")
+	rrSend := httptest.NewRecorder()
+	srv.ServeHTTP(rrSend, sendReq)
+	if rrSend.Code != http.StatusCreated && rrSend.Code != http.StatusOK {
+		t.Fatalf("send question failed: %d %s", rrSend.Code, rrSend.Body.String())
+	}
+	var msgResp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rrSend.Body.Bytes(), &msgResp)
+
+	// Drain initial open-card notification.
+	itOpen := <-subCh
+	if itOpen.Status != "open" {
+		t.Fatalf("expected open inbox notification, got %+v", itOpen)
+	}
+
+	// Agent closes thread via /v1/threads/close -> MUST broadcast dismissed inbox notification with closer's name.
+	closeBody, _ := json.Marshal(map[string]any{"ids": []string{msgResp.ID}, "reason": "answered in terminal"})
+	closeReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/threads/close", bytes.NewReader(closeBody))
+	closeReq.Host = "127.0.0.1:7901"
+	closeReq.Header.Set("Content-Type", "application/json")
+	closeReq.Header.Set("Authorization", "Bearer "+tok)
+	closeReq.Header.Set("X-Crewbell-PID", "9191")
+	rrClose := httptest.NewRecorder()
+	srv.ServeHTTP(rrClose, closeReq)
+	if rrClose.Code != http.StatusOK {
+		t.Fatalf("close_thread failed: %d %s", rrClose.Code, rrClose.Body.String())
+	}
+
+	// Expect dismissed notification on subCh (order with audited FYI notice may vary, check first 2 events).
+	var gotDismissed *store.InboxItem
+	for i := 0; i < 2; i++ {
+		ev := <-subCh
+		if ev.ID == itOpen.ID && ev.Status == "dismissed" {
+			evCopy := ev
+			gotDismissed = &evCopy
+			break
+		}
+	}
+	if gotDismissed == nil {
+		t.Fatalf("expected dismissed inbox notification for %s after close_thread", itOpen.ID)
+	}
+	if gotDismissed.Resolution != "closed by Lead-Worker: answered in terminal" {
+		t.Fatalf("unexpected close resolution: %q", gotDismissed.Resolution)
+	}
+
+	// Stale page pressing "Yes" on BOTH web and phone routes gets 409 with already_closed=true and resolution details.
+	for _, path := range []string{"/v1/inbox/" + itOpen.ID + "/resolve", "/v1/client/inbox/" + itOpen.ID + "/resolve"} {
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901"+path, bytes.NewBufferString(`{"resolution":"Yes"}`))
+		r.Host = "127.0.0.1:7901"
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Crewbell-Key", ownerKey)
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, r)
+		if rr.Code != http.StatusConflict {
+			t.Fatalf("%s expected 409 Conflict, got %d %s", path, rr.Code, rr.Body.String())
+		}
+		var conflict map[string]any
+		_ = json.Unmarshal(rr.Body.Bytes(), &conflict)
+		if conflict["already_closed"] != true {
+			t.Fatalf("%s expected already_closed=true, got %+v", path, conflict)
+		}
+		if resStr, _ := conflict["resolution"].(string); resStr != "closed by Lead-Worker: answered in terminal" {
+			t.Fatalf("%s expected resolution details, got %q", path, resStr)
+		}
+	}
+}

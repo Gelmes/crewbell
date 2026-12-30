@@ -670,7 +670,16 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 			writeJSON(w, http.StatusOK, map[string]any{"item": formatClientInboxItem(existing), "idempotent": true})
 			return
 		}
-		writeErr(w, http.StatusConflict, "inbox item already resolved")
+		payload := map[string]any{
+			"error":          "inbox item already resolved",
+			"already_closed": true,
+		}
+		if existErr == nil {
+			payload["item"] = formatClientInboxItem(existing)
+			payload["status"] = existing.Status
+			payload["resolution"] = existing.Resolution
+		}
+		writeJSON(w, http.StatusConflict, payload)
 		return
 	}
 	if err != nil {
