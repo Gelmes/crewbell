@@ -57,7 +57,7 @@ async function post(path, body) {
 }
 
 function unreachableNotice(errMsg) {
-  const msg = `[Crewbell] Hub unreachable at ${baseURL} (${errMsg || 'connection failed'}). Peer messages and Inbox are offline until the hub is restarted (crewbell open).`;
+  const msg = `[Crewbell] Hub unreachable at ${baseURL} (${errMsg || 'connection failed'}). Peer messages and Inbox are offline until the hub is restarted (crewbell web).`;
   process.stderr.write(msg + '\n');
   return msg;
 }
