@@ -566,34 +566,35 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 }
 
 // verifyTerminalForAdoption checks that an existing terminal discovered via FindByName
-// is live, runs this agent's program in its folder, and belongs to this agent (by label,
-// CREWBELL_AGENT env arg, or saved conversation ID). Returns "" if safe to adopt, or a reason.
+// is live, belongs to this agent (by crewbell.agent label or CREWBELL_AGENT env arg,
+// refusing on any mismatch), runs in this agent's folder, and executes this agent's CLI
+// as the program right after the last "--" (or argv[0]). Returns "" if safe to adopt, or a reason.
 func verifyTerminalForAdoption(a store.Agent, info launcher.TerminalInfo) string {
 	if !strings.EqualFold(strings.TrimSpace(info.State), "live") {
 		return fmt.Sprintf("terminal state is %q, not live", info.State)
 	}
 
-	// 1. Verify ownership: label crewbell.agent == a.ID, or CREWBELL_AGENT=<a.ID>, or conversation ID in argv.
+	// 1. Verify ownership strictly: require crewbell.agent label or CREWBELL_AGENT=<a.ID>,
+	// and refuse on ANY mismatch (never accept a hand-run CLI with only a conversation ID).
 	belongs := false
 	if lbl := strings.TrimSpace(info.Labels["crewbell.agent"]); lbl != "" {
 		if !strings.EqualFold(lbl, a.ID) {
-			return fmt.Sprintf("terminal belongs to agent %s, not %s", lbl, a.ID)
+			return fmt.Sprintf("terminal label crewbell.agent=%s does not match %s", lbl, a.ID)
 		}
 		belongs = true
 	}
-	wantEnv := "CREWBELL_AGENT=" + a.ID
-	conv := strings.TrimSpace(a.LastConversationID)
-	convStripped := strings.TrimPrefix(conv, "agy-")
 	for _, arg := range info.Argv {
-		if strings.EqualFold(strings.TrimSpace(arg), wantEnv) {
-			belongs = true
-		}
-		if conv != "" && (arg == conv || (convStripped != "" && arg == convStripped)) {
+		trimmed := strings.TrimSpace(arg)
+		if len(trimmed) >= len("CREWBELL_AGENT=") && strings.EqualFold(trimmed[:len("CREWBELL_AGENT=")], "CREWBELL_AGENT=") {
+			val := strings.TrimSpace(trimmed[len("CREWBELL_AGENT="):])
+			if !strings.EqualFold(val, a.ID) {
+				return fmt.Sprintf("terminal env CREWBELL_AGENT=%s does not match %s", val, a.ID)
+			}
 			belongs = true
 		}
 	}
 	if !belongs {
-		return "no matching crewbell.agent label, CREWBELL_AGENT env, or conversation ID"
+		return "no matching crewbell.agent label or CREWBELL_AGENT env"
 	}
 
 	// 2. Verify folder matches agent's Cwd (if agent has a Cwd).
@@ -614,21 +615,27 @@ func verifyTerminalForAdoption(a store.Agent, info launcher.TerminalInfo) string
 		}
 	}
 
-	// 3. Verify program matches agent's CLI kind.
+	// 3. Verify program matches agent's CLI kind: inspect the executable right after the last "--"
+	// (the command wrapped by `crewbell exec ... -- <cli>`), or argv[0] if no "--" is present.
 	cliKind := strings.ToLower(strings.TrimSpace(a.CLIKind))
 	if cliKind == "claude" || cliKind == "agy" {
-		matchedCLI := false
-		for _, arg := range info.Argv {
-			base := strings.ToLower(filepath.Base(strings.TrimSpace(arg)))
-			base = strings.TrimSuffix(base, ".exe")
-			base = strings.TrimSuffix(base, ".cmd")
-			if base == cliKind {
-				matchedCLI = true
-				break
+		prog := ""
+		lastDashDash := -1
+		for i, arg := range info.Argv {
+			if strings.TrimSpace(arg) == "--" {
+				lastDashDash = i
 			}
 		}
-		if !matchedCLI {
-			return fmt.Sprintf("terminal argv does not run %s", cliKind)
+		if lastDashDash >= 0 && lastDashDash+1 < len(info.Argv) {
+			prog = info.Argv[lastDashDash+1]
+		} else if lastDashDash < 0 && len(info.Argv) > 0 {
+			prog = info.Argv[0]
+		}
+		base := strings.ToLower(filepath.Base(strings.TrimSpace(prog)))
+		base = strings.TrimSuffix(base, ".exe")
+		base = strings.TrimSuffix(base, ".cmd")
+		if base != cliKind {
+			return fmt.Sprintf("terminal program %q does not match %s", prog, cliKind)
 		}
 	}
 	return ""

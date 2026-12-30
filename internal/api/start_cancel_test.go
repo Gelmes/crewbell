@@ -270,6 +270,28 @@ func TestStartAgentSurvivesCallerCancelAndAdoptsNameTakenWithoutLosingConversati
 					Argv:   []string{"powershell.exe"},
 				},
 			},
+			{
+				name: "hand_run_claude_with_matching_conv_but_no_crewbell_ownership",
+				info: launcher.TerminalInfo{
+					State: "live", Cwd: `C:\Projects\Roger`,
+					Argv: []string{"claude.exe", "--resume", "conv-keep-safe"},
+				},
+			},
+			{
+				name: "mismatched_CREWBELL_AGENT_env_even_with_matching_conv",
+				info: launcher.TerminalInfo{
+					State: "live", Cwd: `C:\Projects\Roger`,
+					Argv: []string{"crewbell.exe", "exec", "CREWBELL_AGENT=a99", "--", "claude.exe", "--resume", "conv-keep-safe"},
+				},
+			},
+			{
+				name: "shell_with_argument_ending_in_claude",
+				info: launcher.TerminalInfo{
+					State: "live", Cwd: `C:\Projects\Roger`,
+					Labels: map[string]string{"crewbell.agent": "a1"},
+					Argv:   []string{"powershell.exe", "-NoExit", "-Command", `cd C:\tools\claude`},
+				},
+			},
 		}
 		for _, tc := range badCases {
 			t.Run(tc.name, func(t *testing.T) {
