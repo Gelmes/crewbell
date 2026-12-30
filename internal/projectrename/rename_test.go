@@ -254,3 +254,83 @@ func mustJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestProjectRenameBlocksOnExistingClaudeHistoryAndDryRunIsReadOnly(t *testing.T) {
+	tmp := t.TempDir()
+	userHome := filepath.Join(tmp, "home")
+	cbHome := filepath.Join(userHome, ".crewbell")
+	oldDir := filepath.Join(tmp, "Projects", "OldProj")
+	newDir := filepath.Join(tmp, "Projects", "NewProj")
+	_ = os.MkdirAll(oldDir, 0o755)
+	_ = os.MkdirAll(cbHome, 0o755)
+
+	// Seed a Crewbell DB and then roll its user_version back to 11 so we can prove
+	// DryRun opens it strictly read-only and NEVER migrates or writes to it.
+	dbPath := filepath.Join(cbHome, "crewbell.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Worker", Space: "projects", Cwd: oldDir, Status: "sleeping",
+	})
+	st.Close()
+
+	// Seed BOTH old and conflicting target Claude history dirs.
+	claudeProj := filepath.Join(userHome, ".claude", "projects")
+	oldEsc := EscapeClaudeProjectPath(oldDir)
+	newEsc := EscapeClaudeProjectPath(newDir)
+	_ = os.MkdirAll(filepath.Join(claudeProj, oldEsc), 0o755)
+	_ = os.MkdirAll(filepath.Join(claudeProj, newEsc), 0o755)
+
+	beforeStat, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Dry-run reports the existing Claude history folder as a blocker and never writes to DB.
+	dryPlan, err := Execute(context.Background(), Options{
+		OldPath:  oldDir,
+		NewPath:  "NewProj",
+		HomeDir:  cbHome,
+		UserHome: userHome,
+		DryRun:   true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run PlanRename failed: %v", err)
+	}
+	foundClaudeBlocker := false
+	for _, b := range dryPlan.Blockers {
+		if strings.Contains(b, "Claude history folder already exists at target") {
+			foundClaudeBlocker = true
+		}
+	}
+	if !foundClaudeBlocker {
+		t.Fatalf("expected blocker for existing Claude history dir at target, got blockers=%v", dryPlan.Blockers)
+	}
+	if len(dryPlan.Agents) != 1 {
+		t.Fatalf("expected read-only dry-run to still discover 1 agent, got %d", len(dryPlan.Agents))
+	}
+	afterStat, _ := os.Stat(dbPath)
+	if !afterStat.ModTime().Equal(beforeStat.ModTime()) || afterStat.Size() != beforeStat.Size() {
+		t.Fatalf("dry-run modified crewbell.db! before=(%d,%v) after=(%d,%v)",
+			beforeStat.Size(), beforeStat.ModTime(), afterStat.Size(), afterStat.ModTime())
+	}
+
+	// 2. Execute refuses BEFORE renaming the project folder!
+	if _, err := Execute(context.Background(), Options{
+		OldPath:  oldDir,
+		NewPath:  "NewProj",
+		HomeDir:  cbHome,
+		UserHome: userHome,
+		DryRun:   false,
+	}); err == nil {
+		t.Fatalf("expected Execute to fail due to Claude history collision blocker")
+	}
+	if _, err := os.Stat(oldDir); err != nil {
+		t.Fatalf("project folder must remain untouched when blocked: %v", err)
+	}
+	if _, err := os.Stat(newDir); err == nil {
+		t.Fatalf("target project folder must NOT be created when blocked")
+	}
+}

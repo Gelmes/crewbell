@@ -3,6 +3,7 @@ package projectrename
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/crewbell/crewbell/internal/store"
+	_ "modernc.org/sqlite"
 )
 
 // Options configures a project folder rename operation.
@@ -298,49 +300,52 @@ func BuildPlan(opts Options) (*Plan, error) {
 	// 2. Claude Code transcript dirs (~/.claude/projects)
 	if userHome != "" {
 		plan.ClaudeDirs = findClaudeProjectDirs(filepath.Join(userHome, ".claude", "projects"), oldAbs, newAbs)
+		for _, cd := range plan.ClaudeDirs {
+			if samePathCI(cd.OldDir, cd.NewDir) {
+				continue
+			}
+			if _, err := os.Stat(cd.NewDir); err == nil {
+				plan.Blockers = append(plan.Blockers, fmt.Sprintf("Claude history folder already exists at target: %s (would collide with %s)", cd.NewDir, cd.OldDir))
+			}
+		}
 	}
 
-	// 3. Crewbell DB (agents + schedules)
+	// 3. Crewbell DB (agents + schedules) — strictly read-only so dry-run / planning never migrates or writes to crewbell.db.
 	dbPath := filepath.Join(homeDir, "crewbell.db")
 	if _, err := os.Stat(dbPath); err == nil {
-		st, err := store.Open(dbPath)
+		agents, scheds, err := readCrewbellDBReadOnly(dbPath)
 		if err != nil {
 			plan.Warnings = append(plan.Warnings, fmt.Sprintf("could not open Crewbell DB %s: %v", dbPath, err))
 		} else {
-			defer st.Close()
-			if agents, err := st.ListAgents(""); err == nil {
-				for _, a := range agents {
-					if newCwd, ok := rewritePath(a.Cwd, oldAbs, newAbs); ok {
-						plan.Agents = append(plan.Agents, AgentCwdChange{
-							AgentID: a.ID, Name: a.CanonicalName, OldCwd: a.Cwd, NewCwd: newCwd,
-						})
-						if a.Status == "online" {
-							plan.Blockers = append(plan.Blockers, fmt.Sprintf("Crewbell agent %s (%s) is still online in %s — sleep it first", a.CanonicalName, a.ID, a.Cwd))
-						}
+			for _, a := range agents {
+				if newCwd, ok := rewritePath(a.Cwd, oldAbs, newAbs); ok {
+					plan.Agents = append(plan.Agents, AgentCwdChange{
+						AgentID: a.ID, Name: a.CanonicalName, OldCwd: a.Cwd, NewCwd: newCwd,
+					})
+					if a.Status == "online" {
+						plan.Blockers = append(plan.Blockers, fmt.Sprintf("Crewbell agent %s (%s) is still online in %s — sleep it first", a.CanonicalName, a.ID, a.Cwd))
 					}
 				}
 			}
-			if scheds, err := st.ListSchedules(""); err == nil {
-				for _, sc := range scheds {
-					var ch SchedulePathChange
-					anyChange := false
-					if nv, ok := rewritePath(sc.Cwd, oldAbs, newAbs); ok {
-						ch.OldCwd, ch.NewCwd, anyChange = sc.Cwd, nv, true
-					}
-					if nv, ok := rewritePath(sc.PromptFile, oldAbs, newAbs); ok {
-						ch.OldPromptFile, ch.NewPromptFile, anyChange = sc.PromptFile, nv, true
-					}
-					if nv, ok := replacePathInText(sc.GateCmd, oldAbs, newAbs); ok {
-						ch.OldGateCmd, ch.NewGateCmd, anyChange = sc.GateCmd, nv, true
-					}
-					if nv, ok := replacePathInText(sc.Prompt, oldAbs, newAbs); ok {
-						ch.OldPrompt, ch.NewPrompt, anyChange = sc.Prompt, nv, true
-					}
-					if anyChange {
-						ch.ScheduleID = sc.ID
-						ch.TargetName = sc.TargetName
-						plan.Schedules = append(plan.Schedules, ch)
-					}
+			for _, sc := range scheds {
+				var ch SchedulePathChange
+				anyChange := false
+				if nv, ok := rewritePath(sc.Cwd, oldAbs, newAbs); ok {
+					ch.OldCwd, ch.NewCwd, anyChange = sc.Cwd, nv, true
+				}
+				if nv, ok := rewritePath(sc.PromptFile, oldAbs, newAbs); ok {
+					ch.OldPromptFile, ch.NewPromptFile, anyChange = sc.PromptFile, nv, true
+				}
+				if nv, ok := replacePathInText(sc.GateCmd, oldAbs, newAbs); ok {
+					ch.OldGateCmd, ch.NewGateCmd, anyChange = sc.GateCmd, nv, true
+				}
+				if nv, ok := replacePathInText(sc.Prompt, oldAbs, newAbs); ok {
+					ch.OldPrompt, ch.NewPrompt, anyChange = sc.Prompt, nv, true
+				}
+				if anyChange {
+					ch.ScheduleID = sc.ID
+					ch.TargetName = sc.TargetName
+					plan.Schedules = append(plan.Schedules, ch)
 				}
 			}
 		}
@@ -610,6 +615,64 @@ func Undo(ctx context.Context, undoFile string, dryRun bool) (*UndoManifest, err
 		}
 	}
 	return &m, nil
+}
+
+func samePathCI(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+type roAgentRow struct {
+	ID            string
+	CanonicalName string
+	Cwd           string
+	Status        string
+}
+
+type roScheduleRow struct {
+	ID         string
+	TargetName string
+	Cwd        string
+	PromptFile string
+	GateCmd    string
+	Prompt     string
+}
+
+// readCrewbellDBReadOnly opens crewbell.db in SQLite read-only mode so planning/dry-run
+// never triggers schema migrations or writes to the database file.
+func readCrewbellDBReadOnly(dbPath string) ([]roAgentRow, []roScheduleRow, error) {
+	dsn := "file:" + filepath.ToSlash(dbPath) + "?mode=ro&_pragma=busy_timeout(2000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer db.Close()
+
+	var agents []roAgentRow
+	if rows, err := db.Query(`SELECT id, canonical_name, cwd, status FROM agents WHERE retired_at = 0 ORDER BY space, canonical_name, id`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var a roAgentRow
+			if err := rows.Scan(&a.ID, &a.CanonicalName, &a.Cwd, &a.Status); err == nil {
+				agents = append(agents, a)
+			}
+		}
+	}
+
+	var scheds []roScheduleRow
+	if rows, err := db.Query(`SELECT id, target_name, cwd, prompt_file, gate_cmd, prompt FROM schedules ORDER BY created_at, id`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var sc roScheduleRow
+			if err := rows.Scan(&sc.ID, &sc.TargetName, &sc.Cwd, &sc.PromptFile, &sc.GateCmd, &sc.Prompt); err == nil {
+				scheds = append(scheds, sc)
+			}
+		}
+	}
+	return agents, scheds, nil
 }
 
 func findClaudeProjectDirs(claudeProjectsDir, oldAbs, newAbs string) []ClaudeDirRename {
