@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/crewbell/crewbell/internal/api"
 	"github.com/crewbell/crewbell/internal/events"
@@ -464,8 +465,19 @@ func TestCloseThreadNotifiesInboxSubscribersAndAlreadyClosedReturnsDetails(t *te
 	}
 	_ = json.Unmarshal(rrSend.Body.Bytes(), &msgResp)
 
+	recvEvent := func(label string) store.InboxItem {
+		t.Helper()
+		select {
+		case ev := <-subCh:
+			return ev
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s inbox notification", label)
+			return store.InboxItem{}
+		}
+	}
+
 	// Drain initial open-card notification.
-	itOpen := <-subCh
+	itOpen := recvEvent("open")
 	if itOpen.Status != "open" {
 		t.Fatalf("expected open inbox notification, got %+v", itOpen)
 	}
@@ -486,7 +498,7 @@ func TestCloseThreadNotifiesInboxSubscribersAndAlreadyClosedReturnsDetails(t *te
 	// Expect dismissed notification on subCh (order with audited FYI notice may vary, check first 2 events).
 	var gotDismissed *store.InboxItem
 	for i := 0; i < 2; i++ {
-		ev := <-subCh
+		ev := recvEvent("dismissed")
 		if ev.ID == itOpen.ID && ev.Status == "dismissed" {
 			evCopy := ev
 			gotDismissed = &evCopy

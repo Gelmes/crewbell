@@ -709,6 +709,8 @@ function formatAlreadyClosedText(resolution) {
   return `Already closed: ${r}`;
 }
 
+const closedItemResolutionCache = {}; // inbox_id -> resolution text from SSE
+
 function showCardAlreadyClosed(card, id, resolution, typedFallback) {
   if (!card) return;
   const prev = card.querySelector('.card-error, .card-closed-notice');
@@ -717,16 +719,19 @@ function showCardAlreadyClosed(card, id, resolution, typedFallback) {
   const draftText = String((ta && ta.value) || inboxDrafts[id] || typedFallback || '').trim();
   const agentId = (card.dataset && card.dataset.agentId) || '';
   const agentName = (card.dataset && card.dataset.agentName) || agentId;
+  const cardTitle = (card.dataset && card.dataset.cardTitle) || '';
+  const effectiveRes = resolution || closedItemResolutionCache[id] || '';
 
   const box = document.createElement('div');
   box.className = 'card-closed-notice';
   const sendAnywayBtn = (draftText && agentId && agentId !== 'user')
     ? `<button class="btn primary" type="button" data-closed-send>Send to ${esc(agentName)} anyway</button>`
     : '';
-  box.innerHTML = `<span>${esc(formatAlreadyClosedText(resolution))}</span><span class="card-error-actions">${sendAnywayBtn}<button class="btn" type="button" data-closed-dismiss>Dismiss</button></span>`;
+  box.innerHTML = `<span>${esc(formatAlreadyClosedText(effectiveRes))}</span><span class="card-error-actions">${sendAnywayBtn}<button class="btn" type="button" data-closed-dismiss>Dismiss</button></span>`;
 
   const dismissCard = () => {
     delete inboxDrafts[id];
+    delete closedItemResolutionCache[id];
     lastOpenInboxItems = lastOpenInboxItems.filter((x) => x.id !== id);
     updateInboxBadge(lastOpenInboxItems.length);
     animateCardExit(card, () => refreshInboxOnly());
@@ -739,11 +744,12 @@ function showCardAlreadyClosed(card, id, resolution, typedFallback) {
       const textNow = String((ta && ta.value) || draftText || '').trim();
       if (!textNow) { dismissCard(); return; }
       sendBtn.disabled = true;
+      const msgText = cardTitle ? `Regarding "${cardTitle}" (${id}): ${textNow}` : textNow;
       try {
         await api('POST', '/v1/messages', {
           to_kind: 'agent',
           to_ref: agentId,
-          text: textNow,
+          text: msgText,
           wake: true,
         });
         showToast(`Sent to ${agentName}`);
@@ -793,6 +799,12 @@ async function resolveInbox(id, resolution, cardEl, btnEl, itemKind, extraNote) 
     } catch (e) {
       resolvingIds.delete(id);
       dismissedPendingIds.delete(id);
+      if (e && e.status === 409 && e.data && e.data.already_closed) {
+        delete inboxDrafts[id];
+        showToast(`Already closed (${id})`);
+        refreshInboxOnly();
+        return;
+      }
       if (savedItem) {
         const next = lastOpenInboxItems.slice();
         next.splice(Math.min(savedIndex, next.length), 0, savedItem);
@@ -890,32 +902,53 @@ function renderInbox(items, isBackground = false) {
     return;
   }
   const root = $('inboxList');
-  // Never wipe a card while the owner is typing in it, mid-resolve, or viewing an inline notice.
-  // Instead, reconcile cards closed elsewhere: remove untouched closed cards immediately, and
-  // show "Already closed" on any card the owner is actively typing in without losing their text.
-  if (isBackground && root && (root.contains(document.activeElement) || resolvingIds.size > 0 || root.querySelector('.card-error, .card-closed-notice'))) {
-    const openIds = new Set(visibleItems.map((x) => x.id));
+  const hasAnyDraft = Object.values(inboxDrafts).some((v) => String(v || '').trim().length > 0);
+  // Careful reconciliation when the owner has any draft text, focus inside the inbox,
+  // an in-flight resolve, or an inline error/closed notice: remove untouched closed cards,
+  // keep drafted/focused closed cards with an "Already closed" notice, and insert any new cards.
+  if (isBackground && root && (hasAnyDraft || root.contains(document.activeElement) || resolvingIds.size > 0 || root.querySelector('.card-error, .card-closed-notice'))) {
+    const openById = new Map(visibleItems.map((x) => [x.id, x]));
+    const existingIds = new Set();
     root.querySelectorAll('article.card[data-inbox-id]').forEach((card) => {
       const cid = card.dataset.inboxId;
-      if (!cid || openIds.has(cid) || resolvingIds.has(cid)) return;
+      if (!cid) return;
+      existingIds.add(cid);
+      if (openById.has(cid) || resolvingIds.has(cid)) return;
       const ta = card.querySelector('.inbox-draft');
       const hasDraft = Boolean((ta && ta.value.trim()) || (inboxDrafts[cid] && String(inboxDrafts[cid]).trim()));
       const isFocused = Boolean(ta && document.activeElement === ta);
       if (hasDraft || isFocused) {
         if (!card.querySelector('.card-closed-notice')) {
-          showCardAlreadyClosed(card, cid, 'closed elsewhere');
+          showCardAlreadyClosed(card, cid, closedItemResolutionCache[cid] || 'closed elsewhere');
         }
       } else {
         card.remove();
       }
     });
+    // Insert any newly arrived open cards so new items appear even while a notice/draft is open.
+    const emptyEl = root.querySelector('.empty');
+    for (const it of visibleItems) {
+      if (existingIds.has(it.id)) continue;
+      if (emptyEl) emptyEl.remove();
+      const tmp = document.createElement('div');
+      tmp.innerHTML = renderInboxCardHTML(it);
+      const newCard = tmp.firstElementChild;
+      if (newCard) {
+        root.appendChild(newCard);
+        wireInboxCardEvents(newCard);
+      }
+    }
     return;
   }
   if (!visibleItems.length) {
     root.innerHTML = '<div class="empty">Inbox clear — nothing waiting on you.</div>';
     return;
   }
-  root.innerHTML = visibleItems.map((it) => {
+  root.innerHTML = visibleItems.map(renderInboxCardHTML).join('');
+  wireInboxCardEvents(root);
+}
+
+function renderInboxCardHTML(it) {
     const opts = (it.options || []).map((o) =>
       `<button class="btn primary" data-resolve="${esc(it.id)}" data-val="${esc(o)}" data-kind="${esc(it.kind)}">${esc(o)}</button>`
     ).join('');
@@ -964,7 +997,7 @@ function renderInbox(items, isBackground = false) {
       : '';
     const timeEl = timeBadgeHTML(it.created_at);
     const { title: displayTitle, body: displayBody } = dedupeTitleAndBody(it.title, it.body);
-    return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}" data-inbox-id="${esc(it.id)}" data-agent-id="${esc(it.agent_id || '')}" data-agent-name="${esc(who || '')}">
+    return `<article class="card ${it.kind === 'fyi' ? 'fyi' : ''}" data-inbox-id="${esc(it.id)}" data-agent-id="${esc(it.agent_id || '')}" data-agent-name="${esc(who || '')}" data-card-title="${esc(it.title || '')}">
       <div class="card-top">
         <div class="meta">
           ${cardAvatar}
@@ -987,7 +1020,9 @@ function renderInbox(items, isBackground = false) {
       <div class="card-actions">${opts}${fallback}</div>
       ${composerHTML}
     </article>`;
-  }).join('');
+}
+
+function wireInboxCardEvents(root) {
   root.querySelectorAll('[data-resolve]').forEach((b) => {
     b.addEventListener('click', () => resolveInbox(b.dataset.resolve, b.dataset.val, b.closest('article.card'), b, b.dataset.kind));
   });
@@ -1738,19 +1773,94 @@ window.CrewbellSchedules = { linkify: linkifyScheduleIds, open: openScheduleById
 window.CrewbellText = { dedupeTitleAndBody: dedupeTitleAndBody };
 let inboxEventsES = null;
 let inboxEventsDebounce = null;
-function initInboxEventStream() {
-  if (typeof EventSource === 'undefined' || inboxEventsES) return;
+let inboxSyncChannel = null;
+let inboxLeaderRelease = null;
+let inboxLeaderPending = false;
+
+function scheduleInboxRefresh() {
+  clearTimeout(inboxEventsDebounce);
+  inboxEventsDebounce = setTimeout(() => refreshInboxOnly(), 150);
+}
+
+function closeInboxEventStream() {
+  if (inboxEventsES) {
+    try { inboxEventsES.close(); } catch {}
+    inboxEventsES = null;
+  }
+  if (inboxLeaderRelease) {
+    const rel = inboxLeaderRelease;
+    inboxLeaderRelease = null;
+    try { rel(); } catch {}
+  }
+}
+
+function startSSEAsLeader() {
+  if (typeof EventSource === 'undefined' || inboxEventsES || document.hidden) return;
   try {
     const es = new EventSource('/v1/client/events');
     inboxEventsES = es;
-    es.addEventListener('inbox', () => {
-      clearTimeout(inboxEventsDebounce);
-      inboxEventsDebounce = setTimeout(() => refreshInboxOnly(), 150);
+    es.addEventListener('inbox', (ev) => {
+      try {
+        const d = JSON.parse(ev.data || '{}');
+        const item = (d && d.payload && typeof d.payload === 'object') ? d.payload : d;
+        if (item && item.id && item.status && item.status !== 'open' && item.resolution) {
+          closedItemResolutionCache[item.id] = item.resolution;
+        }
+        if (inboxSyncChannel) inboxSyncChannel.postMessage({ type: 'inbox', item });
+      } catch {}
+      scheduleInboxRefresh();
     });
     es.onerror = () => {
-      // EventSource reconnects automatically; polling also continues as fallback.
+      // EventSource reconnects automatically while leader & visible; polling also continues as fallback.
     };
   } catch { /* ignore if unavailable */ }
+}
+
+function openInboxEventStream() {
+  if (typeof EventSource === 'undefined' || inboxEventsES || inboxLeaderRelease || inboxLeaderPending || document.hidden) return;
+  // Elect a single leader tab per browser origin via Web Locks so even 8+ visible tabs share 1 SSE connection.
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    inboxLeaderPending = true;
+    navigator.locks.request('crewbell-inbox-sse-leader', () => new Promise((resolve) => {
+      inboxLeaderPending = false;
+      if (document.hidden) {
+        resolve();
+        return;
+      }
+      inboxLeaderRelease = resolve;
+      startSSEAsLeader();
+    })).catch(() => { inboxLeaderPending = false; });
+    return;
+  }
+  startSSEAsLeader();
+}
+
+function initInboxEventStream() {
+  if (typeof BroadcastChannel !== 'undefined' && !inboxSyncChannel) {
+    try {
+      inboxSyncChannel = new BroadcastChannel('crewbell-inbox-sync');
+      inboxSyncChannel.onmessage = (ev) => {
+        const msg = ev && ev.data;
+        if (msg && msg.type === 'inbox') {
+          if (msg.item && msg.item.id && msg.item.status && msg.item.status !== 'open' && msg.item.resolution) {
+            closedItemResolutionCache[msg.item.id] = msg.item.resolution;
+          }
+          scheduleInboxRefresh();
+        }
+      };
+    } catch {}
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      closeInboxEventStream();
+    } else {
+      openInboxEventStream();
+      refreshInboxOnly();
+    }
+  });
+  window.addEventListener('pagehide', closeInboxEventStream);
+  window.addEventListener('beforeunload', closeInboxEventStream);
+  if (!document.hidden) openInboxEventStream();
 }
 
 applyTheme(localStorage.getItem('crewbell-theme') || 'light');

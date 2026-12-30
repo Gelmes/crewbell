@@ -600,8 +600,17 @@ func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []stri
 				}
 				userNotices = append(userNotices, mid)
 				closeRes := fmt.Sprintf("closed by %s: %s", closerLabel, reason)
-				var inboxID string
-				if qErr := tx.QueryRow(`SELECT id FROM inbox_items WHERE ref_id = ? AND status = 'open'`, mid).Scan(&inboxID); qErr == nil && inboxID != "" {
+				var inboxIDs []string
+				if qRows, qErr := tx.Query(`SELECT id FROM inbox_items WHERE ref_id = ? AND status = 'open'`, mid); qErr == nil {
+					for qRows.Next() {
+						var iid string
+						if qRows.Scan(&iid) == nil && iid != "" {
+							inboxIDs = append(inboxIDs, iid)
+						}
+					}
+					_ = qRows.Close()
+				}
+				for _, inboxID := range inboxIDs {
 					_, _ = tx.Exec(`UPDATE inbox_items SET status='dismissed', resolution=?, resolved_at=? WHERE id=? AND status='open'`,
 						closeRes, now, inboxID)
 					var it store.InboxItem
