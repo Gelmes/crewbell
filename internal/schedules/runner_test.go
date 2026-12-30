@@ -387,3 +387,110 @@ func TestCronCatchUpMinuteComparisonPreventsDoubleFire(t *testing.T) {
 		}
 	})
 }
+
+func TestCronMissedBeyondGraceLeavesCardAndNeverRunGetsBoundedCatchUp(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cron missed by more than grace window leaves a Missed card and stays enabled", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		log, _ := events.Open("")
+		broker := delivery.NewBroker(st, log)
+		ag, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Insta-Graham", Space: "cave"})
+
+		// Daily 08:00 cron; last ran yesterday 08:00; hub wakes at 09:30 (90m late > 1h grace).
+		yesterday := time.Date(2026, 12, 28, 8, 0, 0, 0, time.UTC)
+		sc, _ := st.CreateSchedule(ctx, store.Schedule{
+			ID: "c28", Name: "Morning Check", Space: "cave", TargetAgentID: ag.ID,
+			Kind: "cron", CronExpr: "0 8 * * *", Prompt: "Check",
+			Enabled: true, ApprovalStatus: "approved",
+			CreatedAt: yesterday.Unix(), EnabledAt: yesterday.Unix(), LastRunAt: yesterday.Unix(),
+		})
+
+		now := time.Date(2026, 12, 29, 9, 30, 0, 0, time.UTC)
+		r := NewRunner(st, broker, log, Hooks{})
+		r.SetNowFunc(func() time.Time { return now })
+		r.Tick(ctx)
+
+		got, _ := st.GetSchedule(sc.ID)
+		if got.LastStatus != "missed" || !got.Enabled {
+			t.Fatalf("expected cron marked missed while staying enabled, got status=%q enabled=%v", got.LastStatus, got.Enabled)
+		}
+		inbox, _ := st.ListInbox("open")
+		found := 0
+		for _, it := range inbox {
+			if it.Kind == "fyi" && it.RefID == sc.ID && strings.Contains(it.Title, "Missed") {
+				found++
+			}
+		}
+		if found != 1 {
+			t.Fatalf("expected 1 Missed Inbox card for %s, got %d (%+v)", sc.ID, found, inbox)
+		}
+
+		// Subsequent tick 5m later must NOT create a duplicate Missed card.
+		r.SetNowFunc(func() time.Time { return now.Add(5 * time.Minute) })
+		r.Tick(ctx)
+		inbox2, _ := st.ListInbox("open")
+		if len(inbox2) != len(inbox) {
+			t.Fatalf("subsequent tick created duplicate Missed card: before=%d after=%d", len(inbox), len(inbox2))
+		}
+	})
+
+	t.Run("never-run cron catches up slot after creation/enable, but ignores slots before creation or switch-on", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		log, _ := events.Open("")
+		broker := delivery.NewBroker(st, log)
+		ag, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Insta-Graham", Space: "cave"})
+
+		// 1. Created & enabled at 08:00, cron at 08:15, never ran, hub comes up at 08:30 -> MUST catch up!
+		created0800 := time.Date(2026, 12, 29, 8, 0, 0, 0, time.UTC)
+		scCatch, _ := st.CreateSchedule(ctx, store.Schedule{
+			ID: "c32", Name: "FirstRunCatchUp", Space: "cave", TargetAgentID: ag.ID,
+			Kind: "cron", CronExpr: "15 8 * * *", Prompt: "Run",
+			Enabled: true, ApprovalStatus: "approved",
+			CreatedAt: created0800.Unix(), EnabledAt: created0800.Unix(),
+		})
+
+		// 2. Created at 08:20 (AFTER the 08:15 slot), ticked at 08:30 -> must NOT fire for 08:15!
+		created0820 := time.Date(2026, 12, 29, 8, 20, 0, 0, time.UTC)
+		scAfterCreate, _ := st.CreateSchedule(ctx, store.Schedule{
+			ID: "c33", Name: "CreatedAfterSlot", Space: "cave", TargetAgentID: ag.ID,
+			Kind: "cron", CronExpr: "15 8 * * *", Prompt: "Run",
+			Enabled: true, ApprovalStatus: "approved",
+			CreatedAt: created0820.Unix(), EnabledAt: created0820.Unix(),
+		})
+
+		// 3. Created at 08:00 paused, switched on at 08:25 (AFTER 08:15 slot), ticked at 08:30 -> must NOT fire for 08:15!
+		enabled0825 := time.Date(2026, 12, 29, 8, 25, 0, 0, time.UTC)
+		scSwitchedOn, _ := st.CreateSchedule(ctx, store.Schedule{
+			ID: "c34", Name: "SwitchedOnAfterSlot", Space: "cave", TargetAgentID: ag.ID,
+			Kind: "cron", CronExpr: "15 8 * * *", Prompt: "Run",
+			Enabled: true, ApprovalStatus: "approved",
+			CreatedAt: created0800.Unix(), EnabledAt: enabled0825.Unix(),
+		})
+
+		r := NewRunner(st, broker, log, Hooks{})
+		r.SetNowFunc(func() time.Time { return time.Date(2026, 12, 29, 8, 30, 0, 0, time.UTC) })
+		r.Tick(ctx)
+
+		gotCatch, _ := st.GetSchedule(scCatch.ID)
+		if gotCatch.LastStatus != "fired" {
+			t.Fatalf("never-run cron created before 08:15 should catch up, got %+v", gotCatch)
+		}
+		gotAfter, _ := st.GetSchedule(scAfterCreate.ID)
+		if gotAfter.LastRunAt != 0 {
+			t.Fatalf("cron created at 08:20 must NOT fire for 08:15 slot, got %+v", gotAfter)
+		}
+		gotSwitched, _ := st.GetSchedule(scSwitchedOn.ID)
+		if gotSwitched.LastRunAt != 0 {
+			t.Fatalf("cron switched on at 08:25 must NOT fire for 08:15 slot, got %+v", gotSwitched)
+		}
+	})
+}

@@ -321,3 +321,7 @@ CREATE TABLE IF NOT EXISTS agent_avatars (
 	updated_at   INTEGER NOT NULL
 );
 `
+
+const schemaV12 = `
+ALTER TABLE schedules ADD COLUMN enabled_at INTEGER NOT NULL DEFAULT 0;
+`

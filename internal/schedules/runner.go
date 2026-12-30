@@ -146,19 +146,50 @@ func (r *Runner) Tick(ctx context.Context) {
 		} else {
 			if MatchCron(sc.CronExpr, now) {
 				due = true
-			} else if sc.LastRunAt > 0 {
-				// Catch-up: compare whole minutes so second-offset drift or restarts never re-fire a minute that already ran.
-				lastRunMin := time.Unix(sc.LastRunAt, 0).In(now.Location()).Truncate(time.Minute)
-				nowMin := now.Truncate(time.Minute)
-				graceMins := int(grace / time.Minute)
-				for back := 1; back <= graceMins; back++ {
-					cand := nowMin.Add(-time.Duration(back) * time.Minute)
-					if !cand.After(lastRunMin) {
-						break
+			} else {
+				// Effective watermark: never catch up or mark missed for slots from before the
+				// schedule ran, was created, or was switched on.
+				sinceUnix := sc.LastRunAt
+				if sinceUnix == 0 {
+					sinceUnix = sc.CreatedAt
+					if sc.EnabledAt > sinceUnix {
+						sinceUnix = sc.EnabledAt
 					}
-					if MatchCron(sc.CronExpr, cand) {
-						due = true
-						break
+				} else if sc.EnabledAt > sinceUnix && sc.EnabledAt <= now.Unix() {
+					sinceUnix = sc.EnabledAt
+				}
+				if sinceUnix > 0 {
+					sinceMin := time.Unix(sinceUnix, 0).In(now.Location()).Truncate(time.Minute)
+					nowMin := now.Truncate(time.Minute)
+					graceMins := int(grace / time.Minute)
+					for back := 1; back <= graceMins; back++ {
+						cand := nowMin.Add(-time.Duration(back) * time.Minute)
+						if !cand.After(sinceMin) {
+							break
+						}
+						if MatchCron(sc.CronExpr, cand) {
+							due = true
+							break
+						}
+					}
+					if !due {
+						// Check if a cron slot was missed beyond the grace window (up to 24h back)
+						// and leave a Missed Inbox card so it doesn't disappear without trace.
+						maxLookback := 24 * 60
+						if graceMins >= maxLookback {
+							maxLookback = graceMins + 60
+						}
+						for back := graceMins + 1; back <= maxLookback; back++ {
+							cand := nowMin.Add(-time.Duration(back) * time.Minute)
+							if !cand.After(sinceMin) {
+								break
+							}
+							if MatchCron(sc.CronExpr, cand) {
+								late := nowMin.Sub(cand)
+								r.markMissed(ctx, sc, now.Unix(), fmt.Sprintf("missed %s run by %s (beyond %s grace window)", cand.Format("2006-01-02 15:04"), late.Round(time.Minute), grace))
+								break
+							}
+						}
 					}
 				}
 			}

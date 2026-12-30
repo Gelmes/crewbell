@@ -30,18 +30,19 @@ type Schedule struct {
 	LastStatus     string `json:"last_status,omitempty"`
 	LastNote       string `json:"last_note,omitempty"`
 	CreatedAt      int64  `json:"created_at"`
+	EnabledAt      int64  `json:"enabled_at,omitempty"`
 }
 
 const scheduleSelectCols = `id, name, space, target_agent_id, target_name, cwd, kind, cron_expr, at_unix,
 	prompt, prompt_file, gate_cmd, start_if_offline, enabled, approval_status, created_by,
-	last_run_at, last_status, last_note, created_at`
+	last_run_at, last_status, last_note, created_at, enabled_at`
 
 func scanSchedule(r rowScanner) (Schedule, error) {
 	var sc Schedule
 	var startOff, enabled int
 	err := r.Scan(&sc.ID, &sc.Name, &sc.Space, &sc.TargetAgentID, &sc.TargetName, &sc.Cwd, &sc.Kind, &sc.CronExpr,
 		&sc.AtUnix, &sc.Prompt, &sc.PromptFile, &sc.GateCmd, &startOff, &enabled, &sc.ApprovalStatus, &sc.CreatedBy,
-		&sc.LastRunAt, &sc.LastStatus, &sc.LastNote, &sc.CreatedAt)
+		&sc.LastRunAt, &sc.LastStatus, &sc.LastNote, &sc.CreatedAt, &sc.EnabledAt)
 	if err != nil {
 		return Schedule{}, err
 	}
@@ -70,6 +71,9 @@ func (s *Store) CreateSchedule(ctx context.Context, sc Schedule) (Schedule, erro
 	if sc.CreatedAt == 0 {
 		sc.CreatedAt = time.Now().Unix()
 	}
+	if sc.Enabled && sc.EnabledAt == 0 {
+		sc.EnabledAt = sc.CreatedAt
+	}
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
 		if sc.ID == "" {
 			id, err := NextIDTx(tx, "schedule", "c")
@@ -83,11 +87,11 @@ func (s *Store) CreateSchedule(ctx context.Context, sc Schedule) (Schedule, erro
 		_, err := tx.Exec(`
 			INSERT INTO schedules(id, name, space, target_agent_id, target_name, cwd, kind, cron_expr, at_unix,
 				prompt, prompt_file, gate_cmd, start_if_offline, enabled, approval_status, created_by,
-				last_run_at, last_status, last_note, created_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				last_run_at, last_status, last_note, created_at, enabled_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			sc.ID, sc.Name, strings.ToLower(sc.Space), sc.TargetAgentID, sc.TargetName, sc.Cwd, sc.Kind, sc.CronExpr,
 			sc.AtUnix, sc.Prompt, sc.PromptFile, sc.GateCmd, boolInt(sc.StartIfOffline), boolInt(sc.Enabled),
-			sc.ApprovalStatus, sc.CreatedBy, sc.LastRunAt, sc.LastStatus, sc.LastNote, sc.CreatedAt)
+			sc.ApprovalStatus, sc.CreatedBy, sc.LastRunAt, sc.LastStatus, sc.LastNote, sc.CreatedAt, sc.EnabledAt)
 		return err
 	})
 	return sc, err
@@ -136,15 +140,20 @@ func (s *Store) UpdateSchedule(ctx context.Context, id string, fn func(*Schedule
 		if err != nil {
 			return err
 		}
+		wasEnabled := sc.Enabled
+		origEnabledAt := sc.EnabledAt
 		fn(&sc)
+		if !wasEnabled && sc.Enabled && sc.EnabledAt == origEnabledAt {
+			sc.EnabledAt = time.Now().Unix()
+		}
 		_, err = tx.Exec(`
 			UPDATE schedules SET name=?, space=?, target_agent_id=?, target_name=?, cwd=?, kind=?, cron_expr=?, at_unix=?,
 				prompt=?, prompt_file=?, gate_cmd=?, start_if_offline=?, enabled=?, approval_status=?,
-				last_run_at=?, last_status=?, last_note=?
+				last_run_at=?, last_status=?, last_note=?, enabled_at=?
 			WHERE id = ?`,
 			sc.Name, strings.ToLower(sc.Space), sc.TargetAgentID, sc.TargetName, sc.Cwd, sc.Kind, sc.CronExpr,
 			sc.AtUnix, sc.Prompt, sc.PromptFile, sc.GateCmd, boolInt(sc.StartIfOffline), boolInt(sc.Enabled),
-			sc.ApprovalStatus, sc.LastRunAt, sc.LastStatus, sc.LastNote, sc.ID)
+			sc.ApprovalStatus, sc.LastRunAt, sc.LastStatus, sc.LastNote, sc.EnabledAt, sc.ID)
 		updated = sc
 		return err
 	})
