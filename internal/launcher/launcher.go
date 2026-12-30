@@ -62,11 +62,14 @@ type Backend interface {
 
 // TerminalInfo holds live metadata from the terminal backend (`hc get`).
 type TerminalInfo struct {
-	State     string `json:"state"`
-	Status    string `json:"status"`               // idle | working | done | blocked | ""
-	StatusMsg string `json:"status_msg,omitempty"` // e.g. "1 shell still running"
-	Turn      int    `json:"turn"`
-	PID       int    `json:"pid"`
+	State     string            `json:"state"`
+	Status    string            `json:"status"`               // idle | working | done | blocked | ""
+	StatusMsg string            `json:"status_msg,omitempty"` // e.g. "1 shell still running"
+	Cwd       string            `json:"cwd,omitempty"`
+	Argv      []string          `json:"argv,omitempty"`
+	Labels    map[string]string `json:"labels,omitempty"`
+	Turn      int               `json:"turn"`
+	PID       int               `json:"pid"`
 }
 
 var shellStillRunningRe = regexp.MustCompile(`(?i)^\d+ shells? still running$`)
@@ -441,10 +444,13 @@ func (h *HerdrBackend) FindByName(ctx context.Context, name string) (TerminalInf
 		return TerminalInfo{}, "", fmt.Errorf("hc get %s: %w (%s)", clean, err, strings.TrimSpace(string(out)))
 	}
 	var raw struct {
-		Address string `json:"address"`
-		State   string `json:"state"`
-		Turn    int    `json:"turn"`
-		PID     int    `json:"pid"`
+		Address string            `json:"address"`
+		State   string            `json:"state"`
+		Cwd     string            `json:"cwd"`
+		Argv    []string          `json:"argv"`
+		Labels  map[string]string `json:"labels"`
+		Turn    int               `json:"turn"`
+		PID     int               `json:"pid"`
 		Status  *struct {
 			State string `json:"state"`
 			Msg   string `json:"msg"`
@@ -453,7 +459,14 @@ func (h *HerdrBackend) FindByName(ctx context.Context, name string) (TerminalInf
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return TerminalInfo{}, "", err
 	}
-	ti := TerminalInfo{State: raw.State, Turn: raw.Turn, PID: raw.PID}
+	ti := TerminalInfo{
+		State:  raw.State,
+		Cwd:    raw.Cwd,
+		Argv:   raw.Argv,
+		Labels: raw.Labels,
+		Turn:   raw.Turn,
+		PID:    raw.PID,
+	}
 	if raw.Status != nil {
 		ti.Status = strings.ToLower(raw.Status.State)
 		ti.StatusMsg = strings.TrimSpace(raw.Status.Msg)

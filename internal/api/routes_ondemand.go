@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -495,14 +497,20 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 	handle, err := s.launcher.Launch(launchCtx, sp)
 	if err != nil && (errors.Is(err, launcher.ErrTerminalNameTaken) || strings.Contains(strings.ToLower(err.Error()), "name_taken")) {
 		// Never treat name_taken as a failed resume and never clear LastConversationID.
-		// Adopt the already-running terminal instead.
+		// Adopt the existing terminal ONLY if it is verified live, runs this agent's program
+		// in this agent's folder, and belongs to this agent (label, env, or conversation ID).
 		if finder, ok := s.launcher.(launcher.TerminalFinder); ok {
-			if info, addr, fErr := finder.FindByName(launchCtx, a.CanonicalName); fErr == nil && addr != "" && (info.State == "" || info.State == "live") {
-				s.setTerminal(a.ID, addr)
-				s.log.Info("agent.adopt_terminal", "agent", a.ID, "name", a.CanonicalName, "terminal", addr)
-				return map[string]any{
-					"status": "already_online", "agent_id": a.ID, "terminal": addr, "agent_status": a.Status,
-				}, nil
+			if info, addr, fErr := finder.FindByName(launchCtx, a.CanonicalName); fErr == nil && addr != "" {
+				if reason := verifyTerminalForAdoption(a, info); reason == "" {
+					s.setTerminal(a.ID, addr)
+					s.log.Info("agent.adopt_terminal", "agent", a.ID, "name", a.CanonicalName, "terminal", addr)
+					return map[string]any{
+						"status": "already_online", "agent_id": a.ID, "terminal": addr, "agent_status": a.Status,
+					}, nil
+				} else {
+					s.log.Info("agent.adopt_terminal_refused", "agent", a.ID, "name", a.CanonicalName, "terminal", addr, "reason", reason)
+					return nil, fmt.Errorf("terminal %s already uses name %q but does not belong to %s (%s): %s", addr, a.CanonicalName, a.CanonicalName, a.ID, reason)
+				}
 			}
 		}
 		return nil, err
@@ -525,6 +533,75 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		"status": "started", "agent_id": a.ID, "name": a.CanonicalName,
 		"mode": mode, "generation": launch.Generation, "handle": handle, "warning": warning,
 	}, nil
+}
+
+// verifyTerminalForAdoption checks that an existing terminal discovered via FindByName
+// is live, runs this agent's program in its folder, and belongs to this agent (by label,
+// CREWBELL_AGENT env arg, or saved conversation ID). Returns "" if safe to adopt, or a reason.
+func verifyTerminalForAdoption(a store.Agent, info launcher.TerminalInfo) string {
+	if !strings.EqualFold(strings.TrimSpace(info.State), "live") {
+		return fmt.Sprintf("terminal state is %q, not live", info.State)
+	}
+
+	// 1. Verify ownership: label crewbell.agent == a.ID, or CREWBELL_AGENT=<a.ID>, or conversation ID in argv.
+	belongs := false
+	if lbl := strings.TrimSpace(info.Labels["crewbell.agent"]); lbl != "" {
+		if !strings.EqualFold(lbl, a.ID) {
+			return fmt.Sprintf("terminal belongs to agent %s, not %s", lbl, a.ID)
+		}
+		belongs = true
+	}
+	wantEnv := "CREWBELL_AGENT=" + a.ID
+	conv := strings.TrimSpace(a.LastConversationID)
+	convStripped := strings.TrimPrefix(conv, "agy-")
+	for _, arg := range info.Argv {
+		if strings.EqualFold(strings.TrimSpace(arg), wantEnv) {
+			belongs = true
+		}
+		if conv != "" && (arg == conv || (convStripped != "" && arg == convStripped)) {
+			belongs = true
+		}
+	}
+	if !belongs {
+		return "no matching crewbell.agent label, CREWBELL_AGENT env, or conversation ID"
+	}
+
+	// 2. Verify folder matches agent's Cwd (if agent has a Cwd).
+	if wantCwd := strings.TrimSpace(a.Cwd); wantCwd != "" {
+		gotCwd := strings.TrimSpace(info.Cwd)
+		if gotCwd == "" {
+			return "terminal cwd is empty"
+		}
+		norm := func(p string) string {
+			p = filepath.Clean(p)
+			if runtime.GOOS == "windows" {
+				p = strings.ToLower(p)
+			}
+			return p
+		}
+		if norm(gotCwd) != norm(wantCwd) {
+			return fmt.Sprintf("terminal cwd %q does not match agent cwd %q", gotCwd, wantCwd)
+		}
+	}
+
+	// 3. Verify program matches agent's CLI kind.
+	cliKind := strings.ToLower(strings.TrimSpace(a.CLIKind))
+	if cliKind == "claude" || cliKind == "agy" {
+		matchedCLI := false
+		for _, arg := range info.Argv {
+			base := strings.ToLower(filepath.Base(strings.TrimSpace(arg)))
+			base = strings.TrimSuffix(base, ".exe")
+			base = strings.TrimSuffix(base, ".cmd")
+			if base == cliKind {
+				matchedCLI = true
+				break
+			}
+		}
+		if !matchedCLI {
+			return fmt.Sprintf("terminal argv does not run %s", cliKind)
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleStartAgent(w http.ResponseWriter, r *http.Request) {
