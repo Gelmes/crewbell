@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -123,6 +124,59 @@ func TestDefaultGateTimeoutAtLeast60s(t *testing.T) {
 	skip1, _ := runGateWithTimeout(context.Background(), "", "exit 1", DefaultGateTimeout)
 	if !skip1 {
 		t.Fatalf("expected exit 1 gate to skip (skip=true)")
+	}
+}
+
+func TestWindowsGateCmdLinePreservesInnerQuotes(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows cmd /S /C quoting test")
+	}
+	cases := []struct {
+		name     string
+		cmd      string
+		wantSkip bool
+	}{
+		// c29's old cmd /c "..." shape
+		{
+			name:     "cmd_c_quoted_pass",
+			cmd:      `cmd /c "echo gate-pass & exit /b 0"`,
+			wantSkip: false,
+		},
+		{
+			name:     "cmd_c_quoted_skip",
+			cmd:      `cmd /c "echo gate-skip & exit /b 1"`,
+			wantSkip: true,
+		},
+		// c42's powershell -Command "..." shape
+		{
+			name:     "powershell_quoted_pass",
+			cmd:      `powershell -NoProfile -Command "if (1 -eq 1) { exit 0 } else { exit 1 }"`,
+			wantSkip: false,
+		},
+		{
+			name:     "powershell_quoted_skip",
+			cmd:      `powershell -NoProfile -Command "if (1 -eq 2) { exit 0 } else { exit 1 }"`,
+			wantSkip: true,
+		},
+		// Unquoted stopgap shape (e.g. rewritten c29/c32 gates without outer quotes)
+		{
+			name:     "unquoted_pass",
+			cmd:      `echo ok && exit /b 0`,
+			wantSkip: false,
+		},
+		{
+			name:     "unquoted_skip",
+			cmd:      `echo skip && exit /b 1`,
+			wantSkip: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			skip, out := runGateWithTimeout(context.Background(), "", tc.cmd, 15*time.Second)
+			if skip != tc.wantSkip {
+				t.Fatalf("gate %q: got skip=%v want %v (out=%q)", tc.cmd, skip, tc.wantSkip, out)
+			}
+		})
 	}
 }
 

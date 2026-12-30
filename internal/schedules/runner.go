@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,12 +73,7 @@ func runGateWithTimeout(ctx context.Context, cwd, cmdStr string, timeout time.Du
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	var c *exec.Cmd
-	if runtime.GOOS == "windows" {
-		c = exec.CommandContext(ctx, "cmd", "/C", cmdStr)
-	} else {
-		c = exec.CommandContext(ctx, "sh", "-c", cmdStr)
-	}
+	c := buildGateCommand(ctx, cmdStr)
 	if strings.TrimSpace(cwd) != "" {
 		c.Dir = cwd
 	}
