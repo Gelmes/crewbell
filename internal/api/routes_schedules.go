@@ -176,6 +176,7 @@ func (s *Server) handlePatchSchedule(w http.ResponseWriter, r *http.Request) {
 		GateCmd        *string `json:"gate_cmd"`
 		StartIfOffline *bool   `json:"start_if_offline"`
 		Enabled        *bool   `json:"enabled"`
+		MaxLateMinutes *int    `json:"max_late_minutes"`
 		Force          bool    `json:"force"`
 	}
 	if err := readJSON(r, &body); err != nil {
@@ -239,6 +240,9 @@ func (s *Server) handlePatchSchedule(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.Enabled != nil {
 			sc.Enabled = *body.Enabled
+		}
+		if body.MaxLateMinutes != nil {
+			sc.MaxLateMinutes = *body.MaxLateMinutes
 		}
 	})
 	if errors.Is(err, store.ErrNotFound) {

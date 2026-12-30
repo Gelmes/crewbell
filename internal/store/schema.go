@@ -325,3 +325,7 @@ CREATE TABLE IF NOT EXISTS agent_avatars (
 const schemaV12 = `
 ALTER TABLE schedules ADD COLUMN enabled_at INTEGER NOT NULL DEFAULT 0;
 `
+
+const schemaV13 = `
+ALTER TABLE schedules ADD COLUMN max_late_minutes INTEGER NOT NULL DEFAULT 0;
+`

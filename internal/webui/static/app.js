@@ -1162,6 +1162,7 @@ function renderScheduleDetail(sc) {
     </div>
     <div class="subtitle"><strong>Next run (local):</strong> ${esc(nextLocal)}</div>
     <div class="subtitle"><strong>Schedule:</strong> ${esc(spec)}</div>
+    <div class="subtitle"><strong>Catch-up limit:</strong> ${sc.max_late_minutes > 0 ? `${sc.max_late_minutes} min` : '60 min (default)'}</div>
     ${sc.cwd ? `<div class="subtitle"><strong>Folder:</strong> <code>${esc(sc.cwd)}</code></div>` : ''}
     ${plWarn}
     ${sc.prompt ? `<div class="subtitle"><strong>Prompt:</strong></div><pre class="wf-pre">${esc(sc.prompt)}</pre>` : ''}

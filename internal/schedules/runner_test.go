@@ -494,3 +494,119 @@ func TestCronMissedBeyondGraceLeavesCardAndNeverRunGetsBoundedCatchUp(t *testing
 		}
 	})
 }
+
+func TestPerScheduleMaxLateMinutes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("reel at 08:15 with max_late_minutes=180 fires once at 09:30 and never twice across restart", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		log, _ := events.Open("")
+		broker := delivery.NewBroker(st, log)
+		ag, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Insta-Graham", Space: "cave"})
+
+		at0815 := time.Date(2026, 12, 30, 8, 15, 0, 0, time.UTC)
+		sc, err := st.CreateSchedule(ctx, store.Schedule{
+			ID: "c42", Name: "Morning Reel", Space: "cave", TargetAgentID: ag.ID,
+			Kind: "at", AtUnix: at0815.Unix(), Prompt: "Post reel",
+			GateCmd: "open-gate", MaxLateMinutes: 180,
+			Enabled: true, ApprovalStatus: "approved",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// At 09:30 (75 min late <= 180) with gate open -> fires ONCE.
+		at0930 := time.Date(2026, 12, 30, 9, 30, 0, 0, time.UTC)
+		r1 := NewRunner(st, broker, log, Hooks{
+			RunGate: func(_ context.Context, _, _ string) (GateOutcome, string) { return GateProceed, "open" },
+		})
+		r1.SetNowFunc(func() time.Time { return at0930 })
+		r1.Tick(ctx)
+
+		got, _ := st.GetSchedule(sc.ID)
+		if got.LastStatus != "fired" || got.Enabled {
+			t.Fatalf("expected c42 to fire at 09:30 with max_late_minutes=180, got status=%q enabled=%v", got.LastStatus, got.Enabled)
+		}
+		due1, _ := broker.PullDue(ctx, ag.ID)
+		if len(due1) != 1 {
+			t.Fatalf("expected 1 delivery, got %d", len(due1))
+		}
+
+		// Restart at 09:35 -> must NEVER fire a second time.
+		r2 := NewRunner(st, broker, log, Hooks{
+			RunGate: func(_ context.Context, _, _ string) (GateOutcome, string) { return GateProceed, "open" },
+		})
+		r2.SetNowFunc(func() time.Time { return at0930.Add(5 * time.Minute) })
+		r2.Tick(ctx)
+		due2, _ := broker.PullDue(ctx, ag.ID)
+		if len(due2) != 0 {
+			t.Fatalf("expected 0 deliveries after restart, got %d", len(due2))
+		}
+	})
+
+	t.Run("at 11:20 past 180m limit stops it and leaves Missed card; default schedule stays at 60m; 24h ceiling enforced", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		log, _ := events.Open("")
+		broker := delivery.NewBroker(st, log)
+		ag, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Insta-Graham", Space: "cave"})
+
+		at0815 := time.Date(2026, 12, 30, 8, 15, 0, 0, time.UTC)
+		scReel, _ := st.CreateSchedule(ctx, store.Schedule{
+			ID: "c42", Name: "Morning Reel", Space: "cave", TargetAgentID: ag.ID,
+			Kind: "at", AtUnix: at0815.Unix(), Prompt: "Post reel",
+			MaxLateMinutes: 180, Enabled: true, ApprovalStatus: "approved",
+		})
+		// Another schedule with MaxLateMinutes=0 keeps the 60m default.
+		at1010 := time.Date(2026, 12, 30, 10, 10, 0, 0, time.UTC)
+		scDefault, _ := st.CreateSchedule(ctx, store.Schedule{
+			ID: "c50", Name: "Default Grace", Space: "cave", TargetAgentID: ag.ID,
+			Kind: "at", AtUnix: at1010.Unix(), Prompt: "Default",
+			Enabled: true, ApprovalStatus: "approved",
+		})
+		// Ceiling: 9999 minutes clamped to 1440 (24h).
+		scCapped, _ := st.CreateSchedule(ctx, store.Schedule{
+			ID: "c51", Name: "Capped", Space: "cave", TargetAgentID: ag.ID,
+			Kind: "at", AtUnix: at0815.Add(-25 * time.Hour).Unix(), Prompt: "Too old",
+			MaxLateMinutes: 9999, Enabled: true, ApprovalStatus: "approved",
+		})
+		if scCapped.MaxLateMinutes != store.MaxScheduleLateMinutes {
+			t.Fatalf("expected MaxLateMinutes clamped to %d, got %d", store.MaxScheduleLateMinutes, scCapped.MaxLateMinutes)
+		}
+
+		// Tick at 11:20 (185m after 08:15 > 180m; 70m after 10:10 > 60m; >24h after c51).
+		r := NewRunner(st, broker, log, Hooks{})
+		r.SetNowFunc(func() time.Time { return time.Date(2026, 12, 30, 11, 20, 0, 0, time.UTC) })
+		r.Tick(ctx)
+
+		for _, id := range []string{scReel.ID, scDefault.ID, scCapped.ID} {
+			got, _ := st.GetSchedule(id)
+			if got.LastStatus != "missed" || got.Enabled {
+				t.Fatalf("schedule %s should be marked missed & disabled at 11:20, got status=%q enabled=%v", id, got.LastStatus, got.Enabled)
+			}
+		}
+		due, _ := broker.PullDue(ctx, ag.ID)
+		if len(due) != 0 {
+			t.Fatalf("expected 0 deliveries for missed schedules, got %d", len(due))
+		}
+		inbox, _ := st.ListInbox("open")
+		missedRefs := map[string]bool{}
+		for _, it := range inbox {
+			if it.Kind == "fyi" && strings.Contains(it.Title, "Missed") {
+				missedRefs[it.RefID] = true
+			}
+		}
+		for _, id := range []string{scReel.ID, scDefault.ID, scCapped.ID} {
+			if !missedRefs[id] {
+				t.Fatalf("expected Missed Inbox card for %s, got %+v", id, inbox)
+			}
+		}
+	})
+}

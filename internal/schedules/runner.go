@@ -18,8 +18,23 @@ import (
 
 const (
 	DefaultGraceWindow = time.Hour
+	MaxGraceWindow     = 24 * time.Hour
 	DefaultGateTimeout = 60 * time.Second
 )
+
+func effectiveGrace(sc store.Schedule, defaultGrace time.Duration) time.Duration {
+	if sc.MaxLateMinutes > 0 {
+		d := time.Duration(sc.MaxLateMinutes) * time.Minute
+		if d > MaxGraceWindow {
+			return MaxGraceWindow
+		}
+		return d
+	}
+	if defaultGrace <= 0 {
+		return DefaultGraceWindow
+	}
+	return defaultGrace
+}
 
 // GateOutcome is the 3-way result of running a schedule's gate_cmd.
 type GateOutcome string
@@ -116,9 +131,9 @@ func runGateWithTimeout(ctx context.Context, cwd, cmdStr string, timeout time.Du
 func (r *Runner) Tick(ctx context.Context) {
 	now := r.nowFn()
 	minKey := now.Format("2006-01-02 15:04")
-	grace := r.graceWindow
-	if grace <= 0 {
-		grace = DefaultGraceWindow
+	defaultGrace := r.graceWindow
+	if defaultGrace <= 0 {
+		defaultGrace = DefaultGraceWindow
 	}
 	list, err := r.store.ListSchedules("")
 	if err != nil {
@@ -128,6 +143,7 @@ func (r *Runner) Tick(ctx context.Context) {
 		if !sc.Enabled || sc.ApprovalStatus != "approved" {
 			continue
 		}
+		grace := effectiveGrace(sc, defaultGrace)
 		// Persisted same-minute dedup survives hub restarts.
 		if sc.LastRunAt > 0 && time.Unix(sc.LastRunAt, 0).In(now.Location()).Format("2006-01-02 15:04") == minKey {
 			continue

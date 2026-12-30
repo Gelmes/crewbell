@@ -111,6 +111,7 @@ func (s *Server) Tools() []ToolDef {
 				"action": map[string]any{"type": "string", "enum": []string{"list", "add", "pause", "resume", "delete"}},
 				"id": str, "name": str, "target": str, "cron_expr": str, "at_unix": map[string]any{"type": "integer"},
 				"prompt": str, "prompt_file": str, "gate_cmd": str, "start_if_offline": b,
+				"max_late_minutes": map[string]any{"type": "integer", "description": "Catch-up lateness limit in minutes (0 = default 60m, max 1440m / 24h)"},
 			})},
 		{Name: "search_decisions", Description: "Search past owner decisions and resolved Inbox items by keyword before asking the owner again.",
 			InputSchema: obj(map[string]any{
@@ -597,6 +598,10 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 			if v, ok := args["at_unix"].(float64); ok {
 				atUnix = int64(v)
 			}
+			var maxLate int
+			if v, ok := args["max_late_minutes"].(float64); ok {
+				maxLate = int(v)
+			}
 			needsApproval := gate != "" || startOff
 			approval := "approved"
 			enabled := true
@@ -607,7 +612,7 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 			sc, err := s.store.CreateSchedule(ctx, store.Schedule{
 				Name: strArg("name"), Space: space, TargetAgentID: target, TargetName: target, Cwd: cwd,
 				CronExpr: strArg("cron_expr"), AtUnix: atUnix, Prompt: strArg("prompt"), PromptFile: strArg("prompt_file"),
-				GateCmd: gate, StartIfOffline: startOff, Enabled: enabled, ApprovalStatus: approval, CreatedBy: agentID,
+				GateCmd: gate, StartIfOffline: startOff, MaxLateMinutes: maxLate, Enabled: enabled, ApprovalStatus: approval, CreatedBy: agentID,
 			})
 			if err != nil {
 				return err.Error(), true
