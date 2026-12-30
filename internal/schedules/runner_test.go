@@ -42,8 +42,11 @@ func TestCronGateDedupCatchUpAndGraceWindow(t *testing.T) {
 			}
 			return nil
 		},
-		RunGate: func(_ context.Context, _, _ string) (bool, string) {
-			return shouldSkipGate, "gate-result"
+		RunGate: func(_ context.Context, _, _ string) (GateOutcome, string) {
+			if shouldSkipGate {
+				return GateSkip, "gate-result"
+			}
+			return GateProceed, "gate-result"
 		},
 	})
 
@@ -66,7 +69,7 @@ func TestCronGateDedupCatchUpAndGraceWindow(t *testing.T) {
 	shouldSkipGate = false
 	rRestarted := NewRunner(st, broker, log, Hooks{
 		EnsureRunning: func(_ context.Context, _ string) error { fireCount++; return nil },
-		RunGate:       func(_ context.Context, _, _ string) (bool, string) { return false, "" },
+		RunGate:       func(_ context.Context, _, _ string) (GateOutcome, string) { return GateProceed, "" },
 	})
 	rRestarted.SetNowFunc(func() time.Time { return mon9 })
 	rRestarted.Tick(context.Background())
@@ -117,13 +120,13 @@ func TestDefaultGateTimeoutAtLeast60s(t *testing.T) {
 		t.Fatalf("DefaultGateTimeout = %v, want >= 60s (peerlink parity for Python gates)", DefaultGateTimeout)
 	}
 	// Verify clean exit 0 proceeds and clean exit 1 skips with runGateWithTimeout.
-	skip0, _ := runGateWithTimeout(context.Background(), "", "exit 0", DefaultGateTimeout)
-	if skip0 {
-		t.Fatalf("expected exit 0 gate to proceed (skip=false)")
+	out0, _ := runGateWithTimeout(context.Background(), "", "exit 0", DefaultGateTimeout)
+	if out0 != GateProceed {
+		t.Fatalf("expected exit 0 gate to proceed, got %q", out0)
 	}
-	skip1, _ := runGateWithTimeout(context.Background(), "", "exit 1", DefaultGateTimeout)
-	if !skip1 {
-		t.Fatalf("expected exit 1 gate to skip (skip=true)")
+	out1, _ := runGateWithTimeout(context.Background(), "", "exit 1", DefaultGateTimeout)
+	if out1 != GateSkip {
+		t.Fatalf("expected exit 1 gate to skip, got %q", out1)
 	}
 }
 
@@ -132,51 +135,102 @@ func TestWindowsGateCmdLinePreservesInnerQuotes(t *testing.T) {
 		t.Skip("Windows cmd /S /C quoting test")
 	}
 	cases := []struct {
-		name     string
-		cmd      string
-		wantSkip bool
+		name        string
+		cmd         string
+		wantOutcome GateOutcome
 	}{
 		// c29's old cmd /c "..." shape
 		{
-			name:     "cmd_c_quoted_pass",
-			cmd:      `cmd /c "echo gate-pass & exit /b 0"`,
-			wantSkip: false,
+			name:        "cmd_c_quoted_pass",
+			cmd:         `cmd /c "echo gate-pass & exit /b 0"`,
+			wantOutcome: GateProceed,
 		},
 		{
-			name:     "cmd_c_quoted_skip",
-			cmd:      `cmd /c "echo gate-skip & exit /b 1"`,
-			wantSkip: true,
+			name:        "cmd_c_quoted_skip",
+			cmd:         `cmd /c "echo gate-skip & exit /b 1"`,
+			wantOutcome: GateSkip,
 		},
 		// c42's powershell -Command "..." shape
 		{
-			name:     "powershell_quoted_pass",
-			cmd:      `powershell -NoProfile -Command "if (1 -eq 1) { exit 0 } else { exit 1 }"`,
-			wantSkip: false,
+			name:        "powershell_quoted_pass",
+			cmd:         `powershell -NoProfile -Command "if (1 -eq 1) { exit 0 } else { exit 1 }"`,
+			wantOutcome: GateProceed,
 		},
 		{
-			name:     "powershell_quoted_skip",
-			cmd:      `powershell -NoProfile -Command "if (1 -eq 2) { exit 0 } else { exit 1 }"`,
-			wantSkip: true,
+			name:        "powershell_quoted_skip",
+			cmd:         `powershell -NoProfile -Command "if (1 -eq 2) { exit 0 } else { exit 1 }"`,
+			wantOutcome: GateSkip,
 		},
 		// Unquoted stopgap shape (e.g. rewritten c29/c32 gates without outer quotes)
 		{
-			name:     "unquoted_pass",
-			cmd:      `echo ok && exit /b 0`,
-			wantSkip: false,
+			name:        "unquoted_pass",
+			cmd:         `echo ok && exit /b 0`,
+			wantOutcome: GateProceed,
 		},
 		{
-			name:     "unquoted_skip",
-			cmd:      `echo skip && exit /b 1`,
-			wantSkip: true,
+			name:        "unquoted_skip",
+			cmd:         `echo skip && exit /b 1`,
+			wantOutcome: GateSkip,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			skip, out := runGateWithTimeout(context.Background(), "", tc.cmd, 15*time.Second)
-			if skip != tc.wantSkip {
-				t.Fatalf("gate %q: got skip=%v want %v (out=%q)", tc.cmd, skip, tc.wantSkip, out)
+			outcome, out := runGateWithTimeout(context.Background(), "", tc.cmd, 15*time.Second)
+			if outcome != tc.wantOutcome {
+				t.Fatalf("gate %q: got outcome=%q want %q (out=%q)", tc.cmd, outcome, tc.wantOutcome, out)
 			}
 		})
+	}
+}
+
+func TestGateCommandNotFoundMarksGateErrorAlertsAndDoesNotFire(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	broker := delivery.NewBroker(st, log)
+
+	ag, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Insta-Graham", Space: "cave", CLIKind: "claude"})
+
+	// One-time schedule with a missing gate command must mark gate_error, disable itself,
+	// send NO message to the agent, and create a plain-worded owner Inbox alert.
+	sc, err := st.CreateSchedule(ctx, store.Schedule{
+		ID: "c99", Name: "Reel Cutoff", Space: "cave", TargetAgentID: ag.ID,
+		Kind: "at", AtUnix: time.Now().Unix() - 10, Prompt: "Post reel now",
+		GateCmd: "definitely_nonexistent_crewbell_gate_cmd_xyz",
+		Enabled: true, ApprovalStatus: "approved",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewRunner(st, broker, log, Hooks{})
+	got, err := r.Fire(ctx, sc.ID)
+	if err != nil {
+		t.Fatalf("Fire returned unexpected err: %v", err)
+	}
+	if got.LastStatus != "gate_error" || got.Enabled {
+		t.Fatalf("expected one-time schedule marked gate_error and disabled, got status=%q enabled=%v", got.LastStatus, got.Enabled)
+	}
+	due, _ := broker.PullDue(ctx, ag.ID)
+	if len(due) != 0 {
+		t.Fatalf("broken gate must NEVER fire the scheduled prompt; got %d deliveries", len(due))
+	}
+	inbox, _ := st.ListInbox("open")
+	found := false
+	for _, it := range inbox {
+		if it.RefID == "gate_error:"+sc.ID {
+			found = true
+			if !strings.Contains(it.Body, "did NOT run") || !strings.Contains(it.Body, "What to do:") {
+				t.Fatalf("inbox alert must say run did NOT happen and what to do; got: %s", it.Body)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected owner Inbox FYI for gate_error:%s, got %+v", sc.ID, inbox)
 	}
 }
 

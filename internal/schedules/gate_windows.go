@@ -5,6 +5,7 @@ package schedules
 import (
 	"context"
 	"os/exec"
+	"strings"
 	"syscall"
 )
 
@@ -16,4 +17,13 @@ func buildGateCommand(ctx context.Context, cmdStr string) *exec.Cmd {
 		CmdLine: `cmd /S /C "` + cmdStr + `"`,
 	}
 	return c
+}
+
+func isGateCommandNotFoundExit(code int, out string) bool {
+	if code == 9009 {
+		return true
+	}
+	// cmd /S /C returns exit code 1 (not 9009) for an unrecognized command on Windows,
+	// with the standard cmd.exe message on stderr.
+	return strings.Contains(strings.ToLower(out), "is not recognized as an internal or external command")
 }

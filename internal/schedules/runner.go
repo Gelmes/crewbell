@@ -21,14 +21,26 @@ const (
 	DefaultGateTimeout = 60 * time.Second
 )
 
+// GateOutcome is the 3-way result of running a schedule's gate_cmd.
+type GateOutcome string
+
+const (
+	GateProceed GateOutcome = "proceed"
+	GateSkip    GateOutcome = "skip"
+	GateError   GateOutcome = "gate_error"
+)
+
 type Hooks struct {
 	EnsureRunning func(ctx context.Context, agentID string) error
 	// HasWaker reports whether an async terminal waker will handle delivery after broker.Send.
 	// When true, Fire records LastStatus="waking" before sending so the waker updates it to "fired" or "wake_failed".
 	HasWaker func() bool
-	// RunGate returns (skip=true, output) ONLY when the gate exited cleanly with a non-zero exit code.
-	// Errors or timeouts return skip=false so the scheduled prompt still sends (matching peerlink).
-	RunGate func(ctx context.Context, cwd, cmd string) (shouldSkip bool, output string)
+	// RunGate evaluates a schedule's gate_cmd:
+	//   - GateProceed: exit 0 (or timeout, matching peerlink) -> send scheduled prompt
+	//   - GateSkip:    clean non-zero exit (e.g. 1) -> mark gate_skipped, do not send
+	//   - GateError:   command not found (exit 9009 on Windows / 127 on POSIX) or exec error ->
+	//                  mark gate_error, alert owner Inbox, and do NOT send.
+	RunGate func(ctx context.Context, cwd, cmd string) (outcome GateOutcome, output string)
 }
 
 type Runner struct {
@@ -61,13 +73,14 @@ func NewRunner(st *store.Store, broker *delivery.Broker, log *events.Logger, hoo
 func (r *Runner) SetNowFunc(fn func() time.Time) { r.nowFn = fn }
 func (r *Runner) SetGraceWindow(d time.Duration) { r.graceWindow = d }
 
-// defaultRunGate executes gate_cmd through cmd /C on Windows (sh -c elsewhere), matching peerlink.
-// Only a clean non-zero exit skips; a timeout or exec error returns shouldSkip=false so the prompt still sends.
-func defaultRunGate(ctx context.Context, cwd, cmdStr string) (bool, string) {
+// defaultRunGate executes gate_cmd through cmd /S /C on Windows (sh -c elsewhere).
+// Exit 0 proceeds; clean non-zero exits skip; command-not-found (9009 on Windows, 127 on POSIX)
+// and exec errors return GateError so a broken gate never silently skips or lets a post through.
+func defaultRunGate(ctx context.Context, cwd, cmdStr string) (GateOutcome, string) {
 	return runGateWithTimeout(ctx, cwd, cmdStr, DefaultGateTimeout)
 }
 
-func runGateWithTimeout(ctx context.Context, cwd, cmdStr string, timeout time.Duration) (bool, string) {
+func runGateWithTimeout(ctx context.Context, cwd, cmdStr string, timeout time.Duration) (GateOutcome, string) {
 	if timeout <= 0 {
 		timeout = DefaultGateTimeout
 	}
@@ -80,16 +93,20 @@ func runGateWithTimeout(ctx context.Context, cwd, cmdStr string, timeout time.Du
 	out, err := c.CombinedOutput()
 	outStr := strings.TrimSpace(string(out))
 	if err == nil {
-		return false, outStr // exit 0 -> proceed
+		return GateProceed, outStr // exit 0 -> proceed
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return false, "gate timeout (proceeding anyway): " + outStr
+		return GateProceed, "gate timeout (proceeding anyway): " + outStr
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && exitErr.ExitCode() != 0 {
-		return true, outStr // clean non-zero exit -> skip
+		code := exitErr.ExitCode()
+		if isGateCommandNotFoundExit(code, outStr) {
+			return GateError, fmt.Sprintf("gate command not found (exit %d): %s", code, outStr)
+		}
+		return GateSkip, outStr // clean non-zero exit -> normal skip
 	}
-	return false, "gate exec error (proceeding anyway): " + err.Error()
+	return GateError, "gate exec error: " + err.Error()
 }
 
 // Tick checks all enabled & approved schedules due at now (or within the catch-up grace window).
@@ -192,14 +209,36 @@ func (r *Runner) Fire(ctx context.Context, id string) (store.Schedule, error) {
 	now := r.nowFn().Unix()
 
 	if strings.TrimSpace(sc.GateCmd) != "" {
-		shouldSkip, out := r.hooks.RunGate(ctx, sc.Cwd, sc.GateCmd)
-		if shouldSkip {
+		outcome, out := r.hooks.RunGate(ctx, sc.Cwd, sc.GateCmd)
+		switch outcome {
+		case GateSkip:
 			if r.log != nil {
 				r.log.Info("schedule.gate_skip", "schedule", sc.ID, "name", sc.Name)
 			}
 			return r.store.UpdateSchedule(ctx, sc.ID, func(s *store.Schedule) {
 				s.LastRunAt = now
 				s.LastStatus = "gate_skipped"
+				s.LastNote = out
+				if s.Kind == "at" {
+					s.Enabled = false
+				}
+			})
+		case GateError:
+			if r.log != nil {
+				r.log.Info("schedule.gate_error", "schedule", sc.ID, "name", sc.Name, "gate_cmd", sc.GateCmd, "err", out)
+			}
+			_, _ = r.store.CreateInboxItem(ctx, store.InboxItem{
+				Kind:    "fyi",
+				AgentID: sc.TargetAgentID,
+				Space:   sc.Space,
+				RefID:   "gate_error:" + sc.ID,
+				Title:   fmt.Sprintf("Gate failed on %s (%s) — run did NOT happen", sc.ID, sc.Name),
+				Body:    fmt.Sprintf("Schedule %s (%s) did NOT run because its gate command could not be found or executed.\n\nGate command: %s\nError: %s\n\nWhat to do: fix the gate command (or path) in Schedules, then trigger or send this run by hand if still needed.", sc.ID, sc.Name, sc.GateCmd, out),
+				Options: []string{"Dismiss"},
+			})
+			return r.store.UpdateSchedule(ctx, sc.ID, func(s *store.Schedule) {
+				s.LastRunAt = now
+				s.LastStatus = "gate_error"
 				s.LastNote = out
 				if s.Kind == "at" {
 					s.Enabled = false
