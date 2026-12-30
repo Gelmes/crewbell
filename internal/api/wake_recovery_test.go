@@ -1977,3 +1977,143 @@ func TestHCSendNothingWasTypedRetriesCleanlyAndFullTextNamesOtherTransport(t *te
 		t.Fatalf("safe 'nothing was typed' retry must NOT create Inbox alert cards, got %+v", openItems)
 	}
 }
+
+func TestFullTextWakeIncludesAllQueuedAndPushedMessagesWakeFirst(t *testing.T) {
+	for _, stateMode := range []string{"queued", "pushed"} {
+		t.Run("both_"+stateMode, func(t *testing.T) {
+			st, err := store.Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			log, _ := events.Open("")
+			srv := api.New(st, log)
+			srv.SetWakeTiming(3*time.Second, 15*time.Millisecond)
+			ownerKey := srv.HubKey()
+
+			setReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7901/v1/settings", bytes.NewBufferString(`{"max_live_agents":1}`))
+			setReq.Host = "127.0.0.1:7901"
+			setReq.Header.Set("Content-Type", "application/json")
+			setReq.Header.Set("X-Crewbell-Key", ownerKey)
+			srv.ServeHTTP(httptest.NewRecorder(), setReq)
+
+			var mu sync.Mutex
+			launchSeq := 0
+			betaRef := ""
+			betaStatus := "starting"
+			var betaSends []string
+			hb := &launcher.HerdrBackend{
+				HCPath:     "/bin/hc",
+				ClaudePath: "/bin/claude",
+				RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					if len(args) >= 1 && args[0] == "run" {
+						launchSeq++
+						ref := fmt.Sprintf("t%d", launchSeq)
+						if launchSeq == 2 {
+							betaRef = ref
+						}
+						return []byte(fmt.Sprintf(`{"address":%q}`, ref)), nil
+					}
+					if len(args) >= 2 && args[0] == "get" {
+						if args[1] == betaRef {
+							return []byte(`{"state":"live","status":{"state":"` + betaStatus + `"}}`), nil
+						}
+						return []byte(`{"state":"live","status":{"state":"idle"}}`), nil
+					}
+					if len(args) >= 1 && args[0] == "send" {
+						if args[len(args)-2] == betaRef {
+							betaSends = append(betaSends, args[len(args)-1])
+						}
+						return []byte(`{"started":true}`), nil
+					}
+					return nil, nil
+				},
+			}
+			srv.SetLauncher(hb, "http://127.0.0.1:7901")
+
+			alpha, _ := st.CreateAgent(context.Background(), store.Agent{
+				CanonicalName: "Alpha", Space: "projects", CLIKind: "claude",
+				RunStyle: "workday", Status: "sleeping",
+			})
+			beta, _ := st.CreateAgent(context.Background(), store.Agent{
+				CanonicalName: "Beta", Space: "projects", CLIKind: "claude",
+				RunStyle: "workday", Status: "sleeping",
+			})
+			if _, err := srv.StartAgent(context.Background(), alpha.ID, false, true); err != nil {
+				t.Fatal(err)
+			}
+
+			postMsg := func(text string, wake bool) string {
+				body, _ := json.Marshal(map[string]any{"to_kind": "agent", "to_ref": beta.ID, "text": text, "wake": wake})
+				r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/messages", bytes.NewReader(body))
+				r.Host = "127.0.0.1:7901"
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("X-Crewbell-Key", ownerKey)
+				rr := httptest.NewRecorder()
+				srv.ServeHTTP(rr, r)
+				var out struct {
+					ID string `json:"id"`
+				}
+				_ = json.Unmarshal(rr.Body.Bytes(), &out)
+				return out.ID
+			}
+
+			// FYI ahead of a wake request; SessionStart has NOT acked transport yet (both queued or both pushed).
+			fyiID := postMsg("FYI_BODY_ALPHA", false)
+			reqID := postMsg("REQ_BODY_BETA", true)
+			if stateMode == "pushed" {
+				_, _ = st.DB().Exec(`UPDATE deliveries SET state='pushed' WHERE target_agent_id=?`, beta.ID)
+			}
+
+			if err := srv.SleepAgent(context.Background(), alpha.ID, "done", ""); err != nil {
+				t.Fatal(err)
+			}
+			// Wait until Beta launches, then flip to idle BEFORE any SessionStart transport ack.
+			launchDeadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(launchDeadline) {
+				mu.Lock()
+				r := betaRef
+				mu.Unlock()
+				if r != "" {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			mu.Lock()
+			betaStatus = "idle"
+			mu.Unlock()
+
+			sendDeadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(sendDeadline) {
+				mu.Lock()
+				n := len(betaSends)
+				mu.Unlock()
+				if n > 0 {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			time.Sleep(150 * time.Millisecond)
+
+			mu.Lock()
+			got := append([]string(nil), betaSends...)
+			mu.Unlock()
+			if len(got) != 1 {
+				t.Fatalf("expected exactly 1 combined full-text wake, got %d: %v", len(got), got)
+			}
+			reqIdx := strings.Index(got[0], "cb:"+reqID)
+			fyiIdx := strings.Index(got[0], "cb:"+fyiID)
+			if reqIdx < 0 || fyiIdx < 0 {
+				t.Fatalf("expected both cb:%s and cb:%s in full-text wake, got %q", reqID, fyiID, got[0])
+			}
+			if reqIdx > fyiIdx {
+				t.Fatalf("expected wake request cb:%s BEFORE FYI cb:%s, got %q", reqID, fyiID, got[0])
+			}
+			if !strings.Contains(got[0], "REQ_BODY_BETA") || !strings.Contains(got[0], "FYI_BODY_ALPHA") {
+				t.Fatalf("expected both message bodies in full-text wake, got %q", got[0])
+			}
+		})
+	}
+}

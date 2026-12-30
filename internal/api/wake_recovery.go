@@ -441,32 +441,69 @@ func (s *Server) buildNudge(ctx context.Context, agentID string, msg delivery.Me
 	return formatNudgeMessage(ids), ids
 }
 
-// otherDeliveredTransportIDs returns any other delivered_transport message IDs
-// already in session context (excluding excludeID), ordered wake-first.
-func (s *Server) otherDeliveredTransportIDs(ctx context.Context, agentID, excludeID string) []string {
+// buildFullTextWake builds a single prompt containing every waiting queued/pushed
+// message in full (wake messages first), plus "Also handle cb:... above." for any
+// waiting delivered_transport messages already in session context.
+func (s *Server) buildFullTextWake(ctx context.Context, agentID string, msg delivery.Message) (string, []string) {
 	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	waiting, err := s.broker.ListDeliveredTransport(qCtx, agentID)
+	waiting, err := s.broker.ListUnseen(qCtx, agentID)
 	cancel()
-	if err != nil || len(waiting) == 0 {
-		return nil
-	}
-	var ids []string
-	seen := map[string]bool{excludeID: true}
-	for _, w := range waiting {
-		if w.ID == "" || seen[w.ID] {
-			continue
+
+	var wakeFull, otherFull []delivery.Message
+	var dtIDs []string
+	seen := map[string]bool{}
+	if err == nil {
+		for _, w := range waiting {
+			if w.ID == "" || seen[w.ID] {
+				continue
+			}
+			seen[w.ID] = true
+			if w.ID != msg.ID {
+				if st, _ := s.broker.DeliveryState(agentID, w.ID); st == "delivered_transport" {
+					dtIDs = append(dtIDs, w.ID)
+					continue
+				}
+			}
+			if w.Wake {
+				wakeFull = append(wakeFull, w)
+			} else {
+				otherFull = append(otherFull, w)
+			}
 		}
-		seen[w.ID] = true
-		ids = append(ids, w.ID)
 	}
-	return ids
+	if msg.ID != "" && !seen[msg.ID] {
+		if msg.Wake {
+			wakeFull = append([]delivery.Message{msg}, wakeFull...)
+		} else {
+			otherFull = append(otherFull, msg)
+		}
+	}
+
+	fullMsgs := append(wakeFull, otherFull...)
+	var parts []string
+	var coveredIDs []string
+	for _, m := range fullMsgs {
+		parts = append(parts, formatFramedMessage(m))
+		if m.ID != "" {
+			coveredIDs = append(coveredIDs, m.ID)
+		}
+	}
+	if len(dtIDs) > 0 {
+		parts = append(parts, formatAlsoHandleMessage(dtIDs))
+		coveredIDs = append(coveredIDs, dtIDs...)
+	}
+	if len(parts) == 0 {
+		return formatFramedMessage(msg), nil
+	}
+	return strings.Join(parts, "\n\n"), coveredIDs
 }
 
 // sendWithStateCheck waits for terminal readiness (when supported by ReadyWaker) and ALWAYS
 // serializes check + send + markWakeDelivered per agent so concurrent wakes cannot double-type:
 //   - seen_in_turn / completed -> skips typing completely (returns skipped=true, nil)
 //   - delivered_transport      -> sends a short nudge naming every waiting delivered_transport cb:ID (wake first)
-//   - queued / pushed / ""     -> sends the full framed message (plus "Also handle ..." for any other delivered_transport IDs)
+//   - queued / pushed / ""     -> sends every waiting queued/pushed message in full (wake first),
+//                                 plus "Also handle ..." for any waiting delivered_transport IDs
 func (s *Server) sendWithStateCheck(ctx context.Context, agentID, ref string, msg delivery.Message, waker launcher.Waker) (skipped bool, nudgeOnly bool, nudgedIDs []string, err error) {
 	if s.isWakeDelivered(msg.ID) {
 		return true, false, nil, nil
@@ -489,13 +526,12 @@ func (s *Server) sendWithStateCheck(ctx context.Context, agentID, ref string, ms
 			}
 			nudgeOnly = false
 			nudgedIDs = nil
-			textToSend := formatFramedMessage(msg)
+			var textToSend string
 			if state == "delivered_transport" {
 				nudgeOnly = true
 				textToSend, nudgedIDs = s.buildNudge(ctx, agentID, msg)
-			} else if otherIDs := s.otherDeliveredTransportIDs(ctx, agentID, msg.ID); len(otherIDs) > 0 {
-				textToSend = textToSend + "\n\n" + formatAlsoHandleMessage(otherIDs)
-				nudgedIDs = otherIDs
+			} else {
+				textToSend, nudgedIDs = s.buildFullTextWake(ctx, agentID, msg)
 			}
 			sErr := rw.SendReady(ctx, ref, readyState, textToSend)
 			if sErr == nil {
@@ -529,13 +565,12 @@ func (s *Server) sendWithStateCheck(ctx context.Context, agentID, ref string, ms
 	if state == "seen_in_turn" || state == "completed" {
 		return true, false, nil, nil
 	}
-	textToSend := formatFramedMessage(msg)
+	var textToSend string
 	if state == "delivered_transport" {
 		nudgeOnly = true
 		textToSend, nudgedIDs = s.buildNudge(ctx, agentID, msg)
-	} else if otherIDs := s.otherDeliveredTransportIDs(ctx, agentID, msg.ID); len(otherIDs) > 0 {
-		textToSend = textToSend + "\n\n" + formatAlsoHandleMessage(otherIDs)
-		nudgedIDs = otherIDs
+	} else {
+		textToSend, nudgedIDs = s.buildFullTextWake(ctx, agentID, msg)
 	}
 	sErr := waker.Send(ctx, ref, textToSend)
 	if sErr == nil {
