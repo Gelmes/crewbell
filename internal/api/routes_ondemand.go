@@ -703,7 +703,24 @@ func agyConversationDBPath(resumeID string) (string, bool) {
 	return filepath.Join(dir, id+".db"), true
 }
 
+func (s *Server) resolveOpenStuckCard(agentID, reason string) {
+	stuckRef := "stuck:" + agentID
+	openItems, err := s.store.ListInbox("open")
+	if err != nil {
+		return
+	}
+	for _, it := range openItems {
+		if it.RefID == stuckRef {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = s.store.ResolveInboxItem(rCtx, it.ID, reason)
+			rCancel()
+		}
+	}
+}
+
 func (s *Server) postMissingConversationCard(agentID, agentName, space, resumeID string) {
+	// Clear any open "Start stuck" card for this agent so the owner sees only one actionable card.
+	s.resolveOpenStuckCard(agentID, "superseded by missing-conversation card")
 	refKey := "missing_conv:" + agentID + ":" + resumeID
 	if openItems, lErr := s.store.ListInbox("open"); lErr == nil {
 		for _, it := range openItems {

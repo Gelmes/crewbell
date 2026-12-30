@@ -600,12 +600,15 @@ func (s *Server) handleStartOrWakeFailure(agentID, ref string, msg delivery.Mess
 	// Queue waiting message for single-delivery once the agent is ready.
 	s.enqueuePendingWake(agentID, pendingWake{msg: msg, scheduleID: schedID})
 
-	// Send the owner an Inbox card + Web Push (deduped while an open stuck card exists for this agent).
+	// Send the owner an Inbox card + Web Push (deduped while an open stuck or resume_missing card exists for this agent).
+	if isMissingConversationOutput(screenText) {
+		return
+	}
 	stuckRef := "stuck:" + agentID
 	alreadyOpen := false
 	if openItems, err := s.store.ListInbox("open"); err == nil {
 		for _, it := range openItems {
-			if it.RefID == stuckRef {
+			if it.RefID == stuckRef || (it.Kind == "resume_missing" && it.AgentID == agentID) {
 				alreadyOpen = true
 				break
 			}

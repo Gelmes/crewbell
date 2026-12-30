@@ -581,6 +581,7 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		s.handleWebAuthnApprovalResolved(r.Context(), resolved)
 	}
 	if resolved.Kind == "resume_missing" && strings.EqualFold(strings.TrimSpace(resolved.Resolution), "start fresh") && resolved.AgentID != "" {
+		s.resolveOpenStuckCard(resolved.AgentID, "resolved by Start fresh")
 		if _, startErr := s.StartAgent(r.Context(), resolved.AgentID, true, true); startErr != nil {
 			writeErr(w, http.StatusConflict, startErr.Error())
 			return

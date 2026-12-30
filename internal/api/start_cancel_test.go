@@ -507,6 +507,10 @@ func TestMissingConversationCreatesInboxCardAndNeverAutoStartsFresh(t *testing.T
 		Status:             "sleeping",
 		LastConversationID: "conv-gone-777",
 	})
+	// Seed a pre-existing "Start stuck" card to verify missing-conversation detection clears it (no duplicate cards).
+	_, _ = st.CreateInboxItem(context.Background(), store.InboxItem{
+		Kind: "fyi", AgentID: ag.ID, Space: "projects", RefID: "stuck:" + ag.ID, Title: "Start stuck: Roger",
+	})
 
 	if _, err := srv.StartAgent(context.Background(), ag.ID, false, true); err != nil {
 		t.Fatalf("StartAgent failed: %v", err)
@@ -533,6 +537,9 @@ func TestMissingConversationCreatesInboxCardAndNeverAutoStartsFresh(t *testing.T
 	}
 	if !strings.Contains(card.Body, "conv-gone-777") {
 		t.Fatalf("Inbox card must include old conversation ID conv-gone-777, got: %s", card.Body)
+	}
+	if openAfter, _ := st.ListInbox("open"); len(openAfter) != 1 {
+		t.Fatalf("expected only 1 open card (stale Start stuck card must be cleared), got %d: %+v", len(openAfter), openAfter)
 	}
 	if len(ctrl.launches) != 1 {
 		t.Fatalf("must NEVER auto-start fresh; launches=%d", len(ctrl.launches))
