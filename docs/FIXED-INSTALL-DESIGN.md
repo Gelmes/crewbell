@@ -1,5 +1,8 @@
 # Fixed Install Folder Design (`~/.crewbell/app`)
 
+> **Status:** Dropped 2026-12-29 by the owner.
+> **Reason:** Dropped after Windows Defender flagged the build containing the installer, and because a failed install was not cleanly undone.
+
 **Goal:** Run the Crewbell hub, CLI launchers, and agent plugins from a fixed directory outside the Git repository so the source checkout can be renamed, moved, or rebuilt freely without disrupting the running hub or live agents.
 
 ---
