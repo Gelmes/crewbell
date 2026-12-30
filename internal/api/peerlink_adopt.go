@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/crewbell/crewbell/internal/delivery"
 	"github.com/crewbell/crewbell/internal/store"
 )
 
@@ -264,30 +263,4 @@ func (s *Server) handleAdoptPeerlinkInbox(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
-}
-
-// deliverLocalMirroredFallback delivers the owner's answer to a released Crewbell agent when
-// peerlink_mirror_enabled is false and a mirrored card is resolved locally.
-func (s *Server) deliverLocalMirroredFallback(ctx context.Context, resolved store.InboxItem, meta peerlinkMirrorMeta) {
-	if isDismissResolution(resolved.Resolution) {
-		return
-	}
-	agents, err := s.store.ListAgents("")
-	if err != nil {
-		return
-	}
-	target, reason := resolvePeerlinkWhoToAgent(meta.PeerlinkWho, resolved.AgentID, agents, s.loadPeerlinkWhoAliases())
-	if reason != "" || target.ID == "" || strings.EqualFold(target.Status, "held") {
-		return
-	}
-	_, _ = s.broker.Send(ctx, delivery.Message{
-		FromAgentID: "user",
-		FromName:    "user",
-		ToKind:      "agent",
-		ToRef:       target.ID,
-		Kind:        "message",
-		ReplyTo:     resolved.RefID,
-		Text:        fmt.Sprintf("Owner answered (%s): %s", resolved.ID, resolved.Resolution),
-		Wake:        true,
-	})
 }

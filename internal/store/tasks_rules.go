@@ -442,29 +442,42 @@ func (s *Store) ListInbox(status string) ([]InboxItem, error) {
 	return out, rows.Err()
 }
 
+// ResolveInboxItemTx resolves an open inbox item inside an existing write transaction.
+func ResolveInboxItemTx(tx *sql.Tx, id, resolution string) (InboxItem, error) {
+	var out InboxItem
+	now := time.Now().Unix()
+	res, err := tx.Exec(`UPDATE inbox_items SET status='resolved', resolution=?, resolved_at=? WHERE id=? AND status='open'`, resolution, now, id)
+	if err != nil {
+		return out, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var curStatus string
+		if qErr := tx.QueryRow(`SELECT status FROM inbox_items WHERE id=?`, id).Scan(&curStatus); qErr == nil {
+			return out, ErrAlreadyResolved
+		}
+		return out, ErrNotFound
+	}
+	var optsRaw string
+	err = tx.QueryRow(`SELECT id, kind, agent_id, space, ref_id, title, body, payload_json, options_json,
+		default_value, default_at, status, resolution, created_at, resolved_at FROM inbox_items WHERE id=?`, id).Scan(
+		&out.ID, &out.Kind, &out.AgentID, &out.Space, &out.RefID, &out.Title, &out.Body,
+		&out.PayloadJSON, &optsRaw, &out.DefaultValue, &out.DefaultAt, &out.Status, &out.Resolution,
+		&out.CreatedAt, &out.ResolvedAt)
+	_ = json.Unmarshal([]byte(optsRaw), &out.Options)
+	return out, err
+}
+
+// NotifyInbox broadcasts an inbox update to subscribers (used after custom WriteTx commits).
+func (s *Store) NotifyInbox(item InboxItem) {
+	s.notifyInbox(item)
+}
+
 func (s *Store) ResolveInboxItem(ctx context.Context, id, resolution string) (InboxItem, error) {
 	var out InboxItem
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		now := time.Now().Unix()
-		res, err := tx.Exec(`UPDATE inbox_items SET status='resolved', resolution=?, resolved_at=? WHERE id=? AND status='open'`, resolution, now, id)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			var curStatus string
-			if qErr := tx.QueryRow(`SELECT status FROM inbox_items WHERE id=?`, id).Scan(&curStatus); qErr == nil {
-				return ErrAlreadyResolved
-			}
-			return ErrNotFound
-		}
-		var optsRaw string
-		err = tx.QueryRow(`SELECT id, kind, agent_id, space, ref_id, title, body, payload_json, options_json,
-			default_value, default_at, status, resolution, created_at, resolved_at FROM inbox_items WHERE id=?`, id).Scan(
-			&out.ID, &out.Kind, &out.AgentID, &out.Space, &out.RefID, &out.Title, &out.Body,
-			&out.PayloadJSON, &optsRaw, &out.DefaultValue, &out.DefaultAt, &out.Status, &out.Resolution,
-			&out.CreatedAt, &out.ResolvedAt)
-		_ = json.Unmarshal([]byte(optsRaw), &out.Options)
-		return err
+		var txErr error
+		out, txErr = ResolveInboxItemTx(tx, id, resolution)
+		return txErr
 	})
 	if err == nil {
 		s.notifyInbox(out)

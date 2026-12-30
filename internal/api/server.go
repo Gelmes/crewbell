@@ -533,17 +533,29 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	// If this resolve should deliver a reply to a local Crewbell agent, verify the target BEFORE
 	// closing the card so a reply with no active agent or space lead is never silently dropped.
+	// Exception: pressing a button + note on an agentless system card (push key, passkey,
+	// workflow gate) still executes the button and keeps the note on the card if no lead exists.
+	var replyMsg *delivery.Message
 	var replyTarget *inboxReplyTarget
+	sentNote := ""
 	if curErr == nil && curItem.Status == "open" && (!mirrored || mirrorFallbackMeta != nil) &&
 		shouldDeliverInboxReply(curItem, rawRes, rawNote, body.Typed, mirrorFallbackMeta != nil) {
 		t, tErr := s.resolveInboxReplyTarget(curItem, mirrorFallbackMeta)
 		if tErr != nil {
-			writeErr(w, http.StatusUnprocessableEntity, tErr.Error())
-			return
+			if isButtonWithNoteOnAgentlessCard(curItem, rawRes, rawNote, mirrorFallbackMeta != nil) {
+				sentNote = "Saved note on card (no active agent or space lead to notify)"
+			} else {
+				writeErr(w, http.StatusUnprocessableEntity, tErr.Error())
+				return
+			}
+		} else {
+			replyTarget = &t
+			m := buildInboxReplyMessage(curItem, body.Resolution, t)
+			replyMsg = &m
 		}
-		replyTarget = &t
 	}
-	resolved, err := s.store.ResolveInboxItem(r.Context(), id, body.Resolution)
+	isStartFresh := curErr == nil && curItem.Kind == "resume_missing" && strings.EqualFold(rawRes, "start fresh") && curItem.AgentID != ""
+	resolved, _, err := s.broker.ResolveInboxAndSend(r.Context(), id, body.Resolution, replyMsg, isStartFresh)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "inbox item not found")
 		return
@@ -562,12 +574,7 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("inbox.resolve", "item", resolved.ID, "resolution", resolved.Resolution)
 	if replyTarget != nil {
-		if toName, sendErr := s.deliverInboxReply(r.Context(), resolved, *replyTarget); sendErr != nil {
-			writeErr(w, http.StatusInternalServerError, "reply delivery failed: "+sendErr.Error())
-			return
-		} else {
-			sentTo = toName
-		}
+		sentTo, sentNote = inboxReplyDisplayTarget(*replyTarget)
 	}
 	if resolved.Kind == "workflow_gate" {
 		s.workflows.OnApprovalResolved(r.Context(), resolved)
@@ -592,7 +599,7 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 	if resolved.Kind == "webauthn_approval" {
 		s.handleWebAuthnApprovalResolved(r.Context(), resolved)
 	}
-	if resolved.Kind == "resume_missing" && strings.EqualFold(strings.TrimSpace(resolved.Resolution), "start fresh") && resolved.AgentID != "" {
+	if isStartFresh {
 		s.resolveOpenStuckCard(resolved.AgentID, "resolved by Start fresh")
 		if _, startErr := s.StartAgent(r.Context(), resolved.AgentID, true, true); startErr != nil {
 			writeErr(w, http.StatusConflict, startErr.Error())
@@ -610,14 +617,18 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		if sentTo != "" {
 			resp["sent_to"] = sentTo
 		}
+		if sentNote != "" {
+			resp["sent_note"] = sentNote
+		}
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	if sentTo != "" {
+	if sentTo != "" || sentNote != "" {
 		writeJSON(w, http.StatusOK, struct {
 			store.InboxItem
-			SentTo string `json:"sent_to,omitempty"`
-		}{InboxItem: resolved, SentTo: sentTo})
+			SentTo   string `json:"sent_to,omitempty"`
+			SentNote string `json:"sent_note,omitempty"`
+		}{InboxItem: resolved, SentTo: sentTo, SentNote: sentNote})
 		return
 	}
 	writeJSON(w, http.StatusOK, resolved)

@@ -287,3 +287,122 @@ func TestInboxTypedReplyFallsBackToSpaceLeadAndErrorsWhenNoneAvailable(t *testin
 		t.Fatalf("card must remain open when typed reply cannot be delivered, got status=%q", stillOpen.Status)
 	}
 }
+
+func TestInboxApproveWithNoteOnAgentlessCardAndShortPhoneRepliesAndStartFreshNote(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	ownerKey := srv.HubKey()
+	ctx := context.Background()
+
+	// 1. Should 1: Approve + note on an agentless system card (no space lead) MUST succeed,
+	//    saving the note on the card and reporting sent_note.
+	itSys, _ := st.CreateInboxItem(ctx, store.InboxItem{
+		Kind: "push_key_approval", Space: "no-lead-space", Title: "Approve push key", Options: []string{"Approve", "Deny"},
+	})
+	r1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/inbox/"+itSys.ID+"/resolve",
+		bytes.NewBufferString(`{"resolution":"Approve","note":"Rotated on laptop"}`))
+	r1.Host = "127.0.0.1:7901"
+	r1.Header.Set("Content-Type", "application/json")
+	r1.Header.Set("X-Crewbell-Key", ownerKey)
+	rr1 := httptest.NewRecorder()
+	srv.ServeHTTP(rr1, r1)
+	if rr1.Code != http.StatusOK {
+		t.Fatalf("expected 200 for Approve+note on agentless card, got %d %s", rr1.Code, rr1.Body.String())
+	}
+	gotSys, _ := st.GetInboxItem(itSys.ID)
+	if gotSys.Status != "resolved" || !strings.Contains(gotSys.Resolution, "Rotated on laptop") {
+		t.Fatalf("expected agentless card resolved with note kept, got %+v", gotSys)
+	}
+
+	// 2. Should 3: Phone route without typed:true must deliver short replies ("ok", "got it", "Done") on FYI cards.
+	ag, _ := st.CreateAgent(ctx, store.Agent{
+		CanonicalName: "Worker-Phone", Space: "work", CLIKind: "claude", RunStyle: "workday", Status: "sleeping",
+	})
+	for _, reply := range []string{"ok", "got it", "Done"} {
+		itFYI, _ := st.CreateInboxItem(ctx, store.InboxItem{
+			Kind: "fyi", AgentID: ag.ID, Space: "work", RefID: "stuck:" + ag.ID, Title: "Status update", Options: []string{"Dismiss"},
+		})
+		body, _ := json.Marshal(map[string]any{"resolution": reply})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/client/inbox/"+itFYI.ID+"/resolve", bytes.NewReader(body))
+		req.Host = "127.0.0.1:7901"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Crewbell-Key", ownerKey)
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("phone short reply %q failed: %d %s", reply, rr.Code, rr.Body.String())
+		}
+	}
+	var count int
+	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM deliveries WHERE target_agent_id=?`, ag.ID).Scan(&count)
+	if count != 3 {
+		t.Fatalf("expected 3 deliveries for short phone FYI replies (ok, got it, Done), got %d", count)
+	}
+	// Nit check: non-message RefID ("stuck:...") must NOT be stored in messages.reply_to.
+	var badReplyTo int
+	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM messages WHERE to_ref=? AND reply_to != ''`, ag.ID).Scan(&badReplyTo)
+	if badReplyTo != 0 {
+		t.Fatalf("expected empty reply_to for non-message ref_id, got %d non-empty", badReplyTo)
+	}
+
+	// 3. Nit check: scheduled offline agent returns sent_note indicating next scheduled run.
+	schedAg, _ := st.CreateAgent(ctx, store.Agent{
+		CanonicalName: "Daily-Job", Space: "work", CLIKind: "claude", RunStyle: "scheduled", Status: "sleeping",
+	})
+	itSched, _ := st.CreateInboxItem(ctx, store.InboxItem{
+		Kind: "fyi", AgentID: schedAg.ID, Space: "work", Title: "Daily summary", Options: []string{"Dismiss"},
+	})
+	rSched := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/inbox/"+itSched.ID+"/resolve",
+		bytes.NewBufferString(`{"resolution":"Adjust next run","typed":true}`))
+	rSched.Host = "127.0.0.1:7901"
+	rSched.Header.Set("Content-Type", "application/json")
+	rSched.Header.Set("X-Crewbell-Key", ownerKey)
+	rrSched := httptest.NewRecorder()
+	srv.ServeHTTP(rrSched, rSched)
+	var respSched map[string]any
+	_ = json.Unmarshal(rrSched.Body.Bytes(), &respSched)
+	if note, _ := respSched["sent_note"].(string); !strings.Contains(note, "next scheduled run") {
+		t.Fatalf("expected sent_note mentioning next scheduled run, got %+v", respSched)
+	}
+
+	// 4. Should 4: "Start fresh" + note on resume_missing card MUST start fresh (ResumeID=="") AND deliver note.
+	ctrl := &fakeControllerBackend{ready: true}
+	srv.SetLauncher(ctrl, "http://127.0.0.1:7901")
+	agMissing, _ := st.CreateAgent(ctx, store.Agent{
+		CanonicalName: "Missing-Chat", Space: "work", CLIKind: "claude", RunStyle: "workday",
+		Status: "offline", LastConversationID: "stale-conv-123",
+	})
+	itFresh, _ := st.CreateInboxItem(ctx, store.InboxItem{
+		Kind: "resume_missing", AgentID: agMissing.ID, Space: "work", Title: "Saved chat missing", Options: []string{"Start fresh", "Dismiss"},
+	})
+	rFresh := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/inbox/"+itFresh.ID+"/resolve",
+		bytes.NewBufferString(`{"resolution":"Start fresh","note":"Check the build log"}`))
+	rFresh.Host = "127.0.0.1:7901"
+	rFresh.Header.Set("Content-Type", "application/json")
+	rFresh.Header.Set("X-Crewbell-Key", ownerKey)
+	rrFresh := httptest.NewRecorder()
+	srv.ServeHTTP(rrFresh, rFresh)
+	if rrFresh.Code != http.StatusOK {
+		t.Fatalf("Start fresh + note failed: %d %s", rrFresh.Code, rrFresh.Body.String())
+	}
+	ctrl.mu.Lock()
+	launchedCount := len(ctrl.launched)
+	var resumeUsed string
+	if launchedCount > 0 {
+		resumeUsed = ctrl.launched[0].ResumeID
+	}
+	ctrl.mu.Unlock()
+	if launchedCount != 1 || resumeUsed != "" {
+		t.Fatalf("expected Start fresh + note to launch 1 fresh session (ResumeID==\"\"), got launches=%d resumeID=%q", launchedCount, resumeUsed)
+	}
+	var noteCount int
+	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM deliveries WHERE target_agent_id=?`, agMissing.ID).Scan(&noteCount)
+	if noteCount != 1 {
+		t.Fatalf("expected note queued for fresh session, got %d deliveries", noteCount)
+	}
+}

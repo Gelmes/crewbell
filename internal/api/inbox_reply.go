@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
@@ -10,12 +9,12 @@ import (
 )
 
 type inboxReplyTarget struct {
-	Agent        store.Agent
+	Agent            store.Agent
 	UsedLeadFallback bool
 }
 
-// isInboxNonAnswerButton reports whether rawRes is a plain dismiss or a predefined
-// non-answer action button on a non-question card.
+// isInboxNonAnswerButton reports whether rawRes is a plain dismiss, one of the card's
+// own predefined option buttons (on non-question cards), or canonical approval verbs.
 func isInboxNonAnswerButton(item store.InboxItem, rawRes string) bool {
 	r := strings.TrimSpace(rawRes)
 	if r == "" || isDismissResolution(r) {
@@ -30,8 +29,7 @@ func isInboxNonAnswerButton(item store.InboxItem, rawRes string) bool {
 		}
 	}
 	switch strings.ToLower(r) {
-	case "approve", "approved", "deny", "denied", "start fresh", "recovered",
-		"done", "cancel", "cancelled", "ok", "ack", "acknowledged", "got it":
+	case "approved", "denied":
 		return true
 	}
 	return false
@@ -41,8 +39,8 @@ func isInboxNonAnswerButton(item store.InboxItem, rawRes string) bool {
 // should send a message waking an agent.
 //   - Plain dismiss (with no note and typedFlag==false) sends nothing.
 //   - Predefined non-answer buttons on non-question cards (with no note and typedFlag==false) send nothing.
-//   - Typed replies (typedFlag==true, non-empty rawNote, or freeform text on any card) ALWAYS deliver.
-//   - Question card answers (button or typed, other than plain dismiss) ALWAYS deliver.
+//   - Typed replies (typedFlag==true, non-empty rawNote, or freeform text on any card) deliver.
+//   - Question card answers (button or typed, other than plain dismiss) deliver when an agent is behind the card.
 func shouldDeliverInboxReply(item store.InboxItem, rawRes, rawNote string, typedFlag bool, hasMirrorFallback bool) bool {
 	res := strings.TrimSpace(rawRes)
 	note := strings.TrimSpace(rawNote)
@@ -52,7 +50,7 @@ func shouldDeliverInboxReply(item store.InboxItem, rawRes, rawNote string, typed
 	if typedFlag || note != "" {
 		return res != "" || note != ""
 	}
-	hasAgent := (strings.TrimSpace(item.AgentID) != "" && strings.TrimSpace(item.AgentID) != "user") || hasMirrorFallback
+	hasAgent := hasInboxAgent(item, hasMirrorFallback)
 	if item.Kind == "question" {
 		return hasAgent && res != ""
 	}
@@ -60,6 +58,25 @@ func shouldDeliverInboxReply(item store.InboxItem, rawRes, rawNote string, typed
 		return false
 	}
 	return !isInboxNonAnswerButton(item, res)
+}
+
+func hasInboxAgent(item store.InboxItem, hasMirrorFallback bool) bool {
+	if hasMirrorFallback {
+		return true
+	}
+	id := strings.TrimSpace(item.AgentID)
+	return id != "" && id != "user"
+}
+
+// isButtonWithNoteOnAgentlessCard reports whether the owner pressed a non-answer button
+// AND attached a note on a card with no agent behind it (e.g. push_key_approval,
+// webauthn_approval, workflow_gate). In that case the button must still execute even if
+// there is no space lead to notify; the note is kept on the card and reported to the UI.
+func isButtonWithNoteOnAgentlessCard(item store.InboxItem, rawRes, rawNote string, hasMirrorFallback bool) bool {
+	return !hasInboxAgent(item, hasMirrorFallback) &&
+		strings.TrimSpace(rawRes) != "" &&
+		strings.TrimSpace(rawNote) != "" &&
+		isInboxNonAnswerButton(item, rawRes)
 }
 
 func (s *Server) findActiveSpaceLead(spaceName string) (store.Agent, bool) {
@@ -135,23 +152,40 @@ func formatInboxReplyText(item store.InboxItem, resolution string, usedLeadFallb
 	return fmt.Sprintf("Owner answered (%s%s): %s", item.ID, suffix, resolution)
 }
 
-func (s *Server) deliverInboxReply(ctx context.Context, item store.InboxItem, target inboxReplyTarget) (string, error) {
-	_, err := s.broker.Send(ctx, delivery.Message{
+func inboxMessageReplyTo(refID string) string {
+	ref := strings.TrimSpace(refID)
+	if len(ref) > 1 && ref[0] == 'm' {
+		for i := 1; i < len(ref); i++ {
+			if ref[i] < '0' || ref[i] > '9' {
+				return ""
+			}
+		}
+		return ref
+	}
+	return ""
+}
+
+func buildInboxReplyMessage(item store.InboxItem, resolution string, target inboxReplyTarget) delivery.Message {
+	return delivery.Message{
 		FromAgentID: "user",
 		FromName:    "user",
 		ToKind:      "agent",
 		ToRef:       target.Agent.ID,
 		Kind:        "message",
-		ReplyTo:     item.RefID,
-		Text:        formatInboxReplyText(item, item.Resolution, target.UsedLeadFallback),
+		ReplyTo:     inboxMessageReplyTo(item.RefID),
+		Text:        formatInboxReplyText(item, resolution, target.UsedLeadFallback),
 		Wake:        true,
-	})
-	if err != nil {
-		return "", err
 	}
+}
+
+func inboxReplyDisplayTarget(target inboxReplyTarget) (sentTo string, sentNote string) {
 	name := strings.TrimSpace(target.Agent.CanonicalName)
 	if name == "" {
 		name = target.Agent.ID
 	}
-	return name, nil
+	if strings.EqualFold(strings.TrimSpace(target.Agent.RunStyle), "scheduled") &&
+		!strings.EqualFold(strings.TrimSpace(target.Agent.Status), "online") {
+		return name, fmt.Sprintf("Queued for %s (next scheduled run)", name)
+	}
+	return name, ""
 }

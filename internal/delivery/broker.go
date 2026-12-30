@@ -264,6 +264,88 @@ func (b *Broker) Send(ctx context.Context, msg Message) (Message, error) {
 	return msg, nil
 }
 
+// ResolveInboxAndSend atomically resolves an open inbox item and (when msg != nil) inserts
+// the reply message and delivery row in the same SQLite transaction. After commit, it
+// notifies inbox subscribers, pushes SSE, and (unless deferWake is true) triggers wake.
+func (b *Broker) ResolveInboxAndSend(ctx context.Context, inboxID, resolution string, msg *Message, deferWake bool) (store.InboxItem, Message, error) {
+	now := time.Now().Unix()
+	var resolved store.InboxItem
+	var sent Message
+	var targetID string
+	if msg != nil {
+		sent = *msg
+		if sent.Ts == 0 {
+			sent.Ts = now
+		}
+		if sent.Kind == "" {
+			sent.Kind = "message"
+		}
+		if sent.ToKind == "" {
+			sent.ToKind = "agent"
+		}
+		if sent.Files == nil {
+			sent.Files = []string{}
+		}
+	}
+	optsRaw, _ := json.Marshal(sent.Options)
+	filesRaw, _ := json.Marshal(sent.Files)
+
+	err := b.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		var txErr error
+		resolved, txErr = store.ResolveInboxItemTx(tx, inboxID, resolution)
+		if txErr != nil {
+			return txErr
+		}
+		if msg == nil {
+			return nil
+		}
+		id, err := store.NextIDTx(tx, "msg", "m")
+		if err != nil {
+			return err
+		}
+		sent.ID = id
+		if _, err := tx.Exec(`
+			INSERT INTO messages(id, ts, from_agent_id, from_name, to_kind, to_ref, kind, text, expects_reply,
+				reply_to, task_id, options_json, files_json, wake, default_value, default_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sent.ID, sent.Ts, sent.FromAgentID, sent.FromName, sent.ToKind, sent.ToRef, sent.Kind, sent.Text,
+			boolInt(sent.ExpectsReply), sent.ReplyTo, sent.TaskID, string(optsRaw), string(filesRaw), boolInt(sent.Wake),
+			sent.DefaultValue, sent.DefaultAt); err != nil {
+			return err
+		}
+		if sent.ToKind == "agent" && sent.ToRef != "" {
+			targetID = sent.ToRef
+			if _, err := tx.Exec(`INSERT INTO deliveries(msg_id, target_agent_id, state, next_retry_at) VALUES(?, ?, 'queued', ?)`,
+				sent.ID, targetID, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return store.InboxItem{}, Message{}, err
+	}
+
+	b.store.NotifyInbox(resolved)
+	if msg != nil {
+		b.mu.Lock()
+		msgCB := b.onMessage
+		deliverCB := b.onDeliver
+		b.mu.Unlock()
+		if msgCB != nil {
+			msgCB(sent)
+		}
+		if targetID != "" {
+			b.pushIfLive(targetID, sent)
+			if sent.Wake && !deferWake && deliverCB != nil {
+				go deliverCB(targetID, sent)
+			}
+		}
+		b.log.Info("msg.send", "id", sent.ID, "from", sent.FromAgentID, "to_kind", sent.ToKind, "to", sent.ToRef)
+	}
+	return resolved, sent, nil
+}
+
 func (b *Broker) pushIfLive(agentID string, msg Message) {
 	b.mu.Lock()
 	s := b.streams[agentID]

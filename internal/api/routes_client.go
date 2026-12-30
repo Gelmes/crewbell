@@ -641,17 +641,26 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
+	var replyMsg *delivery.Message
 	var replyTarget *inboxReplyTarget
+	sentNote := ""
 	if existErr == nil && existing.Status == "open" && (!mirrored || mirrorFallbackMeta != nil) &&
 		shouldDeliverInboxReply(existing, rawRes, rawNote, body.Typed, mirrorFallbackMeta != nil) {
 		t, tErr := s.resolveInboxReplyTarget(existing, mirrorFallbackMeta)
 		if tErr != nil {
-			writeErr(w, http.StatusUnprocessableEntity, tErr.Error())
-			return
+			if isButtonWithNoteOnAgentlessCard(existing, rawRes, rawNote, mirrorFallbackMeta != nil) {
+				sentNote = "Saved note on card (no active agent or space lead to notify)"
+			} else {
+				writeErr(w, http.StatusUnprocessableEntity, tErr.Error())
+				return
+			}
+		} else {
+			replyTarget = &t
+			m := buildInboxReplyMessage(existing, body.Resolution, t)
+			replyMsg = &m
 		}
-		replyTarget = &t
 	}
-	item, err := s.store.ResolveInboxItem(r.Context(), id, strings.TrimSpace(body.Resolution))
+	item, _, err := s.broker.ResolveInboxAndSend(r.Context(), id, strings.TrimSpace(body.Resolution), replyMsg, false)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "inbox item not found")
 		return
@@ -669,17 +678,15 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if replyTarget != nil {
-		if toName, sendErr := s.deliverInboxReply(r.Context(), item, *replyTarget); sendErr != nil {
-			writeErr(w, http.StatusInternalServerError, "reply delivery failed: "+sendErr.Error())
-			return
-		} else {
-			sentTo = toName
-		}
+		sentTo, sentNote = inboxReplyDisplayTarget(*replyTarget)
 	}
 	s.log.Info("inbox.resolve", "item", item.ID, "kind", item.Kind, "resolution", item.Resolution, "via", "client")
 	resp := map[string]any{"item": formatClientInboxItem(item)}
 	if sentTo != "" {
 		resp["sent_to"] = sentTo
+	}
+	if sentNote != "" {
+		resp["sent_note"] = sentNote
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

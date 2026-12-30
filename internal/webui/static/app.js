@@ -750,7 +750,9 @@ async function resolveInbox(id, resolution, cardEl, btnEl, itemKind, extraNote) 
       resolvingIds.delete(id);
       refreshInboxOnly();
     });
-    if (res && res.sent_to) {
+    if (res && res.sent_note) {
+      showToast(res.sent_note);
+    } else if (res && res.sent_to) {
       showToast(`Sent to ${res.sent_to}`);
     } else {
       showToast(`Resolved ${id}: ${noteToSend ? `${resolution} (+ note)` : resolution}`);
