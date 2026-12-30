@@ -288,6 +288,7 @@ func (b *Broker) PullDue(ctx context.Context, agentID string) ([]Message, error)
 			WHERE d.target_agent_id = ?
 			  AND d.state IN ('queued', 'pushed', 'delivered_transport')
 			  AND d.next_retry_at <= ?
+			  AND m.handled = 0
 			  AND (? - m.ts) < ?
 			ORDER BY m.ts ASC`, agentID, now, now, MaxDeliveryAgeS)
 		if err != nil {
@@ -383,9 +384,9 @@ func (b *Broker) DeliveryState(agentID, msgID string) (string, error) {
 	return state, err
 }
 
-// ListUnseen returns non-expired deliveries for agentID still in queued, pushed, or
-// delivered_transport state without advancing retry backoff. Used after promoted or
-// fresh starts so SessionStart's PullDue/Ack(transport) cannot hide a waiting wake.
+// ListUnseen returns non-expired, unhandled deliveries for agentID still in queued,
+// pushed, or delivered_transport state without advancing retry backoff. Wakeable
+// messages are ordered first (then chronologically) so an FYI never precedes a request.
 func (b *Broker) ListUnseen(ctx context.Context, agentID string) ([]Message, error) {
 	now := time.Now().Unix()
 	rows, err := b.store.DB().QueryContext(ctx, `
@@ -394,8 +395,43 @@ func (b *Broker) ListUnseen(ctx context.Context, agentID string) ([]Message, err
 		FROM deliveries d JOIN messages m ON m.id = d.msg_id
 		WHERE d.target_agent_id = ?
 		  AND d.state IN ('queued', 'pushed', 'delivered_transport')
+		  AND m.handled = 0
 		  AND (? - m.ts) < ?
-		ORDER BY m.ts ASC`, agentID, now, MaxDeliveryAgeS)
+		ORDER BY m.wake DESC, m.ts ASC`, agentID, now, MaxDeliveryAgeS)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var m Message
+		var optsRaw string
+		var exp, wake int
+		if err := rows.Scan(&m.ID, &m.Ts, &m.FromAgentID, &m.FromName, &m.ToKind, &m.ToRef, &m.Kind,
+			&m.Text, &exp, &m.ReplyTo, &m.TaskID, &optsRaw, &wake); err != nil {
+			return nil, err
+		}
+		m.ExpectsReply, m.Wake = exp != 0, wake != 0
+		_ = json.Unmarshal([]byte(optsRaw), &m.Options)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ListDeliveredTransport returns non-expired, unhandled deliveries for agentID that
+// are currently in delivered_transport state (already injected into session context),
+// ordered with wakeable messages first and then chronologically.
+func (b *Broker) ListDeliveredTransport(ctx context.Context, agentID string) ([]Message, error) {
+	now := time.Now().Unix()
+	rows, err := b.store.DB().QueryContext(ctx, `
+		SELECT m.id, m.ts, m.from_agent_id, m.from_name, m.to_kind, m.to_ref, m.kind, m.text,
+		       m.expects_reply, m.reply_to, m.task_id, m.options_json, m.wake
+		FROM deliveries d JOIN messages m ON m.id = d.msg_id
+		WHERE d.target_agent_id = ?
+		  AND d.state = 'delivered_transport'
+		  AND m.handled = 0
+		  AND (? - m.ts) < ?
+		ORDER BY m.wake DESC, m.ts ASC`, agentID, now, MaxDeliveryAgeS)
 	if err != nil {
 		return nil, err
 	}
@@ -462,6 +498,14 @@ func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []stri
 					"closed by agent: "+reason, time.Now().Unix(), mid)
 			}
 			if _, err := tx.Exec(`UPDATE messages SET handled=1, inbox_done=1, close_reason=? WHERE id=?`, reason, mid); err != nil {
+				return err
+			}
+			now := time.Now().Unix()
+			if _, err := tx.Exec(`
+				UPDATE deliveries
+				SET state = 'completed',
+				    acked_at = CASE WHEN acked_at = 0 THEN ? ELSE acked_at END
+				WHERE msg_id = ? AND state NOT IN ('completed', 'dead_letter')`, now, mid); err != nil {
 				return err
 			}
 			closed = append(closed, mid)

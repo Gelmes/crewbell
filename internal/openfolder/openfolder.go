@@ -199,7 +199,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		if err != nil {
 			return res, err
 		}
-		return attachAgentFlow(ctx, opts, hubKey, chosen, res)
+		return attachAgentFlow(ctx, opts, hubKey, chosen, allAgents, res)
 	}
 
 	// 7. --new direct new-agent flow.
@@ -230,7 +230,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		if idx == len(matches) {
 			return createAndAttachFlow(ctx, opts, hubKey, folder, matches, nearestParentAgents, allAgents, promptChoice, promptLine, res)
 		}
-		return attachAgentFlow(ctx, opts, hubKey, matches[idx], res)
+		return attachAgentFlow(ctx, opts, hubKey, matches[idx], allAgents, res)
 	}
 
 	// 9. No agent in this folder: say so, name nearest parent if any (never auto-pick), offer new agent.
@@ -257,7 +257,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	return res, nil
 }
 
-func attachAgentFlow(ctx context.Context, opts Options, hubKey string, ag store.Agent, res Result) (Result, error) {
+func attachAgentFlow(ctx context.Context, opts Options, hubKey string, ag store.Agent, knownAgents []store.Agent, res Result) (Result, error) {
 	// Always call /v1/agents/{id}/start first rather than trusting cached status="online":
 	// if the terminal is live, StartAgent returns already_online with the live ref without
 	// launching a second copy; if the terminal died or exited, StartAgent clears the stale
@@ -306,7 +306,7 @@ func attachAgentFlow(ctx context.Context, opts Options, hubKey string, ag store.
 
 	fmt.Fprintln(opts.Out, DetachHintLine)
 
-	restoreTab := renameHerdrTabForAttach(ctx, opts, currentTermID, ag.CanonicalName)
+	restoreTab := renameHerdrTabForAttach(ctx, opts, currentTermID, ag.CanonicalName, knownAgents)
 	defer restoreTab()
 
 	attachFn := opts.Attach
@@ -387,7 +387,7 @@ func createAndAttachFlow(
 		return res, fmt.Errorf("create agent %q: %w", name, err)
 	}
 	res.CreatedAgent = true
-	return attachAgentFlow(ctx, opts, hubKey, created, res)
+	return attachAgentFlow(ctx, opts, hubKey, created, append(allAgents, created), res)
 }
 
 func resolveOpenAgentFilter(ref string, folderMatches, eligible, all []store.Agent) (store.Agent, error) {

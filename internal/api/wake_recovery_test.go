@@ -1360,3 +1360,391 @@ func TestPromoteWakeQueueDeliversWaitingMessage(t *testing.T) {
 		t.Fatalf("expected schedule last_status=fired after promoted wake, got %q", got.LastStatus)
 	}
 }
+
+func TestMultiMessageWakeNudgesAllWaitingWithWakeFirstAndSkipsClosed(t *testing.T) {
+	runCase := func(t *testing.T, fyiFirst bool) {
+		t.Helper()
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		log, _ := events.Open("")
+		srv := api.New(st, log)
+		srv.SetWakeTiming(3*time.Second, 15*time.Millisecond)
+		ownerKey := srv.HubKey()
+
+		// Fill 1/1 cap with Alpha so we can cleanly queue multiple messages for Beta before Beta starts.
+		setReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7901/v1/settings", bytes.NewBufferString(`{"max_live_agents":1}`))
+		setReq.Host = "127.0.0.1:7901"
+		setReq.Header.Set("Content-Type", "application/json")
+		setReq.Header.Set("X-Crewbell-Key", ownerKey)
+		srv.ServeHTTP(httptest.NewRecorder(), setReq)
+
+		var mu sync.Mutex
+		launchSeq := 0
+		betaToken := ""
+		betaRef := ""
+		betaStatus := "starting"
+		var betaSends []string
+		hb := &launcher.HerdrBackend{
+			HCPath:     "/bin/hc",
+			ClaudePath: "/bin/claude",
+			RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if len(args) >= 1 && args[0] == "run" {
+					launchSeq++
+					ref := fmt.Sprintf("t%d", launchSeq)
+					if launchSeq == 2 {
+						betaRef = ref
+						for _, a := range args {
+							if strings.HasPrefix(a, "CREWBELL_TOKEN=") {
+								betaToken = strings.TrimPrefix(a, "CREWBELL_TOKEN=")
+							}
+						}
+					}
+					return []byte(fmt.Sprintf(`{"address":%q}`, ref)), nil
+				}
+				if len(args) >= 2 && args[0] == "get" {
+					if args[1] == betaRef {
+						return []byte(`{"state":"live","status":{"state":"` + betaStatus + `"}}`), nil
+					}
+					return []byte(`{"state":"live","status":{"state":"idle"}}`), nil
+				}
+				if len(args) >= 1 && args[0] == "send" {
+					if args[len(args)-2] == betaRef {
+						betaSends = append(betaSends, args[len(args)-1])
+					}
+					return []byte(`{"started":true}`), nil
+				}
+				return nil, nil
+			},
+		}
+		srv.SetLauncher(hb, "http://127.0.0.1:7901")
+
+		alpha, _ := st.CreateAgent(context.Background(), store.Agent{
+			CanonicalName: "Alpha", Space: "projects", CLIKind: "claude",
+			RunStyle: "workday", Status: "sleeping",
+		})
+		beta, _ := st.CreateAgent(context.Background(), store.Agent{
+			CanonicalName: "Beta", Space: "projects", CLIKind: "claude",
+			RunStyle: "workday", Status: "sleeping",
+		})
+		if _, err := srv.StartAgent(context.Background(), alpha.ID, false, true); err != nil {
+			t.Fatal(err)
+		}
+
+		postMsg := func(text string, wake bool) string {
+			body, _ := json.Marshal(map[string]any{
+				"to_kind": "agent",
+				"to_ref":  beta.ID,
+				"text":    text,
+				"wake":    wake,
+			})
+			r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/messages", bytes.NewReader(body))
+			r.Host = "127.0.0.1:7901"
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("X-Crewbell-Key", ownerKey)
+			rr := httptest.NewRecorder()
+			srv.ServeHTTP(rr, r)
+			if rr.Code != http.StatusOK && rr.Code != http.StatusCreated {
+				t.Fatalf("post message failed: %d %s", rr.Code, rr.Body.String())
+			}
+			var out struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(rr.Body.Bytes(), &out)
+			return out.ID
+		}
+
+		var firstID, secondID string
+		if fyiFirst {
+			// FYI (wake:false) queued ahead of the real request (wake:true).
+			firstID = postMsg("FYI note", false)
+			secondID = postMsg("Real request", true)
+		} else {
+			// Two wakeable messages waiting.
+			firstID = postMsg("First request", true)
+			secondID = postMsg("Second request", true)
+		}
+
+		// Sleep Alpha -> promoteWakeQueue launches Beta.
+		if err := srv.SleepAgent(context.Background(), alpha.ID, "done", ""); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			tok := betaToken
+			mu.Unlock()
+			if tok != "" {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		mu.Lock()
+		tok := betaToken
+		mu.Unlock()
+		if tok == "" {
+			t.Fatal("expected Beta to launch on promotion")
+		}
+
+		betaCall := func(method, path, body string) *httptest.ResponseRecorder {
+			r := httptest.NewRequest(method, "http://127.0.0.1:7901"+path, bytes.NewBufferString(body))
+			r.Host = "127.0.0.1:7901"
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Authorization", "Bearer "+tok)
+			r.Header.Set("X-Crewbell-PID", "7171")
+			rr := httptest.NewRecorder()
+			srv.ServeHTTP(rr, r)
+			return rr
+		}
+
+		// SessionStart pulls all waiting messages and acks transport.
+		rrPull := betaCall(http.MethodPost, "/v1/deliveries/pull", `{}`)
+		var pulled struct {
+			Messages []struct {
+				ID string `json:"id"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(rrPull.Body.Bytes(), &pulled)
+		var pulledIDs []string
+		for _, m := range pulled.Messages {
+			pulledIDs = append(pulledIDs, m.ID)
+		}
+		if len(pulledIDs) != 2 {
+			t.Fatalf("expected 2 messages in SessionStart pull, got %v", pulledIDs)
+		}
+		ackPayload, _ := json.Marshal(map[string]any{"ids": pulledIDs, "stage": "transport"})
+		betaCall(http.MethodPost, "/v1/deliveries/ack", string(ackPayload))
+
+		// Beta becomes idle -> nudge MUST name both waiting IDs, with wake messages first.
+		mu.Lock()
+		betaStatus = "idle"
+		mu.Unlock()
+
+		sendDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(sendDeadline) {
+			mu.Lock()
+			n := len(betaSends)
+			mu.Unlock()
+			if n > 0 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		time.Sleep(100 * time.Millisecond)
+
+		mu.Lock()
+		gotSends := append([]string(nil), betaSends...)
+		mu.Unlock()
+		if len(gotSends) != 1 {
+			t.Fatalf("expected exactly 1 combined nudge, got %d: %v", len(gotSends), gotSends)
+		}
+		var expected string
+		if fyiFirst {
+			expected = fmt.Sprintf("Please handle cb:%s and cb:%s above.", secondID, firstID)
+		} else {
+			expected = fmt.Sprintf("Please handle cb:%s and cb:%s above.", firstID, secondID)
+		}
+		if gotSends[0] != expected {
+			t.Fatalf("expected nudge %q, got %q", expected, gotSends[0])
+		}
+
+		// UserPromptSubmit acks both IDs as seen_in_turn; Stop returns 0 messages.
+		seenPayload, _ := json.Marshal(map[string]any{"ids": pulledIDs, "stage": "seen_in_turn"})
+		betaCall(http.MethodPost, "/v1/deliveries/ack", string(seenPayload))
+		rrStop := betaCall(http.MethodPost, "/v1/deliveries/pull", `{"confirm_transport":true}`)
+		var stopPulled struct {
+			Messages []struct {
+				ID string `json:"id"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(rrStop.Body.Bytes(), &stopPulled)
+		if len(stopPulled.Messages) != 0 {
+			t.Fatalf("expected 0 messages on Stop, got %+v", stopPulled.Messages)
+		}
+	}
+
+	t.Run("two wake messages", func(t *testing.T) { runCase(t, false) })
+	t.Run("FYI ahead of wake request", func(t *testing.T) { runCase(t, true) })
+}
+
+func TestClosedBeforeReadMessageNotDeliveredOrNudged(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	srv.SetWakeTiming(3*time.Second, 15*time.Millisecond)
+	ownerKey := srv.HubKey()
+
+	setReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:7901/v1/settings", bytes.NewBufferString(`{"max_live_agents":1}`))
+	setReq.Host = "127.0.0.1:7901"
+	setReq.Header.Set("Content-Type", "application/json")
+	setReq.Header.Set("X-Crewbell-Key", ownerKey)
+	srv.ServeHTTP(httptest.NewRecorder(), setReq)
+
+	var mu sync.Mutex
+	launchSeq := 0
+	alphaToken := ""
+	betaToken := ""
+	betaRef := ""
+	betaStatus := "starting"
+	var betaSends []string
+	hb := &launcher.HerdrBackend{
+		HCPath:     "/bin/hc",
+		ClaudePath: "/bin/claude",
+		RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(args) >= 1 && args[0] == "run" {
+				launchSeq++
+				ref := fmt.Sprintf("t%d", launchSeq)
+				tok := ""
+				for _, a := range args {
+					if strings.HasPrefix(a, "CREWBELL_TOKEN=") {
+						tok = strings.TrimPrefix(a, "CREWBELL_TOKEN=")
+					}
+				}
+				if launchSeq == 1 {
+					alphaToken = tok
+				} else if launchSeq == 2 {
+					betaRef = ref
+					betaToken = tok
+				}
+				return []byte(fmt.Sprintf(`{"address":%q}`, ref)), nil
+			}
+			if len(args) >= 2 && args[0] == "get" {
+				if args[1] == betaRef {
+					return []byte(`{"state":"live","status":{"state":"` + betaStatus + `"}}`), nil
+				}
+				return []byte(`{"state":"live","status":{"state":"idle"}}`), nil
+			}
+			if len(args) >= 1 && args[0] == "send" {
+				if args[len(args)-2] == betaRef {
+					betaSends = append(betaSends, args[len(args)-1])
+				}
+				return []byte(`{"started":true}`), nil
+			}
+			return nil, nil
+		},
+	}
+	srv.SetLauncher(hb, "http://127.0.0.1:7901")
+
+	alpha, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Alpha", Space: "projects", CLIKind: "claude",
+		RunStyle: "workday", Status: "sleeping",
+	})
+	beta, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Beta", Space: "projects", CLIKind: "claude",
+		RunStyle: "workday", Status: "sleeping",
+	})
+	if _, err := srv.StartAgent(context.Background(), alpha.ID, false, true); err != nil {
+		t.Fatal(err)
+	}
+
+	postMsg := func(text string, wake bool) string {
+		body, _ := json.Marshal(map[string]any{"to_kind": "agent", "to_ref": beta.ID, "text": text, "wake": wake})
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/messages", bytes.NewReader(body))
+		r.Host = "127.0.0.1:7901"
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Crewbell-Key", ownerKey)
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, r)
+		var out struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(rr.Body.Bytes(), &out)
+		return out.ID
+	}
+
+	keepID := postMsg("Keep this request", true)
+	closedID := postMsg("Close this before Beta reads it", true)
+
+	// Alpha closes closedID via /v1/threads/close before Beta starts or reads it.
+	closeBody, _ := json.Marshal(map[string]any{"ids": []string{closedID}, "reason": "superseded"})
+	closeReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/threads/close", bytes.NewReader(closeBody))
+	closeReq.Host = "127.0.0.1:7901"
+	closeReq.Header.Set("Content-Type", "application/json")
+	closeReq.Header.Set("Authorization", "Bearer "+alphaToken)
+	closeReq.Header.Set("X-Crewbell-PID", "8181")
+	rrClose := httptest.NewRecorder()
+	srv.ServeHTTP(rrClose, closeReq)
+	if rrClose.Code != http.StatusOK {
+		t.Fatalf("close_thread failed: %d %s", rrClose.Code, rrClose.Body.String())
+	}
+
+	// Sleep Alpha -> Beta launches via promoteWakeQueue.
+	if err := srv.SleepAgent(context.Background(), alpha.ID, "done", ""); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		tok := betaToken
+		mu.Unlock()
+		if tok != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	tok := betaToken
+	mu.Unlock()
+
+	betaCall := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://127.0.0.1:7901"+path, bytes.NewBufferString(body))
+		r.Host = "127.0.0.1:7901"
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set("X-Crewbell-PID", "8282")
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, r)
+		return rr
+	}
+
+	// SessionStart pull MUST NOT return closedID.
+	rrPull := betaCall(http.MethodPost, "/v1/deliveries/pull", `{}`)
+	var pulled struct {
+		Messages []struct {
+			ID string `json:"id"`
+		} `json:"messages"`
+	}
+	_ = json.Unmarshal(rrPull.Body.Bytes(), &pulled)
+	if len(pulled.Messages) != 1 || pulled.Messages[0].ID != keepID {
+		t.Fatalf("expected only keepID=%s in SessionStart pull (not closedID=%s), got %+v", keepID, closedID, pulled.Messages)
+	}
+	ackPayload, _ := json.Marshal(map[string]any{"ids": []string{keepID}, "stage": "transport"})
+	betaCall(http.MethodPost, "/v1/deliveries/ack", string(ackPayload))
+
+	mu.Lock()
+	betaStatus = "idle"
+	mu.Unlock()
+
+	sendDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(sendDeadline) {
+		mu.Lock()
+		n := len(betaSends)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	gotSends := append([]string(nil), betaSends...)
+	mu.Unlock()
+	if len(gotSends) != 1 {
+		t.Fatalf("expected 1 nudge, got %d: %v", len(gotSends), gotSends)
+	}
+	expected := fmt.Sprintf("Please handle cb:%s above.", keepID)
+	if gotSends[0] != expected {
+		t.Fatalf("closed message must not be nudged; expected %q, got %q", expected, gotSends[0])
+	}
+}

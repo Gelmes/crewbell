@@ -362,44 +362,94 @@ func isSafeNotReadyError(err error) bool {
 //   alert the owner (redacted screen on card, no screen in push), mark agent "stuck",
 //   mark schedule "wake_failed", and watch read-only until ready.
 // - Uncertain sends (failed while/after typing): NEVER retry automatically; alert the owner.
+func formatNudgeMessage(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	refs := make([]string, len(ids))
+	for i, id := range ids {
+		refs[i] = "cb:" + id
+	}
+	switch len(refs) {
+	case 1:
+		return fmt.Sprintf("Please handle %s above.", refs[0])
+	case 2:
+		return fmt.Sprintf("Please handle %s and %s above.", refs[0], refs[1])
+	default:
+		return fmt.Sprintf("Please handle %s, and %s above.", strings.Join(refs[:len(refs)-1], ", "), refs[len(refs)-1])
+	}
+}
+
+// buildNudge returns a short nudge naming every unhandled delivered_transport message
+// currently waiting in session context for agentID, with wake messages first.
+func (s *Server) buildNudge(ctx context.Context, agentID string, msg delivery.Message) (string, []string) {
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	waiting, err := s.broker.ListDeliveredTransport(qCtx, agentID)
+	cancel()
+	var wakeIDs, otherIDs []string
+	seen := map[string]bool{}
+	if err == nil {
+		for _, w := range waiting {
+			if w.ID == "" || seen[w.ID] {
+				continue
+			}
+			seen[w.ID] = true
+			if w.Wake {
+				wakeIDs = append(wakeIDs, w.ID)
+			} else {
+				otherIDs = append(otherIDs, w.ID)
+			}
+		}
+	}
+	if msg.ID != "" && !seen[msg.ID] {
+		if msg.Wake {
+			wakeIDs = append([]string{msg.ID}, wakeIDs...)
+		} else {
+			otherIDs = append(otherIDs, msg.ID)
+		}
+	}
+	ids := append(wakeIDs, otherIDs...)
+	return formatNudgeMessage(ids), ids
+}
+
 // sendWithStateCheck waits for terminal readiness (when supported by ReadyWaker) and ALWAYS
 // re-checks delivery state right before typing:
 //   - seen_in_turn / completed -> skips typing completely (returns skipped=true, nil)
-//   - delivered_transport      -> sends only a short nudge referencing cb:ID
+//   - delivered_transport      -> sends a short nudge naming every waiting delivered_transport cb:ID (wake first)
 //   - queued / pushed / ""     -> sends the full framed message
-func (s *Server) sendWithStateCheck(ctx context.Context, agentID, ref string, msg delivery.Message, waker launcher.Waker) (skipped bool, nudgeOnly bool, err error) {
+func (s *Server) sendWithStateCheck(ctx context.Context, agentID, ref string, msg delivery.Message, waker launcher.Waker) (skipped bool, nudgeOnly bool, nudgedIDs []string, err error) {
 	if s.isWakeDelivered(msg.ID) {
-		return true, false, nil
+		return true, false, nil, nil
 	}
 	if rw, ok := waker.(launcher.ReadyWaker); ok {
 		readyState, rErr := rw.WaitReady(ctx, ref)
 		if rErr != nil {
-			return false, false, rErr
+			return false, false, nil, rErr
 		}
 		if s.isWakeDelivered(msg.ID) {
-			return true, false, nil
+			return true, false, nil, nil
 		}
 		state, _ := s.broker.DeliveryState(agentID, msg.ID)
 		if state == "seen_in_turn" || state == "completed" {
-			return true, false, nil
+			return true, false, nil, nil
 		}
 		textToSend := formatFramedMessage(msg)
 		if state == "delivered_transport" {
 			nudgeOnly = true
-			textToSend = fmt.Sprintf("Please handle cb:%s above.", msg.ID)
+			textToSend, nudgedIDs = s.buildNudge(ctx, agentID, msg)
 		}
-		return false, nudgeOnly, rw.SendReady(ctx, ref, readyState, textToSend)
+		return false, nudgeOnly, nudgedIDs, rw.SendReady(ctx, ref, readyState, textToSend)
 	}
 	state, _ := s.broker.DeliveryState(agentID, msg.ID)
 	if state == "seen_in_turn" || state == "completed" {
-		return true, false, nil
+		return true, false, nil, nil
 	}
 	textToSend := formatFramedMessage(msg)
 	if state == "delivered_transport" {
 		nudgeOnly = true
-		textToSend = fmt.Sprintf("Please handle cb:%s above.", msg.ID)
+		textToSend, nudgedIDs = s.buildNudge(ctx, agentID, msg)
 	}
-	return false, nudgeOnly, waker.Send(ctx, ref, textToSend)
+	return false, nudgeOnly, nudgedIDs, waker.Send(ctx, ref, textToSend)
 }
 
 func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
@@ -458,7 +508,7 @@ func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), s.wakeTimeout())
-	skipped, _, err := s.sendWithStateCheck(ctx, agentID, ref, msg, waker)
+	skipped, _, nudgedIDs, err := s.sendWithStateCheck(ctx, agentID, ref, msg, waker)
 	cancel()
 	if err != nil {
 		s.log.Info("wake.error", "agent", agentID, "terminal", ref, "err", err.Error())
@@ -512,6 +562,9 @@ func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
 	}
 
 	s.markWakeDelivered(msg.ID)
+	for _, id := range nudgedIDs {
+		s.markWakeDelivered(id)
+	}
 	s.markLaunchReady(agentID, s.currentAgentGen(agentID))
 	if schedID != "" {
 		s.markScheduleDelivered(schedID, "")
@@ -761,7 +814,7 @@ func (s *Server) flushPendingWakes(agentID, ref string, waker launcher.Waker) bo
 		}
 
 		sendCtx, cancel := context.WithTimeout(context.Background(), s.wakeTimeout())
-		skipped, nudgeOnly, err := s.sendWithStateCheck(sendCtx, agentID, ref, pw.msg, waker)
+		skipped, nudgeOnly, nudgedIDs, err := s.sendWithStateCheck(sendCtx, agentID, ref, pw.msg, waker)
 		cancel()
 		if err != nil {
 			if !isSafeNotReadyError(err) {
@@ -776,6 +829,9 @@ func (s *Server) flushPendingWakes(agentID, ref string, waker launcher.Waker) bo
 		}
 
 		s.markWakeDelivered(pw.msg.ID)
+		for _, id := range nudgedIDs {
+			s.markWakeDelivered(id)
+		}
 		if !skipped && !nudgeOnly {
 			ackCtx, ackCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = s.broker.Ack(ackCtx, agentID, []string{pw.msg.ID}, "transport", nil)

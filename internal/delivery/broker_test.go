@@ -140,3 +140,36 @@ func TestConfirmTransportSeenAndInboxSpaceInheritance(t *testing.T) {
 		t.Fatalf("expected 0 due msgs after ConfirmTransportSeen, got %d", len(dueAfter))
 	}
 }
+
+func TestCloseThreadCancelsUndeliveredMessage(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	a1, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "sender", Space: "projects"})
+	a2, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "receiver", Space: "projects"})
+	b := NewBroker(st, nil)
+
+	m, err := b.Send(ctx, Message{FromAgentID: a1.ID, FromName: "sender", ToKind: "agent", ToRef: a2.ID, Text: "Cancel me", Wake: true})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	closed, err := b.CloseThreads(ctx, a1.ID, []string{m.ID}, "no longer needed")
+	if err != nil || len(closed) != 1 {
+		t.Fatalf("close_thread failed: closed=%v err=%v", closed, err)
+	}
+	if state, _ := b.DeliveryState(a2.ID, m.ID); state != "completed" {
+		t.Fatalf("expected delivery state completed after close_thread, got %q", state)
+	}
+	if due, _ := b.PullDue(ctx, a2.ID); len(due) != 0 {
+		t.Fatalf("closed message must not be returned by PullDue, got %+v", due)
+	}
+	if unseen, _ := b.ListUnseen(ctx, a2.ID); len(unseen) != 0 {
+		t.Fatalf("closed message must not be counted as waiting in ListUnseen, got %+v", unseen)
+	}
+	if dt, _ := b.ListDeliveredTransport(ctx, a2.ID); len(dt) != 0 {
+		t.Fatalf("closed message must not appear in ListDeliveredTransport, got %+v", dt)
+	}
+}

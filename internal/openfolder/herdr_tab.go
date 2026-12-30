@@ -10,9 +10,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/crewbell/crewbell/internal/store"
 )
 
-const herdrTabTimeout = 2 * time.Second
+const (
+	herdrTabTimeout   = 2 * time.Second
+	herdrTabWaitDelay = 200 * time.Millisecond
+)
 
 type herdrAppList struct {
 	Spaces []herdrAppSpace `json:"spaces"`
@@ -66,7 +71,10 @@ func herdrAppRunner(opts Options) func(ctx context.Context, args ...string) ([]b
 		return nil
 	}
 	return func(ctx context.Context, args ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, bin, args...).Output()
+		cmd := exec.CommandContext(ctx, bin, args...)
+		// Bound how long cmd.Output waits for inherited stdout/stderr pipes to close if a child lingers.
+		cmd.WaitDelay = herdrTabWaitDelay
+		return cmd.Output()
 	}
 }
 
@@ -119,6 +127,21 @@ func isUnnamedHerdrTab(name string, zeroBasedIdx int) bool {
 	return n == "" || n == strconv.Itoa(zeroBasedIdx+1)
 }
 
+// isKnownAgentTabName reports whether name matches any known agent's canonical name
+// (e.g. a leftover tab name from a previously killed `crewbell open`).
+func isKnownAgentTabName(name string, knownAgents []store.Agent) bool {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return false
+	}
+	for _, a := range knownAgents {
+		if strings.EqualFold(n, strings.TrimSpace(a.CanonicalName)) {
+			return true
+		}
+	}
+	return false
+}
+
 func callHerdrTabRename(ctx context.Context, runFn func(context.Context, ...string) ([]byte, error), tabID, newName string) error {
 	tabID = strings.TrimSpace(tabID)
 	if tabID == "" {
@@ -143,10 +166,10 @@ func callHerdrTabRename(ctx context.Context, runFn func(context.Context, ...stri
 // Rules:
 //   - Only renames the tab holding currentTermID (always passing its explicit id); never touches spaces.
 //   - Leaves tabs with multiple terminals (split panes) alone.
-//   - Leaves tabs that already have a custom name alone.
+//   - Leaves tabs that already have a custom name alone; a tab name matching a known agent's name counts as ours.
 //   - On restore, returns the tab to its number (name: "") ONLY if its name is still agentName.
 //   - Best effort with short timeouts: missing herdr-app, no matching tab, or any error is ignored.
-func renameHerdrTabForAttach(ctx context.Context, opts Options, currentTermID, agentName string) func() {
+func renameHerdrTabForAttach(ctx context.Context, opts Options, currentTermID, agentName string, knownAgents []store.Agent) func() {
 	noop := func() {}
 	currentTermID = strings.TrimSpace(currentTermID)
 	targetName := strings.TrimSpace(agentName)
@@ -169,12 +192,14 @@ func renameHerdrTabForAttach(ctx context.Context, opts Options, currentTermID, a
 	if len(tab.Terminals) != 1 {
 		return noop
 	}
-	// Leave tabs that already have a custom name alone.
-	if !isUnnamedHerdrTab(tab.Name, idx) {
+	// Leave tabs that already have a custom name alone; unnamed tabs and leftover known-agent names count as ours.
+	if !isUnnamedHerdrTab(tab.Name, idx) && !isKnownAgentTabName(tab.Name, knownAgents) {
 		return noop
 	}
-	if err := callHerdrTabRename(ctx, runFn, tab.ID, targetName); err != nil {
-		return noop
+	if strings.TrimSpace(tab.Name) != targetName {
+		if err := callHerdrTabRename(ctx, runFn, tab.ID, targetName); err != nil {
+			return noop
+		}
 	}
 	tabID := tab.ID
 	return func() {
