@@ -98,20 +98,20 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		DayEndCutoff          *string                                `json:"day_end_cutoff"`
-		MaxLiveAgents         *int                                   `json:"max_live_agents"`
+		DayEndCutoff          *string                                 `json:"day_end_cutoff"`
+		MaxLiveAgents         *int                                    `json:"max_live_agents"`
 		RuntimeModels         map[string]ondemand.RuntimeModelCatalog `json:"runtime_models"`
-		PairBaseURL           *string                                `json:"pair_base_url"`
-		ClientOrigins         *string                                `json:"client_origins"`
-		WebAuthnRPID          *string                                `json:"webauthn_rp_id"`
-		WebAuthnOrigin        *string                                `json:"webauthn_origin"`
-		VAPIDSubject          *string                                `json:"vapid_subject"`
-		AppDir                *string                                `json:"app_dir"`
-		PeerlinkMirrorEnabled *bool                                  `json:"peerlink_mirror_enabled"`
-		PeerlinkMirrorURL     *string                                `json:"peerlink_mirror_url"`
-		PeerlinkMirrorToken   *string                                `json:"peerlink_mirror_token"`
-		FileDeniedDirs        *string                                `json:"file_denied_dirs"`
-		FileAllowedRoots      *string                                `json:"file_allowed_roots"`
+		PairBaseURL           *string                                 `json:"pair_base_url"`
+		ClientOrigins         *string                                 `json:"client_origins"`
+		WebAuthnRPID          *string                                 `json:"webauthn_rp_id"`
+		WebAuthnOrigin        *string                                 `json:"webauthn_origin"`
+		VAPIDSubject          *string                                 `json:"vapid_subject"`
+		AppDir                *string                                 `json:"app_dir"`
+		PeerlinkMirrorEnabled *bool                                   `json:"peerlink_mirror_enabled"`
+		PeerlinkMirrorURL     *string                                 `json:"peerlink_mirror_url"`
+		PeerlinkMirrorToken   *string                                 `json:"peerlink_mirror_token"`
+		FileDeniedDirs        *string                                 `json:"file_denied_dirs"`
+		FileAllowedRoots      *string                                 `json:"file_allowed_roots"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -481,14 +481,26 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 	if live >= capLimit {
 		if !ownerOverride {
 			s.enqueueWake(a.ID)
-			_, _ = s.store.CreateInboxItem(ctx, store.InboxItem{
-				Kind:    "fyi",
-				AgentID: a.ID,
-				Space:   a.Space,
-				RefID:   "cap:" + a.ID,
-				Title:   fmt.Sprintf("%s queued (live cap %d/%d reached)", a.CanonicalName, live, capLimit),
-				Body:    fmt.Sprintf("Agent %s has queued mail waiting for a live slot. Sleep an idle agent or raise max_live_agents.", a.CanonicalName),
-			})
+			capRef := "cap:" + a.ID
+			hasOpenCapCard := false
+			if openItems, err := s.store.ListInbox("open"); err == nil {
+				for _, it := range openItems {
+					if it.RefID == capRef {
+						hasOpenCapCard = true
+						break
+					}
+				}
+			}
+			if !hasOpenCapCard {
+				_, _ = s.store.CreateInboxItem(ctx, store.InboxItem{
+					Kind:    "fyi",
+					AgentID: a.ID,
+					Space:   a.Space,
+					RefID:   capRef,
+					Title:   fmt.Sprintf("%s queued (live cap %d/%d reached)", a.CanonicalName, live, capLimit),
+					Body:    fmt.Sprintf("Agent %s has queued mail waiting for a live slot. Sleep an idle agent or raise max_live_agents.", a.CanonicalName),
+				})
+			}
 			return map[string]any{"status": "queued_cap", "agent_id": a.ID, "live": live, "max_live_agents": capLimit}, nil
 		}
 		warning = fmt.Sprintf("exceeded max_live_agents (%d/%d) via owner override", live+1, capLimit)
@@ -970,9 +982,39 @@ func (s *Server) handleReleaseBatch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "released": nonNil(released), "blocked": nonNil(blocked)})
 }
 
+func (s *Server) setAgentStopping(agentID string, stopping bool) {
+	s.termMu.Lock()
+	if stopping {
+		s.stoppingAgents[agentID] = true
+	} else {
+		delete(s.stoppingAgents, agentID)
+	}
+	s.termMu.Unlock()
+}
+
+func (s *Server) isAgentStopping(agentID string) bool {
+	s.termMu.Lock()
+	v := s.stoppingAgents[agentID]
+	s.termMu.Unlock()
+	return v
+}
+
 // SleepAgent puts a live agent to sleep temporarily (preserving agent_id, name, session, and handoff),
 // then promotes the oldest agent waiting in the max_live_agents FIFO queue.
 func (s *Server) SleepAgent(ctx context.Context, agentID, reason, handoffText string) error {
+	// Serialize SleepAgent with StartAgent so a waking message arriving while the agent is
+	// going to sleep waits for the old terminal to stop and then launches a fresh terminal cleanly.
+	startMu := s.agentStartLock(agentID)
+	startMu.Lock()
+	unlocked := false
+	unlockStart := func() {
+		if !unlocked {
+			unlocked = true
+			startMu.Unlock()
+		}
+	}
+	defer unlockStart()
+
 	a, err := s.store.GetAgent(agentID)
 	if err != nil {
 		return err
@@ -1000,19 +1042,54 @@ func (s *Server) SleepAgent(ctx context.Context, agentID, reason, handoffText st
 	})
 
 	ref := s.getTerminal(a.ID)
+
+	// Snapshot already-unread messages before sleep begins so an older unread waking message
+	// (e.g. when the owner presses Sleep or day_end fires) does not immediately re-wake the agent.
+	preSleepUnseen := make(map[string]bool)
+	if existing, err := s.broker.ListUnseen(ctx, a.ID); err == nil {
+		for _, m := range existing {
+			preSleepUnseen[m.ID] = true
+		}
+	}
+
+	// Atomically fence all active launch tokens and mark the agent sleeping BEFORE stopping
+	// the terminal. Late hooks from the dying process are rejected (cannot flip status back
+	// to "online" or pull/ack new messages) and nothing is typed into the dying terminal.
+	s.setAgentStopping(a.ID, true)
+	defer s.setAgentStopping(a.ID, false)
+	if ref != "" {
+		s.setTerminal(a.ID, "")
+	}
+	if err := s.identity.FenceAndSleep(ctx, a.ID); err != nil {
+		_, _ = s.store.UpdateAgentFields(ctx, a.ID, func(ag *store.Agent) {
+			ag.Status = "sleeping"
+			ag.Busy = false
+		})
+	}
+	s.broker.Fence(a.ID, a.ActiveGeneration+1)
+
 	if ref != "" {
 		if ctrl, ok := s.launcher.(launcher.Controller); ok {
 			_ = ctrl.Stop(ctx, ref)
 		}
-		s.setTerminal(a.ID, "")
 	}
-	// Fence active generation and mark sleeping (not permanently retired).
-	_, _ = s.store.UpdateAgentFields(ctx, a.ID, func(ag *store.Agent) {
-		ag.Status = "sleeping"
-		ag.Busy = false
-	})
-	s.broker.Fence(a.ID, a.ActiveGeneration+1)
+	// Re-assert sleeping state and fenced launches after stop, before releasing the start lock.
+	_ = s.identity.FenceAndSleep(ctx, a.ID)
+	s.setAgentStopping(a.ID, false)
+	unlockStart()
+
 	s.log.Info("agent.sleep", "agent", a.ID, "reason", reason, "handoff_source", source)
+
+	// If a NEW waking message arrived while we were stopping, wake this agent back up
+	// so it never sits asleep with an unhandled waking message.
+	if msgs, err := s.broker.ListUnseen(ctx, a.ID); err == nil {
+		for _, m := range msgs {
+			if m.Wake && !preSleepUnseen[m.ID] {
+				go s.deliverOrRecover(a.ID, m)
+				return nil
+			}
+		}
+	}
 
 	// Promote next agent in FIFO wake queue if a slot is now free.
 	s.promoteWakeQueue(ctx)
@@ -1460,6 +1537,17 @@ func (s *Server) SleepAgentScheduled(ctx context.Context, agentID, reason string
 		}
 	}
 	return s.SleepAgent(ctx, agentID, reason, "")
+}
+
+func (s *Server) isInWakeQueue(agentID string) bool {
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	for _, id := range s.wakeQueue {
+		if id == agentID {
+			return true
+		}
+	}
+	return false
 }
 
 // FIFO wake queue helpers for max_live_agents cap.

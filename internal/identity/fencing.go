@@ -202,6 +202,33 @@ func (m *Manager) HandleRuntimeContinuation(ctx context.Context, fromAgentID, in
 }
 
 // Retire marks an agent retired and immediately fences its active generation (no 30s ghost window).
+// FenceAndSleep atomically fences all active launch tokens for an agent and marks it sleeping,
+// so late hooks from the dying process cannot authenticate, pull deliveries, or flip status back to 'online'.
+func (m *Manager) FenceAndSleep(ctx context.Context, agentID string) error {
+	now := time.Now().Unix()
+	var fencedGen int64
+	err := m.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		var curGen int64
+		if err := tx.QueryRow(`SELECT active_generation FROM agents WHERE id = ?`, agentID).Scan(&curGen); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return store.ErrNotFound
+			}
+			return err
+		}
+		fencedGen = curGen + 1
+		if _, err := tx.Exec(`UPDATE launches SET fenced_at = ? WHERE agent_id = ? AND fenced_at = 0`, now, agentID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE agents SET status = 'sleeping', busy = 0 WHERE id = ?`, agentID)
+		return err
+	})
+	if err == nil && m.onFence != nil {
+		m.onFence(agentID, fencedGen)
+	}
+	return err
+}
+
+// Retire permanently retires an agent and fences all its launches.
 func (m *Manager) Retire(ctx context.Context, agentID string) error {
 	now := time.Now().Unix()
 	var fencedGen int64

@@ -27,27 +27,29 @@ import (
 
 // Server exposes Crewbell's versioned /v1 REST + SSE + MCP HTTP endpoints.
 type Server struct {
-	store         *store.Store
-	identity      *identity.Manager
-	broker        *delivery.Broker
-	mcp           *mcp.Server
-	pipelines     *pipelines.Runner
-	workflows     *workflows.Manager
-	schedules     *schedules.Runner
-	auth          *AuthGuard
-	launcher      launcher.Backend
-	baseURL       string
-	homeDir       string
+	store                     *store.Store
+	identity                  *identity.Manager
+	broker                    *delivery.Broker
+	mcp                       *mcp.Server
+	pipelines                 *pipelines.Runner
+	workflows                 *workflows.Manager
+	schedules                 *schedules.Runner
+	auth                      *AuthGuard
+	launcher                  launcher.Backend
+	baseURL                   string
+	homeDir                   string
 	termMu                    sync.Mutex
 	terminals                 map[string]string // agent_id -> terminal_ref
+	stoppingAgents            map[string]bool   // agent_id -> true while SleepAgent is stopping its terminal
 	startMuMapMu              sync.Mutex
 	startLocks                map[string]*sync.Mutex // per-agent lock serializing StartAgent
-	freshLaunches map[string]bool   // agent_id -> inject Start Context Pack on next SessionStart
-	turnCtxHash   map[string]string // "agent_id:gen" -> sha256 of last injected turn context
-	wakeQueue        []string                 // FIFO wake queue when max_live_agents cap is reached
+	freshLaunches             map[string]bool        // agent_id -> inject Start Context Pack on next SessionStart
+	turnCtxHash               map[string]string      // "agent_id:gen" -> sha256 of last injected turn context
+	wakeQueue                 []string               // FIFO wake queue when max_live_agents cap is reached
 	wakeMu                    sync.Mutex
 	agentSendMu               map[string]*sync.Mutex   // agent_id -> serializes check + send + markWakeDelivered
 	pendingWakes              map[string][]pendingWake // agent_id -> waiting messages to deliver once ready
+	stuckRecoverAttempts      map[string]int           // msg_id -> number of RecoverStuckWakes attempts (capped at 3)
 	wakeDelivered             map[string]bool          // msg_id -> already delivered or uncertain (never re-type)
 	recoveryWatchers          map[string]string        // agent_id -> terminal_ref being watched
 	launchReady               map[string]bool          // "agent_id:gen" -> true once this launch has been ready (idle/done/auth hook)
@@ -56,26 +58,26 @@ type Server struct {
 	recoveryPollDur           time.Duration            // optional override for tests
 	launchTimeoutDur          time.Duration            // optional override for tests (default 30s)
 	allowTempFileRootsForTest bool                     // test-only hook so t.TempDir() under AppData\Local\Temp can be used in unit tests
-	pairMu        sync.Mutex
-	pairCodes     map[string]pairCodeEntry
-	pushMu        sync.Mutex
-	pushSender    *webpush.Sender
-	webauthnMu    sync.Mutex
-	waChallenges  map[string]webAuthnChallengeEntry
+	pairMu                    sync.Mutex
+	pairCodes                 map[string]pairCodeEntry
+	pushMu                    sync.Mutex
+	pushSender                *webpush.Sender
+	webauthnMu                sync.Mutex
+	waChallenges              map[string]webAuthnChallengeEntry
 	mirrorMu                  sync.Mutex
 	mirrorMisses              map[string]int
 	peerlinkProbeFn           func() bool // optional test override for :7899 reachability
-	embedMu       sync.Mutex
-	embedder      embed.Embedder
-	ramCacheMu    sync.Mutex
-	ramCacheMB    map[string]int // agent_id -> last sampled process tree RAM MB
-	ramCacheAt    time.Time
-	ramSampling   bool
-	clientBus     *clientEventBus
-	log           *events.Logger
-	startedAt     time.Time
-	onStop        func()
-	mux           *http.ServeMux
+	embedMu                   sync.Mutex
+	embedder                  embed.Embedder
+	ramCacheMu                sync.Mutex
+	ramCacheMB                map[string]int // agent_id -> last sampled process tree RAM MB
+	ramCacheAt                time.Time
+	ramSampling               bool
+	clientBus                 *clientEventBus
+	log                       *events.Logger
+	startedAt                 time.Time
+	onStop                    func()
+	mux                       *http.ServeMux
 }
 
 func New(st *store.Store, log *events.Logger) *Server {
@@ -87,26 +89,28 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	broker := delivery.NewBroker(st, log)
 	mgr.OnFence(broker.Fence)
 	s := &Server{
-		store:         st,
-		identity:      mgr,
-		broker:        broker,
-		mcp:           mcp.NewWithServices(st, broker, mgr),
-		auth:          NewAuthGuard(hubKey),
-		terminals:        make(map[string]string),
-		startLocks:       make(map[string]*sync.Mutex),
-		freshLaunches:    make(map[string]bool),
-		turnCtxHash:      make(map[string]string),
-		pendingWakes:     make(map[string][]pendingWake),
-		wakeDelivered:    make(map[string]bool),
-		recoveryWatchers: make(map[string]string),
-		launchReady:      make(map[string]bool),
-		schedMsgMap:      make(map[string]string),
-		pairCodes:     make(map[string]pairCodeEntry),
-		waChallenges:  make(map[string]webAuthnChallengeEntry),
-		clientBus:     newClientEventBus(),
-		log:           log,
-		startedAt:     time.Now(),
-		mux:           http.NewServeMux(),
+		store:                st,
+		identity:             mgr,
+		broker:               broker,
+		mcp:                  mcp.NewWithServices(st, broker, mgr),
+		auth:                 NewAuthGuard(hubKey),
+		terminals:            make(map[string]string),
+		stoppingAgents:       make(map[string]bool),
+		startLocks:           make(map[string]*sync.Mutex),
+		freshLaunches:        make(map[string]bool),
+		turnCtxHash:          make(map[string]string),
+		pendingWakes:         make(map[string][]pendingWake),
+		stuckRecoverAttempts: make(map[string]int),
+		wakeDelivered:        make(map[string]bool),
+		recoveryWatchers:     make(map[string]string),
+		launchReady:          make(map[string]bool),
+		schedMsgMap:          make(map[string]string),
+		pairCodes:            make(map[string]pairCodeEntry),
+		waChallenges:         make(map[string]webAuthnChallengeEntry),
+		clientBus:            newClientEventBus(),
+		log:                  log,
+		startedAt:            time.Now(),
+		mux:                  http.NewServeMux(),
 	}
 	s.auth.SetStore(st)
 	// Single choke-point hooks: every InboxItem create/resolve and every Broker message

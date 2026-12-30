@@ -202,6 +202,10 @@ func (s *Server) handlePullDeliveries(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.isAgentStopping(l.AgentID) {
+		writeJSON(w, http.StatusOK, map[string]any{"messages": []delivery.Message{}})
+		return
+	}
 	var body struct {
 		ConfirmTransport bool `json:"confirm_transport"`
 	}
@@ -221,6 +225,10 @@ func (s *Server) handlePullDeliveries(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAckDeliveries(w http.ResponseWriter, r *http.Request) {
 	l, ok := s.authLaunch(w, r)
 	if !ok {
+		return
+	}
+	if s.isAgentStopping(l.AgentID) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ignored": "stopping"})
 		return
 	}
 	var body struct {
