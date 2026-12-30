@@ -9,7 +9,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/crewbell/crewbell/internal/install"
 	"github.com/crewbell/crewbell/internal/lifecycle"
 	"github.com/crewbell/crewbell/internal/version"
 )
@@ -25,9 +24,6 @@ func runSupervise(args []string) {
 		fmt.Fprintf(os.Stderr, "crewbell supervise: %v\n", err)
 		os.Exit(1)
 	}
-	// Resolve app/current junction to the real app/builds/<id>/bin/crewbell.exe at startup
-	// so a crash-restart stays on the same build and never starts a staged-only build.
-	exe = install.ResolveRealExePath(exe)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

@@ -22,7 +22,6 @@ import (
 	"github.com/crewbell/crewbell/internal/api"
 	"github.com/crewbell/crewbell/internal/autostart"
 	"github.com/crewbell/crewbell/internal/events"
-	"github.com/crewbell/crewbell/internal/install"
 	"github.com/crewbell/crewbell/internal/launcher"
 	"github.com/crewbell/crewbell/internal/lifecycle"
 	"github.com/crewbell/crewbell/internal/mcp"
@@ -65,10 +64,6 @@ func main() {
 		runRestart(args)
 	case "autostart":
 		runAutostart(args)
-	case "install":
-		runInstall(args)
-	case "rollback":
-		runRollback(args)
 	case "import":
 		runImport(args)
 	case "import-avatars":
@@ -90,7 +85,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|supervise|open|web|pair|stop|restart|autostart|install|rollback|import|import-avatars|import-task-notes|project|inbox|mcp|exec|hook|status|version> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: crewbell <serve|supervise|open|web|pair|stop|restart|autostart|import|import-avatars|import-task-notes|project|inbox|mcp|exec|hook|status|version> [flags]")
 }
 
 func defaultHome() string {
@@ -569,8 +564,7 @@ func runAutostart(args []string) {
 	if fs.NArg() > 0 {
 		action = fs.Arg(0)
 	}
-	// Always write the fixed app/current path into Crewbell.vbs, never a repo build path.
-	exe := install.FixedExePath(*home)
+	exe, _ := os.Executable()
 	opts := autostart.Options{ExePath: exe, DataDir: *home, Port: *port}
 	switch action {
 	case "install":
@@ -595,137 +589,6 @@ func runAutostart(args []string) {
 		}
 		fmt.Printf("autostart installed=%v (%s)\n", ok, p)
 	}
-}
-
-func runInstall(args []string) {
-	fs := flag.NewFlagSet("install", flag.ExitOnError)
-	from := fs.String("from", "", "path to crewbell binary to install (default: current executable)")
-	pluginsDir := fs.String("plugins", "", "path to plugins directory containing claude-code/ and agy/ (default: auto-detect beside binary)")
-	buildID := fs.String("id", "", "build identifier (default: short sha256 of binary)")
-	home := fs.String("home", defaultHome(), "Crewbell data directory (default ~/.crewbell)")
-	port := fs.Int("port", version.DefaultPort, "hub port")
-	dryRun := fs.Bool("dry-run", false, "list every planned change without writing anything")
-	restart := fs.Bool("restart", false, "back up DB, switch app/current, sync plugins/launchers, and restart hub (omit to stage only)")
-	keep := fs.Int("keep", install.DefaultKeepBuilds, "minimum number of recent builds to keep (minimum 3)")
-	_ = fs.Parse(args)
-
-	srcExe := strings.TrimSpace(*from)
-	if srcExe == "" {
-		if exe, err := os.Executable(); err == nil {
-			srcExe = exe
-		}
-	}
-	pDir := strings.TrimSpace(*pluginsDir)
-	if pDir == "" && srcExe != "" {
-		cand := filepath.Join(filepath.Dir(srcExe), "..", "plugins")
-		if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
-			pDir = cand
-		}
-	}
-	userHome, _ := os.UserHomeDir()
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", *port)
-
-	rep, err := install.Install(context.Background(), install.InstallOptions{
-		SourceExe:  srcExe,
-		PluginsDir: pDir,
-		BuildID:    *buildID,
-		HomeDir:    *home,
-		UserHome:   userHome,
-		Port:       *port,
-		DryRun:     *dryRun,
-		Restart:    *restart,
-		KeepBuilds: *keep,
-		StopHub: func() error {
-			return stopHubForSwap(*home, baseURL)
-		},
-		StartHub: func(exePath string) error {
-			return startDetached(exePath, "supervise", "--port", fmt.Sprint(*port), "--home", *home)
-		},
-		CheckHealth: func() error {
-			return waitHubHealthForSwap(baseURL, 10*time.Second)
-		},
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "crewbell install: %v\n", err)
-		os.Exit(1)
-	}
-	b, _ := json.MarshalIndent(rep, "", "  ")
-	fmt.Println(string(b))
-}
-
-func runRollback(args []string) {
-	fs := flag.NewFlagSet("rollback", flag.ExitOnError)
-	to := fs.String("to", "", "target build ID to roll back to (default: previous active build)")
-	home := fs.String("home", defaultHome(), "Crewbell data directory (default ~/.crewbell)")
-	port := fs.Int("port", version.DefaultPort, "hub port")
-	dryRun := fs.Bool("dry-run", false, "list every planned change without writing anything")
-	restart := fs.Bool("restart", true, "stop hub, switch app/current + agy plugin, and restart hub")
-	_ = fs.Parse(args)
-
-	userHome, _ := os.UserHomeDir()
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", *port)
-
-	rep, err := install.Rollback(context.Background(), install.RollbackOptions{
-		TargetBuildID: *to,
-		HomeDir:       *home,
-		UserHome:      userHome,
-		Port:          *port,
-		DryRun:        *dryRun,
-		Restart:       *restart,
-		StopHub: func() error {
-			return stopHubForSwap(*home, baseURL)
-		},
-		StartHub: func(exePath string) error {
-			return startDetached(exePath, "supervise", "--port", fmt.Sprint(*port), "--home", *home)
-		},
-		CheckHealth: func() error {
-			return waitHubHealthForSwap(baseURL, 10*time.Second)
-		},
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "crewbell rollback: %v\n", err)
-		os.Exit(1)
-	}
-	b, _ := json.MarshalIndent(rep, "", "  ")
-	fmt.Println(string(b))
-}
-
-func stopHubForSwap(home, baseURL string) error {
-	k, err := api.LoadOrCreateHubKey(home)
-	if err != nil {
-		return err
-	}
-	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/shutdown", bytes.NewBufferString("{}"))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Crewbell-Key", k)
-	resp, err := http.DefaultClient.Do(req)
-	if err == nil {
-		_ = resp.Body.Close()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			st, _ := lifecycle.InspectHubLock(home)
-			if !st.Present || !st.Alive {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-	}
-	return err
-}
-
-func waitHubHealthForSwap(baseURL string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		resp, err := http.Get(baseURL + "/v1/health")
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return nil
-			}
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	return fmt.Errorf("hub did not become healthy at %s within %s", baseURL, timeout)
 }
 
 func runImport(args []string) {
