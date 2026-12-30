@@ -128,6 +128,16 @@ func TestDefaultGateTimeoutAtLeast60s(t *testing.T) {
 	if out1 != GateSkip {
 		t.Fatalf("expected exit 1 gate to skip, got %q", out1)
 	}
+	out2, _ := runGateWithTimeout(context.Background(), "", "exit 2", DefaultGateTimeout)
+	if out2 != GateError {
+		t.Fatalf("expected exit 2 gate to be gate_error (0=run, 1=skip, else=gate_error), got %q", out2)
+	}
+	if runtime.GOOS == "windows" {
+		outMissingPath, txt := runGateWithTimeout(context.Background(), "", `.\nonexistent_venv_xyz\Scripts\python.exe --version`, 15*time.Second)
+		if outMissingPath != GateError {
+			t.Fatalf("expected missing exe path ('cannot find the path') to be gate_error, got %q (out=%q)", outMissingPath, txt)
+		}
+	}
 }
 
 func TestWindowsGateCmdLinePreservesInnerQuotes(t *testing.T) {

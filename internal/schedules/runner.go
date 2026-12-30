@@ -104,7 +104,10 @@ func runGateWithTimeout(ctx context.Context, cwd, cmdStr string, timeout time.Du
 		if isGateCommandNotFoundExit(code, outStr) {
 			return GateError, fmt.Sprintf("gate command not found (exit %d): %s", code, outStr)
 		}
-		return GateSkip, outStr // clean non-zero exit -> normal skip
+		if code == 1 {
+			return GateSkip, outStr // clean exit 1 -> normal skip
+		}
+		return GateError, fmt.Sprintf("gate failed (exit %d): %s", code, outStr)
 	}
 	return GateError, "gate exec error: " + err.Error()
 }
