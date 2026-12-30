@@ -326,8 +326,9 @@ func (h *HerdrBackend) SendReady(ctx context.Context, terminalRef, readyState, t
 		if isHCNotFound(out, err) {
 			return fmt.Errorf("%w: %w (%s)", ErrTerminalNotReady, ErrTerminalNotFound, msg)
 		}
-		// If `hc send --if idle` refused because status changed before typing, treat as not ready (safe).
-		if strings.Contains(strings.ToLower(msg), "not idle") || strings.Contains(strings.ToLower(msg), "blocked") {
+		// If `hc send` explicitly refused before typing (not idle, blocked, or "nothing was typed"), treat as not ready (safe).
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "not idle") || strings.Contains(lower, "blocked") || strings.Contains(lower, "nothing was typed") {
 			return fmt.Errorf("%w: %v (%s)", ErrTerminalNotReady, err, msg)
 		}
 		return fmt.Errorf("%w: %v (%s)", ErrSendUncertain, err, msg)

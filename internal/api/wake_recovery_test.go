@@ -1647,12 +1647,13 @@ func TestClosedBeforeReadMessageNotDeliveredOrNudged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	postMsg := func(text string, wake bool) string {
+	postMsgAsAlpha := func(text string, wake bool) string {
 		body, _ := json.Marshal(map[string]any{"to_kind": "agent", "to_ref": beta.ID, "text": text, "wake": wake})
 		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/messages", bytes.NewReader(body))
 		r.Host = "127.0.0.1:7901"
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Crewbell-Key", ownerKey)
+		r.Header.Set("Authorization", "Bearer "+alphaToken)
+		r.Header.Set("X-Crewbell-PID", "8181")
 		rr := httptest.NewRecorder()
 		srv.ServeHTTP(rr, r)
 		var out struct {
@@ -1662,8 +1663,8 @@ func TestClosedBeforeReadMessageNotDeliveredOrNudged(t *testing.T) {
 		return out.ID
 	}
 
-	keepID := postMsg("Keep this request", true)
-	closedID := postMsg("Close this before Beta reads it", true)
+	keepID := postMsgAsAlpha("Keep this request", true)
+	closedID := postMsgAsAlpha("Close this before Beta reads it", true)
 
 	// Alpha closes closedID via /v1/threads/close before Beta starts or reads it.
 	closeBody, _ := json.Marshal(map[string]any{"ids": []string{closedID}, "reason": "superseded"})
@@ -1746,5 +1747,233 @@ func TestClosedBeforeReadMessageNotDeliveredOrNudged(t *testing.T) {
 	expected := fmt.Sprintf("Please handle cb:%s above.", keepID)
 	if gotSends[0] != expected {
 		t.Fatalf("closed message must not be nudged; expected %q, got %q", expected, gotSends[0])
+	}
+}
+
+func TestConcurrentWakesWithoutCapSendOnlyOneNudge(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	srv.SetWakeTiming(3*time.Second, 15*time.Millisecond)
+	ownerKey := srv.HubKey()
+
+	var mu sync.Mutex
+	betaToken := ""
+	betaStatus := "starting"
+	var sentTexts []string
+	hb := &launcher.HerdrBackend{
+		HCPath:     "/bin/hc",
+		ClaudePath: "/bin/claude",
+		RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(args) >= 1 && args[0] == "run" {
+				for _, a := range args {
+					if strings.HasPrefix(a, "CREWBELL_TOKEN=") {
+						betaToken = strings.TrimPrefix(a, "CREWBELL_TOKEN=")
+					}
+				}
+				return []byte(`{"address":"t200"}`), nil
+			}
+			if len(args) >= 2 && args[0] == "get" {
+				return []byte(`{"state":"live","status":{"state":"` + betaStatus + `"}}`), nil
+			}
+			if len(args) >= 1 && args[0] == "send" {
+				sentTexts = append(sentTexts, args[len(args)-1])
+				return []byte(`{"started":true}`), nil
+			}
+			return nil, nil
+		},
+	}
+	srv.SetLauncher(hb, "http://127.0.0.1:7901")
+
+	beta, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Beta", Space: "projects", CLIKind: "claude",
+		RunStyle: "workday", Status: "sleeping",
+	})
+
+	postMsg := func(text string) string {
+		body, _ := json.Marshal(map[string]any{"to_kind": "agent", "to_ref": beta.ID, "text": text, "wake": true})
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/messages", bytes.NewReader(body))
+		r.Host = "127.0.0.1:7901"
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Crewbell-Key", ownerKey)
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, r)
+		var out struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(rr.Body.Bytes(), &out)
+		return out.ID
+	}
+
+	// Send two wakeable messages back-to-back with a free slot (two concurrent deliverOrRecover goroutines).
+	m1 := postMsg("Concurrent job 1")
+	m2 := postMsg("Concurrent job 2")
+
+	// Wait for Beta launch.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		tok := betaToken
+		mu.Unlock()
+		if tok != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	tok := betaToken
+	mu.Unlock()
+	if tok == "" {
+		t.Fatal("expected Beta to launch")
+	}
+
+	betaCall := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://127.0.0.1:7901"+path, bytes.NewBufferString(body))
+		r.Host = "127.0.0.1:7901"
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set("X-Crewbell-PID", "9090")
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, r)
+		return rr
+	}
+
+	// SessionStart pulls both and acks transport while terminal is starting.
+	rrPull := betaCall(http.MethodPost, "/v1/deliveries/pull", `{}`)
+	var pulled struct {
+		Messages []struct {
+			ID string `json:"id"`
+		} `json:"messages"`
+	}
+	_ = json.Unmarshal(rrPull.Body.Bytes(), &pulled)
+	if len(pulled.Messages) != 2 {
+		t.Fatalf("expected 2 messages in SessionStart pull, got %+v", pulled.Messages)
+	}
+	ackBody, _ := json.Marshal(map[string]any{"ids": []string{m1, m2}, "stage": "transport"})
+	betaCall(http.MethodPost, "/v1/deliveries/ack", string(ackBody))
+
+	// Flip to idle -> BOTH concurrent wakes unblock WaitReady, but per-agent lock ensures ONLY 1 nudge is typed.
+	mu.Lock()
+	betaStatus = "idle"
+	mu.Unlock()
+
+	sendDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(sendDeadline) {
+		mu.Lock()
+		n := len(sentTexts)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	mu.Lock()
+	gotSends := append([]string(nil), sentTexts...)
+	mu.Unlock()
+	if len(gotSends) != 1 {
+		t.Fatalf("concurrent wakes without cap must type ONLY 1 combined nudge, got %d: %v", len(gotSends), gotSends)
+	}
+	if !strings.Contains(gotSends[0], "cb:"+m1) || !strings.Contains(gotSends[0], "cb:"+m2) {
+		t.Fatalf("expected combined nudge naming both %s and %s, got %q", m1, m2, gotSends[0])
+	}
+}
+
+func TestHCSendNothingWasTypedRetriesCleanlyAndFullTextNamesOtherTransport(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.New(st, log)
+	srv.SetWakeTiming(3*time.Second, 15*time.Millisecond)
+	ownerKey := srv.HubKey()
+
+	var mu sync.Mutex
+	sendAttempts := 0
+	var sentTexts []string
+	hb := &launcher.HerdrBackend{
+		HCPath:     "/bin/hc",
+		ClaudePath: "/bin/claude",
+		RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(args) >= 1 && args[0] == "run" {
+				return []byte(`{"address":"t201"}`), nil
+			}
+			if len(args) >= 2 && args[0] == "get" {
+				return []byte(`{"state":"live","status":{"state":"idle"}}`), nil
+			}
+			if len(args) >= 1 && args[0] == "send" {
+				sendAttempts++
+				if sendAttempts == 1 {
+					return []byte(`{"error":{"message":"still starting: its output has not settled","hint":"nothing was typed"}}`), fmt.Errorf("exit status 5")
+				}
+				sentTexts = append(sentTexts, args[len(args)-1])
+				return []byte(`{"started":true}`), nil
+			}
+			return nil, nil
+		},
+	}
+	srv.SetLauncher(hb, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName: "Scout", Space: "projects", CLIKind: "claude",
+		RunStyle: "workday", Status: "sleeping",
+	})
+
+	// Seed an older delivered_transport message (already in SessionStart context).
+	r1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/messages",
+		bytes.NewBufferString(`{"to_kind":"agent","to_ref":"`+ag.ID+`","text":"Earlier FYI","wake":false}`))
+	r1.Host = "127.0.0.1:7901"
+	r1.Header.Set("Content-Type", "application/json")
+	r1.Header.Set("X-Crewbell-Key", ownerKey)
+	rr1 := httptest.NewRecorder()
+	srv.ServeHTTP(rr1, r1)
+	var out1 struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rr1.Body.Bytes(), &out1)
+	_, _ = st.DB().Exec(`UPDATE deliveries SET state='delivered_transport' WHERE target_agent_id=? AND msg_id=?`, ag.ID, out1.ID)
+
+	// Send a wakeable message whose delivery state is still queued (full-text path).
+	r2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/messages",
+		bytes.NewBufferString(`{"to_kind":"agent","to_ref":"`+ag.ID+`","text":"Urgent full-text job","wake":true}`))
+	r2.Host = "127.0.0.1:7901"
+	r2.Header.Set("Content-Type", "application/json")
+	r2.Header.Set("X-Crewbell-Key", ownerKey)
+	srv.ServeHTTP(httptest.NewRecorder(), r2)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(sentTexts)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	mu.Lock()
+	attempts := sendAttempts
+	got := append([]string(nil), sentTexts...)
+	mu.Unlock()
+	if attempts != 2 || len(got) != 1 {
+		t.Fatalf("expected 1 retry after 'nothing was typed' (2 attempts, 1 success), got attempts=%d sent=%d", attempts, len(got))
+	}
+	if !strings.Contains(got[0], "Urgent full-text job") || !strings.Contains(got[0], "Also handle cb:"+out1.ID+" above.") {
+		t.Fatalf("expected full text plus 'Also handle cb:%s above.', got %q", out1.ID, got[0])
+	}
+	if openItems, _ := st.ListInbox("open"); len(openItems) != 0 {
+		t.Fatalf("safe 'nothing was typed' retry must NOT create Inbox alert cards, got %+v", openItems)
 	}
 }

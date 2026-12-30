@@ -331,7 +331,7 @@ func TestHerdrTabBestEffortOnErrorAndRestoresOnAttachError(t *testing.T) {
 	}
 }
 
-func TestHerdrTabKnownAgentNameCountsAsOurs(t *testing.T) {
+func TestHerdrTabLeavesNamedTabMatchingAgentNameAlone(t *testing.T) {
 	hub := newScratchHub(t)
 	ctx := context.Background()
 
@@ -341,65 +341,32 @@ func TestHerdrTabKnownAgentNameCountsAsOurs(t *testing.T) {
 	}
 	canonDir, _ := CanonicalDir(dir)
 	_, _ = hub.st.CreateAgent(ctx, store.Agent{
-		CanonicalName: "Scout", Space: "projects", Cwd: canonDir,
-		CLIKind: "claude", RunStyle: "workday", Status: "sleeping",
-	})
-	_, _ = hub.st.CreateAgent(ctx, store.Agent{
-		CanonicalName: "Insta-Graham", Space: "projects", Cwd: canonDir,
+		CanonicalName: "Tel Aviv", Space: "projects", Cwd: canonDir,
 		CLIKind: "claude", RunStyle: "workday", Status: "sleeping",
 	})
 
-	// 1. Tab left named "Scout" (from a killed crewbell open) -> opening "Insta-Graham" renames & restores to "".
-	app1 := &fakeHerdrApp{
+	app := &fakeHerdrApp{
 		spaces: []herdrAppSpace{{
 			ID: "sp1", Name: "Workers",
-			Tabs: []herdrAppTab{{ID: "tb1", Name: "Scout", Terminals: []herdrAppTerminal{{Terminal: "t60"}}}},
+			Tabs: []herdrAppTab{{ID: "tb1", Name: "Tel Aviv", Terminals: []herdrAppTerminal{{Terminal: "t19"}}}},
 		}},
 	}
 	var out bytes.Buffer
-	opts1 := baseOpts(hub, dir, &out)
-	opts1.AgentFilter = "Insta-Graham"
-	opts1.InHCTerminal = boolPtr(true)
-	opts1.HCTerminalID = "t60"
-	opts1.RunHerdrApp = app1.run
-	nameDuring := ""
-	opts1.Attach = func(_ context.Context, _ string) error {
-		app1.mu.Lock()
-		nameDuring = app1.spaces[0].Tabs[0].Name
-		app1.mu.Unlock()
-		return nil
+	opts := baseOpts(hub, dir, &out)
+	opts.AgentFilter = "Tel Aviv"
+	opts.InHCTerminal = boolPtr(true)
+	opts.HCTerminalID = "t19"
+	opts.RunHerdrApp = app.run
+	opts.Attach = func(_ context.Context, _ string) error { return nil }
+	if _, err := Run(ctx, opts); err != nil {
+		t.Fatalf("Run failed: %v", err)
 	}
-	if _, err := Run(ctx, opts1); err != nil {
-		t.Fatalf("Run 1 failed: %v", err)
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if len(app.renames) != 0 {
+		t.Fatalf("named tab matching an agent name must be left alone, got %+v", app.renames)
 	}
-	if nameDuring != "Insta-Graham" {
-		t.Fatalf("expected tab renamed to Insta-Graham, got %q", nameDuring)
+	if app.spaces[0].Tabs[0].Name != "Tel Aviv" {
+		t.Fatalf("expected Tel Aviv preserved, got %q", app.spaces[0].Tabs[0].Name)
 	}
-	app1.mu.Lock()
-	if len(app1.renames) != 2 || app1.renames[0]["name"] != "Insta-Graham" || app1.renames[1]["name"] != "" {
-		t.Fatalf("expected set+restore renames for stale known-agent tab, got %+v", app1.renames)
-	}
-	app1.mu.Unlock()
-
-	// 2. Tab left named "Insta-Graham" -> re-opening "Insta-Graham" skips redundant set-rename and restores to "" on detach.
-	app2 := &fakeHerdrApp{
-		spaces: []herdrAppSpace{{
-			ID: "sp1", Name: "Workers",
-			Tabs: []herdrAppTab{{ID: "tb1", Name: "Insta-Graham", Terminals: []herdrAppTerminal{{Terminal: "t60"}}}},
-		}},
-	}
-	opts2 := baseOpts(hub, dir, &out)
-	opts2.AgentFilter = "Insta-Graham"
-	opts2.InHCTerminal = boolPtr(true)
-	opts2.HCTerminalID = "t60"
-	opts2.RunHerdrApp = app2.run
-	opts2.Attach = func(_ context.Context, _ string) error { return nil }
-	if _, err := Run(ctx, opts2); err != nil {
-		t.Fatalf("Run 2 failed: %v", err)
-	}
-	app2.mu.Lock()
-	if len(app2.renames) != 1 || app2.renames[0]["name"] != "" {
-		t.Fatalf("expected only restore rename when tab already has agent name, got %+v", app2.renames)
-	}
-	app2.mu.Unlock()
 }

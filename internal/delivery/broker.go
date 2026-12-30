@@ -288,7 +288,6 @@ func (b *Broker) PullDue(ctx context.Context, agentID string) ([]Message, error)
 			WHERE d.target_agent_id = ?
 			  AND d.state IN ('queued', 'pushed', 'delivered_transport')
 			  AND d.next_retry_at <= ?
-			  AND m.handled = 0
 			  AND (? - m.ts) < ?
 			ORDER BY m.ts ASC`, agentID, now, now, MaxDeliveryAgeS)
 		if err != nil {
@@ -384,7 +383,7 @@ func (b *Broker) DeliveryState(agentID, msgID string) (string, error) {
 	return state, err
 }
 
-// ListUnseen returns non-expired, unhandled deliveries for agentID still in queued,
+// ListUnseen returns non-expired deliveries for agentID still in queued,
 // pushed, or delivered_transport state without advancing retry backoff. Wakeable
 // messages are ordered first (then chronologically) so an FYI never precedes a request.
 func (b *Broker) ListUnseen(ctx context.Context, agentID string) ([]Message, error) {
@@ -395,7 +394,6 @@ func (b *Broker) ListUnseen(ctx context.Context, agentID string) ([]Message, err
 		FROM deliveries d JOIN messages m ON m.id = d.msg_id
 		WHERE d.target_agent_id = ?
 		  AND d.state IN ('queued', 'pushed', 'delivered_transport')
-		  AND m.handled = 0
 		  AND (? - m.ts) < ?
 		ORDER BY m.wake DESC, m.ts ASC`, agentID, now, MaxDeliveryAgeS)
 	if err != nil {
@@ -418,7 +416,7 @@ func (b *Broker) ListUnseen(ctx context.Context, agentID string) ([]Message, err
 	return out, rows.Err()
 }
 
-// ListDeliveredTransport returns non-expired, unhandled deliveries for agentID that
+// ListDeliveredTransport returns non-expired deliveries for agentID that
 // are currently in delivered_transport state (already injected into session context),
 // ordered with wakeable messages first and then chronologically.
 func (b *Broker) ListDeliveredTransport(ctx context.Context, agentID string) ([]Message, error) {
@@ -429,7 +427,6 @@ func (b *Broker) ListDeliveredTransport(ctx context.Context, agentID string) ([]
 		FROM deliveries d JOIN messages m ON m.id = d.msg_id
 		WHERE d.target_agent_id = ?
 		  AND d.state = 'delivered_transport'
-		  AND m.handled = 0
 		  AND (? - m.ts) < ?
 		ORDER BY m.wake DESC, m.ts ASC`, agentID, now, MaxDeliveryAgeS)
 	if err != nil {
@@ -472,22 +469,38 @@ func (b *Broker) ConfirmTransportSeen(ctx context.Context, agentID string) error
 	})
 }
 
-// CloseThreads marks messages handled. Closing an unanswered user Inbox item requires a reason
-// and automatically posts a 1-line audited FYI notice to the user's Inbox.
+// CloseThreads closes threads with per-role authorization:
+//   - Owner (agentID == "") or sender cancels all undelivered copies and marks the message handled.
+//   - A recipient closes only its own delivery row (leaving other recipients untouched).
+//   - Any agent that is neither sender nor recipient is refused.
+// Closing an unanswered user Inbox item requires a reason and posts an audited FYI notice.
 func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []string, reason string) ([]string, error) {
 	reason = strings.TrimSpace(reason)
 	var closed []string
 	var userNotices []string
 	err := b.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		now := time.Now().Unix()
 		for _, mid := range msgIDs {
-			var toKind string
+			var fromAgentID, toKind string
 			var inboxDone int
-			err := tx.QueryRow(`SELECT to_kind, inbox_done FROM messages WHERE id = ?`, mid).Scan(&toKind, &inboxDone)
+			err := tx.QueryRow(`SELECT from_agent_id, to_kind, inbox_done FROM messages WHERE id = ?`, mid).Scan(&fromAgentID, &toKind, &inboxDone)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
 			if err != nil {
 				return err
+			}
+			isOwner := agentID == ""
+			isSender := agentID != "" && fromAgentID == agentID
+			isRecipient := false
+			if agentID != "" {
+				var dummy int
+				if rErr := tx.QueryRow(`SELECT 1 FROM deliveries WHERE msg_id = ? AND target_agent_id = ?`, mid, agentID).Scan(&dummy); rErr == nil {
+					isRecipient = true
+				}
+			}
+			if !isOwner && !isSender && !isRecipient {
+				return fmt.Errorf("permission denied: agent %s is neither sender nor recipient of %s", agentID, mid)
 			}
 			if toKind == "user" && inboxDone == 0 {
 				if reason == "" {
@@ -495,18 +508,35 @@ func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []stri
 				}
 				userNotices = append(userNotices, mid)
 				_, _ = tx.Exec(`UPDATE inbox_items SET status='dismissed', resolution=?, resolved_at=? WHERE ref_id=? AND status='open'`,
-					"closed by agent: "+reason, time.Now().Unix(), mid)
+					"closed by agent: "+reason, now, mid)
 			}
-			if _, err := tx.Exec(`UPDATE messages SET handled=1, inbox_done=1, close_reason=? WHERE id=?`, reason, mid); err != nil {
-				return err
-			}
-			now := time.Now().Unix()
-			if _, err := tx.Exec(`
-				UPDATE deliveries
-				SET state = 'completed',
-				    acked_at = CASE WHEN acked_at = 0 THEN ? ELSE acked_at END
-				WHERE msg_id = ? AND state NOT IN ('completed', 'dead_letter')`, now, mid); err != nil {
-				return err
+			if isOwner || isSender {
+				if _, err := tx.Exec(`UPDATE messages SET handled=1, inbox_done=1, close_reason=? WHERE id=?`, reason, mid); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(`
+					UPDATE deliveries
+					SET state = 'completed',
+					    acked_at = CASE WHEN acked_at = 0 THEN ? ELSE acked_at END
+					WHERE msg_id = ? AND state NOT IN ('completed', 'dead_letter')`, now, mid); err != nil {
+					return err
+				}
+			} else {
+				// Recipient closes only its own delivery row.
+				if _, err := tx.Exec(`
+					UPDATE deliveries
+					SET state = 'completed',
+					    seen_at = CASE WHEN seen_at = 0 THEN ? ELSE seen_at END,
+					    acked_at = CASE WHEN acked_at = 0 THEN ? ELSE acked_at END
+					WHERE msg_id = ? AND target_agent_id = ? AND state NOT IN ('completed', 'dead_letter')`, now, now, mid, agentID); err != nil {
+					return err
+				}
+				var remaining int
+				if err := tx.QueryRow(`SELECT COUNT(*) FROM deliveries WHERE msg_id = ? AND state NOT IN ('completed', 'dead_letter')`, mid).Scan(&remaining); err == nil && remaining == 0 {
+					if _, err := tx.Exec(`UPDATE messages SET handled=1, inbox_done=1, close_reason=? WHERE id=?`, reason, mid); err != nil {
+						return err
+					}
+				}
 			}
 			closed = append(closed, mid)
 		}

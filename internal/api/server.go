@@ -47,6 +47,7 @@ type Server struct {
 	turnCtxHash   map[string]string // "agent_id:gen" -> sha256 of last injected turn context
 	wakeQueue        []string                 // FIFO wake queue when max_live_agents cap is reached
 	wakeMu                    sync.Mutex
+	agentSendMu               map[string]*sync.Mutex   // agent_id -> serializes check + send + markWakeDelivered
 	pendingWakes              map[string][]pendingWake // agent_id -> waiting messages to deliver once ready
 	wakeDelivered             map[string]bool          // msg_id -> already delivered or uncertain (never re-type)
 	recoveryWatchers          map[string]string        // agent_id -> terminal_ref being watched

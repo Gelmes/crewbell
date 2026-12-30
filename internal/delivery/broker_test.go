@@ -173,3 +173,71 @@ func TestCloseThreadCancelsUndeliveredMessage(t *testing.T) {
 		t.Fatalf("closed message must not appear in ListDeliveredTransport, got %+v", dt)
 	}
 }
+
+func TestCloseThreadAuthorizationAndPerRecipient(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	a1, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "sender", Space: "projects"})
+	a2, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "rcpt1", Space: "projects"})
+	a3, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "rcpt2", Space: "projects"})
+	a4, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "bystander", Space: "other"})
+	b := NewBroker(st, nil)
+
+	// 1. Space announcement to a2 and a3: recipient a2 closing only closes its own copy.
+	ann, err := b.Send(ctx, Message{
+		FromAgentID: a1.ID, FromName: "sender", ToKind: "space", ToRef: "projects",
+		Kind: "announcement", Text: "Team update", Wake: true,
+	})
+	if err != nil {
+		t.Fatalf("send announcement: %v", err)
+	}
+	if _, err := b.CloseThreads(ctx, a2.ID, []string{ann.ID}, "done"); err != nil {
+		t.Fatalf("recipient close failed: %v", err)
+	}
+	if st2, _ := b.DeliveryState(a2.ID, ann.ID); st2 != "completed" {
+		t.Fatalf("expected a2 delivery completed, got %q", st2)
+	}
+	if due2, _ := b.PullDue(ctx, a2.ID); len(due2) != 0 {
+		t.Fatalf("expected 0 due for a2, got %d", len(due2))
+	}
+	if due3, _ := b.PullDue(ctx, a3.ID); len(due3) != 1 || due3[0].ID != ann.ID {
+		t.Fatalf("a3 must still receive announcement after a2 closed its copy, got %+v", due3)
+	}
+
+	// 2. Bystander (a4) trying to close a message from user -> a2 MUST be refused.
+	userMsg, err := b.Send(ctx, Message{
+		FromAgentID: "", FromName: "owner", ToKind: "agent", ToRef: a2.ID,
+		Text: "Owner task", Wake: true,
+	})
+	if err != nil {
+		t.Fatalf("send owner msg: %v", err)
+	}
+	if _, err := b.CloseThreads(ctx, a4.ID, []string{userMsg.ID}, "hijack"); err == nil {
+		t.Fatalf("expected bystander close_thread to be refused")
+	}
+	if st2, _ := b.DeliveryState(a2.ID, userMsg.ID); st2 != "queued" {
+		t.Fatalf("bystander refusal must leave delivery queued, got %q", st2)
+	}
+
+	// 3. Sender (a1) closing an announcement cancels all remaining undelivered copies.
+	ann2, err := b.Send(ctx, Message{
+		FromAgentID: a1.ID, FromName: "sender", ToKind: "space", ToRef: "projects",
+		Kind: "announcement", Text: "Retracted update", Wake: true,
+	})
+	if err != nil {
+		t.Fatalf("send ann2: %v", err)
+	}
+	if _, err := b.CloseThreads(ctx, a1.ID, []string{ann2.ID}, "retracted"); err != nil {
+		t.Fatalf("sender close failed: %v", err)
+	}
+	if due2, _ := b.PullDue(ctx, a2.ID); len(due2) != 1 || due2[0].ID != userMsg.ID {
+		t.Fatalf("expected only userMsg for a2 (ann2 cancelled), got %+v", due2)
+	}
+	if due3, _ := b.PullDue(ctx, a3.ID); len(due3) != 0 {
+		t.Fatalf("expected 0 due for a3 after sender cancelled ann2, got %+v", due3)
+	}
+}
