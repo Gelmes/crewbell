@@ -674,3 +674,73 @@ func TestEditingScheduleTimeNeverFiresOrMarksMissedPastSlots(t *testing.T) {
 		t.Fatalf("expected 0 Missed Inbox cards after time edit, got %+v", inbox)
 	}
 }
+
+func TestRetimingOneTimeScheduleClearsLastRunAndFiresOnce(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	broker := delivery.NewBroker(st, log)
+	ag, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Insta-Graham", Space: "cave"})
+
+	// 1. Missed one-time schedule -> re-timed to a new AtUnix and switched on -> fires ONCE.
+	t0 := time.Date(2026, 12, 30, 8, 15, 0, 0, time.UTC)
+	scMissed, _ := st.CreateSchedule(ctx, store.Schedule{
+		ID: "c42", Name: "Reel", Space: "cave", TargetAgentID: ag.ID,
+		Kind: "at", AtUnix: t0.Unix(), Prompt: "Post reel",
+		Enabled: true, ApprovalStatus: "approved",
+	})
+	r := NewRunner(st, broker, log, Hooks{})
+	r.SetNowFunc(func() time.Time { return t0.Add(2 * time.Hour) }) // 10:15 -> missed!
+	r.Tick(ctx)
+	gotM, _ := st.GetSchedule(scMissed.ID)
+	if gotM.LastStatus != "missed" || gotM.Enabled {
+		t.Fatalf("expected missed & disabled, got %+v", gotM)
+	}
+
+	// Re-time to 10:20 and switch on.
+	newTime := t0.Add(2*time.Hour + 5*time.Minute)
+	updated, err := st.UpdateSchedule(ctx, scMissed.ID, func(s *store.Schedule) {
+		s.AtUnix = newTime.Unix()
+		s.Enabled = true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.LastRunAt != 0 || updated.LastStatus != "" {
+		t.Fatalf("re-timing one-time schedule must clear LastRunAt/LastStatus, got %+v", updated)
+	}
+	r.SetNowFunc(func() time.Time { return newTime })
+	r.Tick(ctx)
+	gotFired, _ := st.GetSchedule(scMissed.ID)
+	if gotFired.LastStatus != "fired" || gotFired.Enabled {
+		t.Fatalf("re-timed one-time schedule should fire once and disable, got %+v", gotFired)
+	}
+
+	// 2. Switching on an already-fired one-time schedule WITHOUT a new time must NOT repeat it!
+	_, _ = st.UpdateSchedule(ctx, scMissed.ID, func(s *store.Schedule) {
+		s.Enabled = true
+	})
+	r.SetNowFunc(func() time.Time { return newTime.Add(time.Minute) })
+	r.Tick(ctx)
+	due, _ := broker.PullDue(ctx, ag.ID)
+	if len(due) != 1 {
+		t.Fatalf("switching on without a new time must NOT repeat; expected 1 delivery total, got %d", len(due))
+	}
+
+	// 3. Deliberately re-timing an already-fired one-time schedule DOES fire once at the new time.
+	thirdTime := newTime.Add(10 * time.Minute)
+	_, _ = st.UpdateSchedule(ctx, scMissed.ID, func(s *store.Schedule) {
+		s.AtUnix = thirdTime.Unix()
+		s.Enabled = true
+	})
+	r.SetNowFunc(func() time.Time { return thirdTime })
+	r.Tick(ctx)
+	due2, _ := broker.PullDue(ctx, ag.ID)
+	if len(due2) != 1 {
+		t.Fatalf("deliberately re-timing an already-fired one-time schedule should fire once; got %d new deliveries", len(due2))
+	}
+}
