@@ -390,6 +390,11 @@ func (s *Server) agentStartLock(agentID string) *sync.Mutex {
 	return mu
 }
 
+// SetLaunchTimeoutForTest overrides the StartAgent launch timeout in unit tests.
+func (s *Server) SetLaunchTimeoutForTest(d time.Duration) {
+	s.launchTimeoutDur = d
+}
+
 // StartAgent launches (or resumes) an agent on demand.
 // ownerOverride=true bypasses max_live_agents with a warning; wake-on-message enforces the cap + FIFO queue.
 func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, ownerOverride bool) (map[string]any, error) {
@@ -535,19 +540,24 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 	}
 	// Decouple the actual launch + terminal registration from the caller's request context
 	// so cancelling `crewbell open` mid-launch cannot strand an untracked terminal or lose state.
-	launchCtx, launchCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	launchTimeout := 30 * time.Second
+	if s.launchTimeoutDur > 0 {
+		launchTimeout = s.launchTimeoutDur
+	}
+	launchCtx, launchCancel := context.WithTimeout(context.WithoutCancel(ctx), launchTimeout)
 	defer launchCancel()
 
 	handle, err := s.launcher.Launch(launchCtx, sp)
 	if err != nil {
-		// Before rolling back the newly minted token, check whether the terminal actually
-		// opened (e.g. a 30s timeout after hc already created it, or a concurrent name_taken).
-		// If a verified live terminal exists:
-		//  - If it carries our newly minted launch.Token, KEEP this launch active (never delete its token!).
-		//  - Otherwise it's an older live terminal, so restore the previous launch token.
+		// Give post-failure lookup & rollback their OWN fresh time limit: if Launch failed
+		// because launchCtx timed out, reusing launchCtx would make FindByName,
+		// RestorePreviousLaunch, and the offline status reset all fail immediately.
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanupCancel()
+
 		isNameTaken := errors.Is(err, launcher.ErrTerminalNameTaken) || strings.Contains(strings.ToLower(err.Error()), "name_taken")
 		if finder, ok := s.launcher.(launcher.TerminalFinder); ok {
-			if info, addr, fErr := finder.FindByName(launchCtx, a.CanonicalName); fErr == nil && addr != "" && strings.EqualFold(strings.TrimSpace(info.State), "live") {
+			if info, addr, fErr := finder.FindByName(cleanupCtx, a.CanonicalName); fErr == nil && addr != "" && strings.EqualFold(strings.TrimSpace(info.State), "live") {
 				if reason := verifyTerminalForAdoption(a, info); reason == "" {
 					if terminalUsesToken(info, launch.Token) {
 						s.setTerminal(a.ID, addr)
@@ -558,14 +568,14 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 							"handle": launcher.Handle{Backend: s.launcher.Name(), TerminalRef: addr}, "warning": warning,
 						}, nil
 					}
-					_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
+					_ = s.identity.RestorePreviousLaunch(cleanupCtx, a.ID, launch.Generation)
 					s.setTerminal(a.ID, addr)
 					s.log.Info("agent.adopt_terminal", "agent", a.ID, "name", a.CanonicalName, "terminal", addr)
 					return map[string]any{
 						"status": "already_online", "agent_id": a.ID, "terminal": addr, "agent_status": a.Status,
 					}, nil
 				} else if isNameTaken {
-					_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
+					_ = s.identity.RestorePreviousLaunch(cleanupCtx, a.ID, launch.Generation)
 					s.log.Info("agent.adopt_terminal_refused", "agent", a.ID, "name", a.CanonicalName, "terminal", addr, "reason", reason)
 					return nil, fmt.Errorf("terminal %s already uses name %q but does not belong to %s (%s): %s", addr, a.CanonicalName, a.CanonicalName, a.ID, reason)
 				}
@@ -573,11 +583,11 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		}
 		// Restore the previous launch (and delete the unused launch row) on EVERY failed launch
 		// so a running agent's token is not left fenced and subsequent starts never collide.
-		_ = s.identity.RestorePreviousLaunch(launchCtx, a.ID, launch.Generation)
+		_ = s.identity.RestorePreviousLaunch(cleanupCtx, a.ID, launch.Generation)
 		// Never leave an agent marked "online" with no terminal after a failed launch,
 		// so the next incoming message will wake it once the problem is resolved.
 		if s.getTerminal(a.ID) == "" {
-			_, _ = s.store.UpdateAgentFields(launchCtx, a.ID, func(ag *store.Agent) {
+			_, _ = s.store.UpdateAgentFields(cleanupCtx, a.ID, func(ag *store.Agent) {
 				if ag.Status == "online" {
 					ag.Status = "offline"
 				}

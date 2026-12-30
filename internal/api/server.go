@@ -54,6 +54,7 @@ type Server struct {
 	schedMsgMap               map[string]string        // msg_id -> schedule_id (only from scheduler)
 	wakeTimeoutDur            time.Duration            // optional override for tests
 	recoveryPollDur           time.Duration            // optional override for tests
+	launchTimeoutDur          time.Duration            // optional override for tests (default 30s)
 	allowTempFileRootsForTest bool                     // test-only hook so t.TempDir() under AppData\Local\Temp can be used in unit tests
 	pairMu        sync.Mutex
 	pairCodes     map[string]pairCodeEntry

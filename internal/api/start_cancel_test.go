@@ -695,3 +695,96 @@ func TestAgyMissingConversationDBBlocksStartAndPostsCard(t *testing.T) {
 		t.Fatalf("expected 1 fresh launch, got %+v", rec.Launched)
 	}
 }
+
+type realHangLauncher struct {
+	openBeforeHang bool
+	openedRef      string
+	openedInfo     launcher.TerminalInfo
+	opened         bool
+}
+
+var _ launcher.TerminalFinder = (*realHangLauncher)(nil)
+
+func (l *realHangLauncher) Name() string    { return "fake-hang" }
+func (l *realHangLauncher) Available() bool { return true }
+func (l *realHangLauncher) Launch(ctx context.Context, sp launcher.Spec) (launcher.Handle, error) {
+	if l.openBeforeHang {
+		l.opened = true
+		l.openedInfo = launcher.TerminalInfo{
+			State:  "live",
+			Status: "idle",
+			Cwd:    sp.Dir,
+			Labels: map[string]string{"crewbell.agent": sp.AgentID},
+			Argv:   []string{"crewbell.exe", "exec", "CREWBELL_AGENT=" + sp.AgentID, "CREWBELL_TOKEN=" + sp.Token, "--", "claude.exe"},
+		}
+	}
+	// Real hang until launchCtx actually expires.
+	<-ctx.Done()
+	return launcher.Handle{}, ctx.Err()
+}
+func (l *realHangLauncher) FindByName(ctx context.Context, _ string) (launcher.TerminalInfo, string, error) {
+	// Must receive a fresh non-expired context!
+	if ctx.Err() != nil {
+		return launcher.TerminalInfo{}, "", ctx.Err()
+	}
+	if !l.opened {
+		return launcher.TerminalInfo{}, "", launcher.ErrTerminalNotFound
+	}
+	return l.openedInfo, l.openedRef, nil
+}
+
+func TestRealLaunchHangUsesFreshCleanupContext(t *testing.T) {
+	t.Run("nothing opened before real timeout rolls back and resets status to offline", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		log, _ := events.Open("")
+		srv := api.New(st, log)
+		srv.SetLaunchTimeoutForTest(40 * time.Millisecond)
+
+		ag, _ := st.CreateAgent(context.Background(), store.Agent{
+			CanonicalName: "Roger", Space: "projects", Cwd: `C:\Projects\Roger`, CLIKind: "claude", Status: "sleeping",
+		})
+		fl := &realHangLauncher{openBeforeHang: false}
+		srv.SetLauncher(fl, "http://127.0.0.1:7901")
+
+		if _, err := srv.StartAgent(context.Background(), ag.ID, false, true); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		got, _ := st.GetAgent(ag.ID)
+		if got.Status != "offline" || got.ActiveGeneration != 0 {
+			t.Fatalf("expected status=offline and active_generation=0 after real timeout rollback, got status=%q gen=%d", got.Status, got.ActiveGeneration)
+		}
+	})
+
+	t.Run("terminal opened before real timeout is adopted via fresh cleanup context", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		log, _ := events.Open("")
+		srv := api.New(st, log)
+		srv.SetLaunchTimeoutForTest(40 * time.Millisecond)
+
+		ag, _ := st.CreateAgent(context.Background(), store.Agent{
+			CanonicalName: "Roger", Space: "projects", Cwd: `C:\Projects\Roger`, CLIKind: "claude", Status: "sleeping",
+		})
+		fl := &realHangLauncher{openBeforeHang: true, openedRef: "t-hang-live"}
+		srv.SetLauncher(fl, "http://127.0.0.1:7901")
+
+		res, err := srv.StartAgent(context.Background(), ag.ID, false, true)
+		if err != nil {
+			t.Fatalf("expected adoption after real hang timeout, got err: %v", err)
+		}
+		if res["status"] != "started" {
+			t.Fatalf("expected status=started, got %+v", res)
+		}
+		got, _ := st.GetAgent(ag.ID)
+		if got.TerminalRef != "t-hang-live" || got.ActiveGeneration != 1 {
+			t.Fatalf("expected t-hang-live at gen 1, got ref=%q gen=%d", got.TerminalRef, got.ActiveGeneration)
+		}
+	})
+}
