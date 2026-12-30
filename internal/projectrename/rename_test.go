@@ -334,3 +334,78 @@ func TestProjectRenameBlocksOnExistingClaudeHistoryAndDryRunIsReadOnly(t *testin
 		t.Fatalf("target project folder must NOT be created when blocked")
 	}
 }
+
+func TestProjectRenameBlocksOnUnreadableDBAndRunningHubInFolder(t *testing.T) {
+	t.Run("unreadable_db_is_blocker", func(t *testing.T) {
+		tmp := t.TempDir()
+		userHome := filepath.Join(tmp, "home")
+		cbHome := filepath.Join(userHome, ".crewbell")
+		oldDir := filepath.Join(tmp, "Projects", "OldApp")
+		_ = os.MkdirAll(oldDir, 0o755)
+		_ = os.MkdirAll(cbHome, 0o755)
+
+		// Corrupt/unreadable crewbell.db
+		_ = os.WriteFile(filepath.Join(cbHome, "crewbell.db"), []byte("not a valid sqlite database"), 0o644)
+
+		plan, err := Execute(context.Background(), Options{
+			OldPath:  oldDir,
+			NewPath:  "NewApp",
+			HomeDir:  cbHome,
+			UserHome: userHome,
+			DryRun:   false,
+		})
+		if err == nil {
+			t.Fatalf("expected Execute to block on unreadable crewbell.db")
+		}
+		found := false
+		for _, b := range plan.Blockers {
+			if strings.Contains(b, "could not read Crewbell DB") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected unreadable DB blocker, got %v", plan.Blockers)
+		}
+		if _, statErr := os.Stat(oldDir); statErr != nil {
+			t.Fatalf("oldDir must NOT be renamed when DB is unreadable")
+		}
+	})
+
+	t.Run("live_hub_running_from_folder_is_blocker", func(t *testing.T) {
+		tmp := t.TempDir()
+		userHome := filepath.Join(tmp, "home")
+		cbHome := filepath.Join(userHome, ".crewbell")
+		oldDir := filepath.Join(tmp, "Projects", "Peerlink Next")
+		_ = os.MkdirAll(oldDir, 0o755)
+		_ = os.MkdirAll(cbHome, 0o755)
+
+		// Write hub.lock pointing to current process PID (alive) and stub its exe inside oldDir.
+		lockBytes, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "port": 7901})
+		_ = os.WriteFile(filepath.Join(cbHome, "hub.lock"), lockBytes, 0o644)
+		origFn := processExePathForCheck
+		processExePathForCheck = func(pid int) (string, error) {
+			return filepath.Join(oldDir, "bin", "crewbell.exe"), nil
+		}
+		defer func() { processExePathForCheck = origFn }()
+
+		plan, err := Execute(context.Background(), Options{
+			OldPath:  oldDir,
+			NewPath:  "Crewbell",
+			HomeDir:  cbHome,
+			UserHome: userHome,
+			DryRun:   false,
+		})
+		if err == nil {
+			t.Fatalf("expected Execute to block when hub is running from inside oldDir")
+		}
+		found := false
+		for _, b := range plan.Blockers {
+			if strings.Contains(b, "Crewbell hub") && strings.Contains(b, "stop the hub") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected running hub blocker, got %v", plan.Blockers)
+		}
+	})
+}

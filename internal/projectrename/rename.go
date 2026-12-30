@@ -15,9 +15,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/crewbell/crewbell/internal/lifecycle"
 	"github.com/crewbell/crewbell/internal/store"
 	_ "modernc.org/sqlite"
 )
+
+// processExePathForCheck is overridable in tests.
+var processExePathForCheck = processExecutablePath
 
 // Options configures a project folder rename operation.
 type Options struct {
@@ -293,7 +297,14 @@ func BuildPlan(opts Options) (*Plan, error) {
 	}
 	if exe, err := os.Executable(); err == nil {
 		if ok, _ := hasPathPrefix(exe, oldAbs); ok {
-			plan.Warnings = append(plan.Warnings, fmt.Sprintf("running crewbell binary is inside %s; on Windows stop the hub and run from a temporary copy outside the folder", oldAbs))
+			plan.Blockers = append(plan.Blockers, fmt.Sprintf("running crewbell binary (%s) is inside %s — stop the hub and run from a copy outside the folder", exe, oldAbs))
+		}
+	}
+	if lockSt, err := lifecycle.InspectHubLock(homeDir); err == nil && lockSt.Present && lockSt.Alive {
+		if hubExe, err := processExePathForCheck(lockSt.Info.PID); err == nil && hubExe != "" {
+			if ok, _ := hasPathPrefix(hubExe, oldAbs); ok {
+				plan.Blockers = append(plan.Blockers, fmt.Sprintf("Crewbell hub (pid %d) is running from %s inside %s — stop the hub before renaming", lockSt.Info.PID, hubExe, oldAbs))
+			}
 		}
 	}
 
@@ -315,7 +326,7 @@ func BuildPlan(opts Options) (*Plan, error) {
 	if _, err := os.Stat(dbPath); err == nil {
 		agents, scheds, err := readCrewbellDBReadOnly(dbPath)
 		if err != nil {
-			plan.Warnings = append(plan.Warnings, fmt.Sprintf("could not open Crewbell DB %s: %v", dbPath, err))
+			plan.Blockers = append(plan.Blockers, fmt.Sprintf("could not read Crewbell DB %s: %v", dbPath, err))
 		} else {
 			for _, a := range agents {
 				if newCwd, ok := rewritePath(a.Cwd, oldAbs, newAbs); ok {
@@ -652,26 +663,42 @@ func readCrewbellDBReadOnly(dbPath string) ([]roAgentRow, []roScheduleRow, error
 	defer db.Close()
 
 	var agents []roAgentRow
-	if rows, err := db.Query(`SELECT id, canonical_name, cwd, status FROM agents WHERE retired_at = 0 ORDER BY space, canonical_name, id`); err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var a roAgentRow
-			if err := rows.Scan(&a.ID, &a.CanonicalName, &a.Cwd, &a.Status); err == nil {
-				agents = append(agents, a)
-			}
-		}
+	rows, err := db.Query(`SELECT id, canonical_name, cwd, status FROM agents WHERE retired_at = 0 ORDER BY space, canonical_name, id`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("query agents: %w", err)
 	}
+	for rows.Next() {
+		var a roAgentRow
+		if scanErr := rows.Scan(&a.ID, &a.CanonicalName, &a.Cwd, &a.Status); scanErr != nil {
+			_ = rows.Close()
+			return nil, nil, fmt.Errorf("scan agent: %w", scanErr)
+		}
+		agents = append(agents, a)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, err
+	}
+	_ = rows.Close()
 
 	var scheds []roScheduleRow
-	if rows, err := db.Query(`SELECT id, target_name, cwd, prompt_file, gate_cmd, prompt FROM schedules ORDER BY created_at, id`); err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var sc roScheduleRow
-			if err := rows.Scan(&sc.ID, &sc.TargetName, &sc.Cwd, &sc.PromptFile, &sc.GateCmd, &sc.Prompt); err == nil {
-				scheds = append(scheds, sc)
-			}
-		}
+	sRows, err := db.Query(`SELECT id, target_name, cwd, prompt_file, gate_cmd, prompt FROM schedules ORDER BY created_at, id`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("query schedules: %w", err)
 	}
+	for sRows.Next() {
+		var sc roScheduleRow
+		if scanErr := sRows.Scan(&sc.ID, &sc.TargetName, &sc.Cwd, &sc.PromptFile, &sc.GateCmd, &sc.Prompt); scanErr != nil {
+			_ = sRows.Close()
+			return nil, nil, fmt.Errorf("scan schedule: %w", scanErr)
+		}
+		scheds = append(scheds, sc)
+	}
+	if err := sRows.Err(); err != nil {
+		_ = sRows.Close()
+		return nil, nil, err
+	}
+	_ = sRows.Close()
 	return agents, scheds, nil
 }
 
