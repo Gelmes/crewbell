@@ -1,79 +1,103 @@
 # Fixed Install Folder Design (`~/.crewbell/app`)
 
-**Goal:** Run the Crewbell hub, CLI launchers, and agent plugins from a fixed directory outside the Git repository so the source folder (`Peerlink Next` → `Crewbell`) can be renamed or rebuilt freely without breaking the running hub or live agents.
+**Goal:** Run the Crewbell hub, CLI launchers, and agent plugins from a fixed directory outside the Git repository so the source checkout can be renamed, moved, or rebuilt freely without disrupting the running hub or live agents.
 
 ---
 
-## 1. Proposed Folder Layout
+## 1. Versioned Build Layout (`app/builds/<id>/` + `app/current`)
 
-Install into **`%USERPROFILE%\.crewbell\app`** (keeps app binaries/plugins beside Crewbell's data in `~/.crewbell` while staying outside any project repo):
+Install into **`%USERPROFILE%\.crewbell\app`** (keeps immutable builds beside Crewbell's data in `~/.crewbell` while staying outside any project repo):
 
 ```text
-~/.crewbell/app/
-  bin/
-    crewbell.exe          # active binary (never overwritten in place while running)
-    crewbell.exe.prev     # previous binary for one-command rollback
-    crewbell.exe.new      # staging target during install
-  plugins/
-    claude-code/          # mirror of <repo>/plugins/claude-code (auto-found by resolveClaudePluginDir via ../plugins/claude-code)
-    agy/                  # mirror of <repo>/plugins/agy (referenced by ~/.gemini/config/plugins/crewbell)
-  install.json            # { current_commit, current_sha256, prev_commit, prev_sha256, installed_at }
+%USERPROFILE%\.crewbell\app\
+  builds\
+    <build-id>\              # immutable directory per installed build (commit hash or short sha256)
+      bin\
+        crewbell.exe         # binary for this build
+      plugins\
+        claude-code\         # paired Claude Code plugin for this build
+        agy\                 # paired agy plugin for this build
+      meta.json              # { build_id, schema_version, sha256, installed_at, pre_upgrade_backup }
+  current -> builds\<id>     # NTFS junction on Windows (symlink on Unix) pointing to the active build
+  history.json               # { active_build_id, history: [...] }
 ```
 
-**Why this works with zero launcher code changes for Claude:** `internal/launcher/launcher.go` (`resolveClaudePluginDir`) already checks `filepath.Join(exeDir, "..", "plugins", "claude-code")` relative to `os.Executable()`. Running from `~/.crewbell/app/bin/crewbell.exe` automatically passes `--plugin-dir ~/.crewbell/app/plugins/claude-code` to every newly launched Claude agent.
+**Real-path pinning at startup:**
+- `crewbell supervise`, `crewbell serve`, and `internal/launcher` (`resolveClaudePluginDir` / `StartAgent`) resolve `app/current` to its real `app/builds/<id>/` path when they start.
+- Any running hub, supervisor, or agent therefore stays pinned to the exact binary and paired plugins it started with, even while a newer build is staged or activated.
+- Pruning keeps at least the **last 3 builds** (`--keep`, minimum 3) and **never deletes a build directory that still has a running process** (checked via process inspection before removal).
 
 ---
 
 ## 2. Install & Rollback Commands (`crewbell install` / `crewbell rollback`)
 
-- **`crewbell install [--from <binary>] [--plugins <repo/plugins>] [--home ~/.crewbell] [--restart]`**
-  1. Stages the new binary to `bin/crewbell.exe.new` and verifies it runs (`crewbell.exe.new version`).
-  2. Syncs `plugins/claude-code/` and `plugins/agy/` into `~/.crewbell/app/plugins/` (staging temp dir + rename so plugins are never half-copied).
-  3. Updates `~/.gemini/config/plugins/crewbell/hooks.json` and `mcp_config.json` to point to `~/.crewbell/app/bin/crewbell.exe` (idempotent).
-  4. Stops the hub (if `--restart` is passed; otherwise prints instructions to restart at a safe time).
-  5. Atomic Windows swap: `crewbell.exe` → `crewbell.exe.prev` (deleting any older `.prev`), then `crewbell.exe.new` → `crewbell.exe`. Writes `install.json`.
-  6. Starts the hub via `crewbell.exe supervise` (if `--restart`) and verifies `/v1/health` returns the expected build ID.
-- **`crewbell rollback [--home ~/.crewbell] [--restart]`**
-  - Swaps `crewbell.exe` ↔ `crewbell.exe.prev`, updates `install.json`, and restarts the hub (if `--restart`). Because schema migrations are additive (`v11 → v13`), rolling back works without touching `crewbell.db`.
+Both commands support **`--dry-run`**, which prints every planned change in JSON and writes nothing.
+
+- **`crewbell install [--from <binary>] [--plugins <dir>] [--id <build-id>] [--home <dir>] [--port <port>] [--restart] [--dry-run] [--keep N]`**
+  - **Without `--restart` (stage-only):**
+    - Copies the binary and paired `plugins/claude-code/` + `plugins/agy/` into a temp staging dir and atomically renames it to `app/builds/<id>/` with `meta.json`.
+    - Leaves `app/current`, `~/.gemini/config/plugins/crewbell`, `~/.local/bin`, `crewbell.db`, and the running hub completely untouched.
+    - Because the running supervisor resolved its own real build path at startup and `app/current` did not move, the supervisor can never accidentally start a staged-only build.
+  - **With `--restart` (back up + switch + restart as one step):**
+    1. Stages `app/builds/<id>/` (if not already staged).
+    2. Backs up `crewbell.db` via SQLite `VACUUM INTO` (`crewbell.db.bak-<timestamp>-before-<id>`) and records its path in `meta.json`.
+    3. Stops the running hub cleanly via `/v1/shutdown` and waits for `hub.lock` to clear.
+    4. Switches the `app/current` junction to `app/builds/<id>/`.
+    5. Syncs `agy`'s plugin copy at `%USERPROFILE%\.gemini\config\plugins\crewbell` (staging + atomic swap so no stale files remain) and updates `%USERPROFILE%\.local\bin\crewbell.cmd` + `crewbell` to point at `%USERPROFILE%\.crewbell\app\current\bin\crewbell.exe`.
+    6. Starts the hub via `app/current/bin/crewbell.exe supervise` and verifies `/v1/health`.
+    7. Updates `history.json` and prunes old builds (keeping >= 3 and skipping any build with a running process).
+
+- **`crewbell rollback [--to <build-id>] [--home <dir>] [--port <port>] [--restart=true] [--dry-run]`**
+  1. Checks `crewbell.db`'s `db_min_reader_version` **before switching anything**. If the target build's `schema_version` is older than `db_min_reader_version`, rollback refuses with a clear error and points to the recorded `pre_upgrade_backup` (warning that messages, tasks, and inbox changes made since that backup would be lost if restored).
+  2. Stops the hub (when `--restart=true`).
+  3. Switches `app/current` back to `app/builds/<target>/` **and** restores `%USERPROFILE%\.gemini\config\plugins\crewbell` from `app/builds/<target>/plugins/agy` together so binary and plugins never drift out of sync.
+  4. Restarts the hub from `app/current/bin/crewbell.exe supervise` and verifies `/v1/health`.
 
 ---
 
-## 3. Complete Inventory of Today's Repo Path (`Peerlink Next`)
+## 3. Database Compatibility Guard (`db_min_reader_version`)
 
-Every file/registration found on this PC that hardcodes `C:\Users\you\Documents\Personal\Projects\Peerlink Next`:
-
-| # | File / Registration | Current Value | New Value |
-|---|---|---|---|
-| 1 | `AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Crewbell.vbs` | `...\Peerlink Next\bin\crewbell.exe supervise ...` | `C:\Users\you\.crewbell\app\bin\crewbell.exe supervise ...` |
-| 2 | `~/.local/bin/crewbell.cmd` | `"...\Peerlink Next\bin\crewbell.exe" %*` | `"C:\Users\you\.crewbell\app\bin\crewbell.exe" %*` |
-| 3 | `~/.local/bin/crewbell` (Git Bash) | `exec "/c/.../Peerlink Next/bin/crewbell.exe" "$@"` | `exec "/c/Users/you/.crewbell/app/bin/crewbell.exe" "$@"` |
-| 4 | `~/.gemini/config/plugins/crewbell/hooks.json` (4 hooks) | `...\Peerlink Next\bin\crewbell.exe hook ...` | `C:\Users\you\.crewbell\app\bin\crewbell.exe hook ...` |
-| 5 | `~/.gemini/config/plugins/crewbell/mcp_config.json` | `...\Peerlink Next\bin\crewbell.exe` (`["mcp"]`) | `C:\Users\you\.crewbell\app\bin\crewbell.exe` (`["mcp"]`) |
-| 6 | `~/.gemini/antigravity-cli/settings.json` (trusted folders, lines 8–9) | `...\Peerlink Next` and `...\trial\real\agy-agent` | Keep old entry until rename; add `...\Crewbell` when renaming repo |
-| 7 | `Project Dashboard/apps.json` (Crewbell app entry, lines 150–175) | `bin\crewbell.exe` (3 command entries) + `cwd`/`folder` | Commands → `~/.crewbell/app/bin/crewbell.exe`; `folder`/`cwd` updated when repo is renamed |
-| 8 | `Project Dashboard/apps.json` (repo card, lines 310–312) | `title: "Peerlink Next"`, `folder: "...\Peerlink Next"` | Updated only when the repo itself is renamed |
-| 9 | Claude Code plugin registration | None global (`~/.claude/settings.json` has no `Peerlink Next` refs); passed per-launch via `--plugin-dir` by the hub | Automatic once hub runs from `~/.crewbell/app/bin/crewbell.exe` |
-| 10 | Live agent terminals (12 Claude + 1 agy) | Already launched with old exe + `--plugin-dir` | **No immediate action needed:** keep repo untouched until agents naturally restart/sleep; each restarted agent picks up `~/.crewbell/app` automatically |
+- `kv_config` stores `db_min_reader_version` (maintained by schema migrations).
+- Additive migrations keep `db_min_reader_version` at the oldest build that can still safely read/write the schema; breaking migrations raise it to the new schema version.
+- On `store.Open`, if `db_min_reader_version > CurrentSchemaVersion` (or `PRAGMA user_version > CurrentSchemaVersion` with no compatibility marker), the older binary refuses to open the database with an explicit message instead of corrupting it.
+- `crewbell rollback` inspects `user_version` and `db_min_reader_version` read-only before changing `app/current` or plugins.
 
 ---
 
-## 4. Migration Order & Undo Plan (Zero Disruption to Running Agents)
+## 4. `crewbell autostart` & Path Inventory
 
-Leave `Peerlink Next\bin\crewbell.exe` and `Peerlink Next\plugins\` untouched throughout steps 1–6 so all 13 already-running agents keep working seamlessly until they next restart.
+`crewbell autostart` **always** writes `%USERPROFILE%\.crewbell\app\current\bin\crewbell.exe` into `Startup\Crewbell.vbs` — never the repository path.
+
+| # | File / Registration | Fixed Target |
+|---|---|---|
+| 1 | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Crewbell.vbs` | `%USERPROFILE%\.crewbell\app\current\bin\crewbell.exe supervise ...` |
+| 2 | `%USERPROFILE%\.local\bin\crewbell.cmd` | `"%USERPROFILE%\.crewbell\app\current\bin\crewbell.exe" %*` |
+| 3 | `%USERPROFILE%\.local\bin\crewbell` (Git Bash) | `exec "<userprofile-posix>/.crewbell/app/current/bin/crewbell.exe" "$@"` |
+| 4 | `%USERPROFILE%\.gemini\config\plugins\crewbell\hooks.json` | `%USERPROFILE%\.crewbell\app\current\bin\crewbell.exe hook <event>` |
+| 5 | `%USERPROFILE%\.gemini\config\plugins\crewbell\mcp_config.json` | `%USERPROFILE%\.crewbell\app\current\bin\crewbell.exe` (`["mcp"]`) |
+| 6 | `%USERPROFILE%\.gemini\antigravity-cli\settings.json` (trusted folders) | Keep existing repo entry until rename; add the renamed repo path when moving the checkout |
+| 7 | Local dashboard config (`apps.json`, if used) | Crewbell commands -> `%USERPROFILE%\.crewbell\app\current\bin\crewbell.exe`; repo card updated only when the repo is renamed |
+| 8 | Claude Code plugin registration | Passed per-launch via `--plugin-dir` resolved from the hub's real `app/builds/<id>/plugins/claude-code` |
+| 9 | Live agent terminals | Keep working on their existing build until they naturally restart; newly started agents use `app/current` automatically |
+
+---
+
+## 5. Migration Order & Undo Plan (Zero Disruption to Running Agents)
+
+Leave the existing repository `bin\crewbell.exe` and `plugins\` untouched throughout steps 1–4 so already-running agents keep working seamlessly until they next restart.
 
 | Step | Action | Undo |
 |---|---|---|
-| 1 | Copy verified `crewbell.exe` + `plugins/claude-code` + `plugins/agy` into `~/.crewbell/app/`. | `Remove-Item -Recurse ~/.crewbell/app` |
-| 2 | Update `~/.local/bin/crewbell.cmd`, `~/.local/bin/crewbell`, and `Startup\Crewbell.vbs` to point to `~/.crewbell/app/bin/crewbell.exe`. | Restore the 3 one-line files to `Peerlink Next\bin\crewbell.exe` |
-| 3 | Update `~/.gemini/config/plugins/crewbell/hooks.json` and `mcp_config.json` to `~/.crewbell/app/bin/crewbell.exe`. | Restore both JSON files from `.bak` copies |
-| 4 | Update `Project Dashboard/apps.json` Crewbell command paths (lines 158, 166, 175) to `~/.crewbell/app/bin/crewbell.exe`. | Revert `apps.json` lines from `.bak` / git |
-| 5 | Back up `~/.crewbell/crewbell.db`, run `crewbell stop` + start hub from `~/.crewbell/app/bin/crewbell.exe supervise`, verify `/v1/health` and one `crewbell open` + one agent message. | `crewbell stop` and start `Peerlink Next\bin\crewbell.exe supervise` |
-| 6 | **Later (when ready to rename `Peerlink Next` → `Crewbell`):** sleep any remaining agents that were launched *before* step 5, run `crewbell project rename "Peerlink Next" Crewbell --dry-run` (now unblocked by the hub!), execute rename, update `apps.json` folder/title + `~/.gemini/antigravity-cli/settings.json`. | `crewbell project undo <manifest>` |
+| 1 | Preview with `crewbell install --from <binary> --restart --dry-run`. | None (read-only) |
+| 2 | Run `crewbell install --from <binary> --restart` (backs up `crewbell.db`, stages `app/builds/<id>/`, stops hub, switches `app/current`, syncs `~/.gemini/config/plugins/crewbell` and `~/.local/bin` launchers, restarts hub, checks `/v1/health`). | `crewbell rollback` (or stop hub and start the old repo binary) |
+| 3 | Run `crewbell autostart` so `Startup\Crewbell.vbs` points to `%USERPROFILE%\.crewbell\app\current\bin\crewbell.exe`. | Restore previous `Crewbell.vbs` |
+| 4 | Update any external dashboard/launcher entries (e.g. `apps.json`) to `%USERPROFILE%\.crewbell\app\current\bin\crewbell.exe`. | Revert `apps.json` |
+| 5 | **Later (when ready to rename the repo folder):** sleep any agents still running inside the old repo folder, run `crewbell project rename <old> <new> --dry-run`, execute the rename, and update trusted folders / repo cards. | `crewbell project undo <manifest>` |
 
 ---
 
-## 5. What the Owner Has to Do
+## 6. What the Owner Has to Do
 
-1. **Approve the cutover window** for Step 5 (~10 seconds of hub restart; running agents stay alive and keep their terminals).
-2. **Later, after the repo folder rename (Step 6):** answer the one-time `"Do you trust the contents of this project?"` prompt when `linc-neon` (`agy`) or any Claude agent first reopens in the new `Crewbell` folder.
-3. **Nothing else** — no manual token/key edits, no re-pairing phone devices, and no interrupting agents that aren't inside `Peerlink Next`.
+1. **Approve the cutover window** for Step 2 (~10 seconds of hub restart; running agents stay alive and keep their terminals).
+2. **Later, after any repo folder rename (Step 5):** answer the one-time `"Do you trust the contents of this project?"` prompt when an agent first reopens in the renamed folder.
+3. **Nothing else** — no manual token/key edits, no re-pairing phone devices, and no interrupting agents outside the renamed folder.
