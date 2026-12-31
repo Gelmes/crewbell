@@ -25,6 +25,9 @@ func validatePairCapabilities(requested []string) ([]string, error) {
 		if lc == "drive" || lc == "full_owner" {
 			return nil, fmt.Errorf("capability %q cannot be granted while WebAuthn is not implemented", c)
 		}
+		if lc == "questions:answer" {
+			return nil, fmt.Errorf("capability %q is off by default and can only be enabled by the owner on the PC", c)
+		}
 		if !seen[c] {
 			seen[c] = true
 			out = append(out, c)

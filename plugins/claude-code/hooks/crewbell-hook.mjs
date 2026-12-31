@@ -38,7 +38,7 @@ async function get(path) {
   }
 }
 
-async function post(path, body) {
+async function post(path, body, timeoutMs = 4000) {
   try {
     const res = await fetch(baseURL + path, {
       method: 'POST',
@@ -48,7 +48,7 @@ async function post(path, body) {
         'X-Crewbell-PID': pid,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     return { ok: res.ok, status: res.status, unreachable: false, data: await res.json().catch(() => ({})) };
   } catch (err) {
@@ -214,6 +214,48 @@ async function main() {
       process.stdout.write(JSON.stringify({ decision: 'block', reason }) + '\n');
       return;
     }
+    process.stdout.write('{}\n');
+    return;
+  }
+
+  if (event === 'PermissionRequest') {
+    // Explicitly ignore input.permission_suggestions (they can include auto-accept-edits switches).
+    const payload = {
+      tool: typeof input.tool_name === 'string' ? input.tool_name : '',
+      tool_input: input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {},
+      tool_use_id: typeof input.tool_use_id === 'string' ? input.tool_use_id : '',
+    };
+    const res = await post('/v1/agents/questions/wait', payload, 3570000);
+    if (res.ok && res.data && res.data.decision === 'allow') {
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: 'PermissionRequest',
+          decision: { behavior: 'allow' },
+        },
+      }) + '\n');
+      return;
+    }
+    if (res.ok && res.data && res.data.decision === 'deny') {
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: 'PermissionRequest',
+          decision: { behavior: 'deny', message: res.data.message || 'Denied from phone' },
+        },
+      }) + '\n');
+      return;
+    }
+    // Any timeout, hub error, or passthrough leaves the PC's own prompt untouched (never allows).
+    process.stdout.write('{}\n');
+    return;
+  }
+
+  if (event === 'PostToolUse') {
+    const payload = {
+      tool: typeof input.tool_name === 'string' ? input.tool_name : '',
+      tool_input: input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {},
+      tool_use_id: typeof input.tool_use_id === 'string' ? input.tool_use_id : '',
+    };
+    await post('/v1/agents/questions/clear', payload, 1500);
     process.stdout.write('{}\n');
     return;
   }

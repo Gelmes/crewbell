@@ -163,6 +163,18 @@
     }
   }
 
+  async function toggleQuestionAnswer(id, name, currentCaps, enable) {
+    const caps = Array.isArray(currentCaps) ? currentCaps.filter((c) => c !== 'questions:answer') : [];
+    if (enable) caps.push('questions:answer');
+    try {
+      await global.api('PATCH', `/v1/devices/${encodeURIComponent(id)}`, { capabilities: caps });
+      global.showToast(enable ? `Allowed ${name} to answer terminal questions` : `Turned off terminal question answers for ${name}`);
+      global.refreshAll();
+    } catch (e) {
+      global.showToast(e.message);
+    }
+  }
+
   async function revokeDevice(id, name) {
     if (!confirm(`Revoke access for ${name} (${id})? Its token will stop working immediately.`)) return;
     try {
@@ -216,7 +228,9 @@
     const renderCard = (d) => {
       const perm = permissionLevel(d.capabilities);
       const isRevoked = !!d.revoked_at;
-      const caps = (d.capabilities || []).map((c) => `<span class="chip neutral">${esc(c)}</span>`).join('');
+      const capsList = Array.isArray(d.capabilities) ? d.capabilities : [];
+      const canAnswerQuestions = capsList.includes('questions:answer');
+      const caps = capsList.map((c) => `<span class="chip neutral">${esc(c)}</span>`).join('');
       return `<div class="card${isRevoked ? ' fyi' : ''}">
         <div class="card-top">
           <div class="meta">
@@ -224,7 +238,10 @@
             <span class="id-tag">${esc(d.id)}</span>
             <span class="chip ${isRevoked ? 'failed' : perm.cls}">${isRevoked ? 'Revoked' : esc(perm.label)}</span>
           </div>
-          ${isRevoked ? '' : `<button class="btn danger" data-revoke="${esc(d.id)}" data-devname="${esc(d.name || d.id)}">Revoke</button>`}
+          ${isRevoked ? '' : `<div class="meta">
+            <button class="btn ${canAnswerQuestions ? 'primary' : ''}" data-qanswer="${esc(d.id)}" data-qenable="${canAnswerQuestions ? '0' : '1'}" data-devname="${esc(d.name || d.id)}">${canAnswerQuestions ? 'Phone answers: ON' : 'Allow phone answers'}</button>
+            <button class="btn danger" data-revoke="${esc(d.id)}" data-devname="${esc(d.name || d.id)}">Revoke</button>
+          </div>`}
         </div>
         <div class="meta">${caps || '<span class="subtitle">No capabilities</span>'}</div>
         <div class="subtitle" style="margin-top:6px">
@@ -239,6 +256,13 @@
       ...(revoked.length ? [`<div class="section-title">Revoked (${revoked.length})</div>`, ...revoked.map(renderCard)] : []),
     ].join('');
 
+    const devById = new Map(devs.map((d) => [d.id, d]));
+    root.querySelectorAll('[data-qanswer]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const d = devById.get(btn.dataset.qanswer);
+        toggleQuestionAnswer(btn.dataset.qanswer, btn.dataset.devname, (d && d.capabilities) || [], btn.dataset.qenable === '1');
+      });
+    });
     root.querySelectorAll('[data-revoke]').forEach((btn) => {
       btn.addEventListener('click', () => revokeDevice(btn.dataset.revoke, btn.dataset.devname));
     });

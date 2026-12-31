@@ -906,9 +906,42 @@ func runHook(args []string) {
 		stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 512*1024))
 		if shouldAutoAllowCrewbellTool(stdinBytes) {
 			fmt.Println(`{"decision":"allow"}`)
-		} else {
-			fmt.Println("{}")
+			return
 		}
+		// Fast non-blocking observation for phone permission-answering (strict 350ms cap; never blocks or auto-allows).
+		if toolName, toolInput, toolUseID := extractHookToolCall(stdinBytes); toolName != "" {
+			obsBody, _ := json.Marshal(map[string]any{
+				"tool":        toolName,
+				"tool_input":  toolInput,
+				"tool_use_id": toolUseID,
+			})
+			fastClient := &http.Client{Timeout: 350 * time.Millisecond}
+			req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/agents/questions/observe", bytes.NewBuffer(obsBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("X-Crewbell-PID", pid)
+			if resp, err := fastClient.Do(req); err == nil {
+				resp.Body.Close()
+			}
+		}
+		fmt.Println("{}")
+	case "PostToolUse":
+		stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 512*1024))
+		toolName, toolInput, toolUseID := extractHookToolCall(stdinBytes)
+		clrBody, _ := json.Marshal(map[string]any{
+			"tool":        toolName,
+			"tool_input":  toolInput,
+			"tool_use_id": toolUseID,
+		})
+		fastClient := &http.Client{Timeout: 500 * time.Millisecond}
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/agents/questions/clear", bytes.NewBuffer(clrBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-Crewbell-PID", pid)
+		if resp, err := fastClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+		fmt.Println("{}")
 	case "PreInvocation":
 		stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 512*1024))
 		var in struct {
@@ -1045,7 +1078,7 @@ func runHook(args []string) {
 
 func shouldAutoAllowCrewbellTool(stdinBytes []byte) bool {
 	if len(bytes.TrimSpace(stdinBytes)) == 0 {
-		return true
+		return false
 	}
 	var in struct {
 		ToolCall struct {
@@ -1065,6 +1098,38 @@ func shouldAutoAllowCrewbellTool(stdinBytes []byte) bool {
 		return srv == "crewbell" || strings.HasPrefix(srv, "crewbell_")
 	}
 	return false
+}
+
+func extractHookToolCall(stdinBytes []byte) (toolName string, toolInput map[string]any, toolUseID string) {
+	if len(bytes.TrimSpace(stdinBytes)) == 0 {
+		return "", nil, ""
+	}
+	var in struct {
+		ToolCall struct {
+			ID   string         `json:"id"`
+			Name string         `json:"name"`
+			Args map[string]any `json:"args"`
+		} `json:"toolCall"`
+		ToolName  string         `json:"tool_name"`
+		ToolInput map[string]any `json:"tool_input"`
+		ToolUseID string         `json:"tool_use_id"`
+	}
+	if json.Unmarshal(stdinBytes, &in) != nil {
+		return "", nil, ""
+	}
+	toolName = strings.TrimSpace(in.ToolCall.Name)
+	toolInput = in.ToolCall.Args
+	toolUseID = strings.TrimSpace(in.ToolCall.ID)
+	if toolName == "" {
+		toolName = strings.TrimSpace(in.ToolName)
+	}
+	if toolInput == nil {
+		toolInput = in.ToolInput
+	}
+	if toolUseID == "" {
+		toolUseID = strings.TrimSpace(in.ToolUseID)
+	}
+	return toolName, toolInput, toolUseID
 }
 
 func runInbox(args []string) {

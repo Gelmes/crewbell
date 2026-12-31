@@ -816,7 +816,8 @@ func (s *Server) handleClientSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClientTranscript(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireClient(w, r, "agents:read"); !ok {
+	dev, isOwner, ok := s.requireClient(w, r, "agents:read")
+	if !ok {
 		return
 	}
 	id := r.PathValue("id")
@@ -828,19 +829,32 @@ func (s *Server) handleClientTranscript(w http.ResponseWriter, r *http.Request) 
 	for i := range msgs {
 		msgs[i].Text = redactScreenSecrets(msgs[i].Text)
 	}
-	screen := ""
+	rawScreen := ""
+	termStatus := ""
 	if ref := s.getTerminal(id); ref != "" {
 		if ctrl, ok := s.launcher.(launcher.Controller); ok {
 			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-			screen, _ = ctrl.Read(ctx, ref)
+			rawScreen, _ = ctrl.Read(ctx, ref)
+			if info, iErr := ctrl.Inspect(ctx, ref); iErr == nil {
+				termStatus = info.Status
+			}
 			cancel()
 		}
 	}
-	screen = redactScreenSecrets(screen)
+	deviceID := dev.ID
+	canAnswer := dev.HasCapability("questions:answer")
+	if isOwner {
+		deviceID = "owner"
+		canAnswer = true
+	}
+	qView := s.buildClientQuestionView(id, deviceID, canAnswer, termStatus, rawScreen)
+	screen := redactScreenSecrets(rawScreen)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session_id": id,
-		"messages":   nonNil(msgs),
-		"screen":     screen,
+		"session_id":      id,
+		"messages":        nonNil(msgs),
+		"screen":          screen,
+		"terminal_status": termStatus,
+		"question":        qView,
 	})
 }
 

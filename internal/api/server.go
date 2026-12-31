@@ -80,6 +80,7 @@ type Server struct {
 	blockedAlertDelay         time.Duration                 // optional override for tests (default 60s)
 	blockedNowFn              func() time.Time              // optional override for tests
 	clientBus                 *clientEventBus
+	questions                 *questionManager
 	log                       *events.Logger
 	startedAt                 time.Time
 	onStop                    func()
@@ -116,6 +117,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		waChallenges:         make(map[string]webAuthnChallengeEntry),
 		blockedSince:         make(map[string]*blockedAgentState),
 		clientBus:            newClientEventBus(),
+		questions:            newQuestionManager(),
 		log:                  log,
 		startedAt:            time.Now(),
 		mux:                  http.NewServeMux(),
@@ -186,6 +188,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routesWorkflows()
 	s.routesTerminal()
 	s.routesClient()
+	s.routesQuestions()
 	s.routesPush()
 	s.routesWebAuthn()
 	s.routesInboxAsk()
