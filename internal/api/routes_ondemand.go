@@ -612,6 +612,7 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 		return nil, err
 	}
 	s.setTerminal(a.ID, handle.TerminalRef)
+	s.setAgentLiveState(ctx, a.ID, "idle", "", true)
 	if mode == "resume" && resumeID != "" {
 		if ctrl, ok := s.launcher.(launcher.Controller); ok {
 			go s.watchResumeLaunch(a.ID, a.CanonicalName, a.Space, resumeID, handle.TerminalRef, ctrl)
@@ -1089,6 +1090,7 @@ func (s *Server) SleepAgent(ctx context.Context, agentID, reason, handoffText st
 	}
 	// Re-assert sleeping state and fenced launches after stop, before releasing the start lock.
 	_ = s.identity.FenceAndSleep(ctx, a.ID)
+	s.setAgentLiveState(ctx, a.ID, "sleeping", "", true)
 	s.setAgentStopping(a.ID, false)
 	unlockStart()
 
@@ -1188,6 +1190,7 @@ func (s *Server) handleAgentContextPack(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "agent not found")
 		return
 	}
+	s.setAgentLiveState(r.Context(), l.AgentID, "working", "", false)
 	fullTurnCtx := ondemand.BuildTurnContext(s.store, a)
 	compactTurnCtx := ondemand.BuildTurnContextWithOptions(s.store, a, true)
 	rulesSig := ondemand.ActiveRulesSignature(s.store, a.Space)
@@ -1222,6 +1225,7 @@ func (s *Server) handleAgentTurnContext(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "agent not found")
 		return
 	}
+	s.setAgentLiveState(r.Context(), l.AgentID, "working", "", false)
 	rulesSig := ondemand.ActiveRulesSignature(s.store, a.Space)
 	rulesChanged := s.recordTurnRulesHash(l.AgentID, l.Generation, rulesSig)
 	compactTurnCtx := ondemand.BuildTurnContextWithOptions(s.store, a, true)
@@ -1318,6 +1322,7 @@ func (s *Server) handleAgentTelemetry(w http.ResponseWriter, r *http.Request) {
 	if oldTelemetryConv != "" {
 		s.log.Info("agent.conversation_replaced", "agent", l.AgentID, "old_conversation_id", oldTelemetryConv, "new_conversation_id", body.SessionID, "via", "telemetry")
 	}
+	s.setAgentLiveState(r.Context(), l.AgentID, "idle", "", false)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

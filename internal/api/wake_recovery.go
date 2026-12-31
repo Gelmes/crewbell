@@ -704,6 +704,9 @@ func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.wakeTimeout())
 	skipped, _, nudgedIDs, err := s.sendWithStateCheck(ctx, agentID, ref, msg, waker)
 	cancel()
+	if err == nil && !skipped {
+		s.setAgentLiveState(context.Background(), agentID, "working", msg.Text, true)
+	}
 	if err != nil {
 		if errors.Is(err, errAgentStopping) {
 			// Agent started going to sleep while we held its old ref; re-enter deliverOrRecover

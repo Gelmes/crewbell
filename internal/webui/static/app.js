@@ -1091,6 +1091,70 @@ function wireInboxCardEvents(root) {
   });
 }
 
+const lastAgentLiveStates = {};
+const agentPulseUntil = {};
+let lastRenderedAgentsList = [];
+let agentStateRefreshTimer = null;
+
+function normalizedLiveState(a) {
+  if (!a) return 'sleeping';
+  const ls = String(a.live_state || '').toLowerCase();
+  if (ls === 'working' || ls === 'waiting' || ls === 'idle' || ls === 'sleeping') return ls;
+  if (a.status === 'online') return a.busy ? 'working' : 'idle';
+  return 'sleeping';
+}
+
+function liveStateRank(st) {
+  if (st === 'waiting') return 0;
+  if (st === 'working') return 1;
+  if (st === 'idle') return 2;
+  return 3;
+}
+
+function formatDurationShort(sinceSec) {
+  if (!sinceSec) return '';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - sinceSec);
+  if (diff < 60) return `${Math.max(1, diff)} s`;
+  const mins = Math.floor(diff / 60);
+  if (mins < 60) return `${mins} min`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} h`;
+  return `${Math.floor(hrs / 24)} d`;
+}
+
+function liveStateLabel(st, sinceSec) {
+  if (st === 'sleeping') return 'sleeping';
+  const dur = formatDurationShort(sinceSec);
+  if (st === 'waiting') return dur ? `waiting ${dur}` : 'waiting for answer';
+  if (st === 'working') return dur ? `working ${dur}` : 'working';
+  return dur ? `idle ${dur}` : 'idle';
+}
+
+function livePillHTML(agentId, st, sinceSec) {
+  const pulse = agentPulseUntil[agentId] && agentPulseUntil[agentId] > Date.now() ? ' pulse-once' : '';
+  return `<span class="live-pill ${esc(st)}"><span class="live-dot ${esc(st)}${pulse}"></span>${esc(liveStateLabel(st, sinceSec))}</span>`;
+}
+
+function recordLiveStateChange(agentId, nextState) {
+  const prev = lastAgentLiveStates[agentId];
+  if (prev && prev !== nextState) {
+    agentPulseUntil[agentId] = Date.now() + 700;
+  }
+  lastAgentLiveStates[agentId] = nextState;
+}
+
+function scheduleAgentStateRefresh() {
+  if (agentStateRefreshTimer) return;
+  agentStateRefreshTimer = setTimeout(async () => {
+    agentStateRefreshTimer = null;
+    try {
+      const [agents, digest] = await Promise.all([api('GET', '/v1/agents'), api('GET', '/v1/digest')]);
+      renderAgents((agents && agents.agents) || []);
+      renderDigest((digest && digest.spaces) || []);
+    } catch { /* ignore transient error */ }
+  }, 150);
+}
+
 function renderDigest(spaces) {
   $('navSpaceCount').textContent = String(spaces.length);
   const root = $('digestGrid');
@@ -1098,14 +1162,35 @@ function renderDigest(spaces) {
     root.innerHTML = '<div class="empty">No spaces yet. Create an agent or space to see your digest.</div>';
     return;
   }
-  root.innerHTML = spaces.map((sp) => `<div class="card">
-    <div class="card-top"><strong>Space: ${esc(sp.space)}</strong><span class="chip neutral">${sp.agents} agents</span></div>
+  root.innerHTML = spaces.map((sp) => {
+    const liveSummary = [
+      sp.working ? `<span class="live-pill working"><span class="live-dot working"></span>${sp.working} working</span>` : '',
+      sp.waiting ? `<span class="live-pill waiting"><span class="live-dot waiting"></span>${sp.waiting} waiting</span>` : '',
+    ].filter(Boolean).join(' ');
+    const activeRows = (sp.live_agents || []).filter((a) => a.live_state !== 'sleeping').slice(0, 8);
+    const liveRowsHTML = activeRows.length
+      ? `<div class="digest-agents">${activeRows.map((a) => {
+          recordLiveStateChange(a.id, a.live_state);
+          return `<div class="digest-agent-row">
+            ${livePillHTML(a.id, a.live_state, a.busy_since)}
+            <strong>${esc(a.name)}</strong>
+            ${a.current_activity ? `<span class="digest-act" title="${esc(a.current_activity)}">${esc(a.current_activity)}</span>` : ''}
+          </div>`;
+        }).join('')}</div>`
+      : '';
+    return `<div class="card">
+    <div class="card-top">
+      <strong>Space: ${esc(sp.space)}</strong>
+      <div class="meta">${liveSummary}<span class="chip neutral">${sp.agents} agents</span></div>
+    </div>
     <div class="kpi-row">
       <div class="kpi"><strong>${sp.open_tasks}</strong><span>Open Tasks</span></div>
       <div class="kpi"><strong>${sp.inbox_open}</strong><span>Waiting on You</span></div>
       <div class="kpi"><strong>${sp.done_tasks}</strong><span>Done Tasks</span></div>
     </div>
-  </div>`).join('');
+    ${liveRowsHTML}
+  </div>`;
+  }).join('');
 }
 
 function ctxBarHTML(tok, limit, src) {
@@ -1118,15 +1203,41 @@ function ctxBarHTML(tok, limit, src) {
 }
 
 function renderAgents(agents) {
-  $('navAgentCount').textContent = String(agents.length);
+  lastRenderedAgentsList = Array.isArray(agents) ? agents.slice() : [];
+  const sorted = lastRenderedAgentsList.slice().sort((a, b) => {
+    const ra = liveStateRank(normalizedLiveState(a));
+    const rb = liveStateRank(normalizedLiveState(b));
+    if (ra !== rb) return ra - rb;
+    return String(a.canonical_name || '').localeCompare(String(b.canonical_name || ''));
+  });
+  let workingCnt = 0, waitingCnt = 0, idleCnt = 0;
+  for (const a of sorted) {
+    const st = normalizedLiveState(a);
+    recordLiveStateChange(a.id, st);
+    if (st === 'working') workingCnt++;
+    else if (st === 'waiting') waitingCnt++;
+    else if (st === 'idle') idleCnt++;
+  }
+  const navCount = $('navAgentCount');
+  if (navCount) navCount.textContent = workingCnt > 0 ? `${workingCnt} working` : String(sorted.length);
+  const summaryEl = $('agentsLiveSummary');
+  if (summaryEl) {
+    const pills = [];
+    if (workingCnt > 0) pills.push(`<span class="live-pill working"><span class="live-dot working"></span>${workingCnt} working</span>`);
+    if (waitingCnt > 0) pills.push(`<span class="live-pill waiting"><span class="live-dot waiting"></span>${waitingCnt} waiting</span>`);
+    if (idleCnt > 0) pills.push(`<span class="live-pill idle"><span class="live-dot idle"></span>${idleCnt} idle</span>`);
+    summaryEl.innerHTML = pills.join(' ');
+  }
+
   const root = $('agentGrid');
   const styles = ['workday', 'always-on', 'wake-on-message', 'scheduled', 'one-shot'];
-  if (!agents.length) {
+  if (!sorted.length) {
     root.innerHTML = '<div class="empty">No agents registered yet. Click + New Agent to declare one.</div>';
   } else {
-    root.innerHTML = agents.map((a) => {
+    root.innerHTML = sorted.map((a) => {
       const online = a.status === 'online';
       const hasTerm = online || a.status === 'stuck';
+      const liveSt = normalizedLiveState(a);
       const opts = styles.map((st) => `<option value="${st}" ${a.run_style === st ? 'selected' : ''}>${st}</option>`).join('');
       const cat = modelsForRuntime(a.cli_kind);
       const modelOpts = [`<option value="">(default model)</option>`]
@@ -1142,15 +1253,19 @@ function renderAgents(agents) {
         ? '<span class="chip full-auto" title="Runs with --dangerously-skip-permissions">⚠ Full auto</span>'
         : '';
       const note = agentRestartNotes[a.id] ? `<div class="note-banner">${esc(agentRestartNotes[a.id])}</div>` : '';
+      const activityLine = a.current_activity
+        ? `<div class="live-activity" title="${esc(a.current_activity)}">${esc(a.current_activity)}</div>`
+        : '';
       return `<div class="card ${permMode === 'full_auto' ? 'full-auto-card' : ''}">
         <div class="card-top">
           <div class="agent-head">
             ${avatarHTML({ name: a.canonical_name, agentId: a.id, avatarUrl: a.avatar_url, size: 'lg', editable: true })}
             <strong>${esc(a.canonical_name)} ${fullAutoBadge}</strong>
           </div>
-          <span class="chip ${online ? 'online' : (a.status === 'stuck' ? 'full-auto' : 'sleeping')}">${esc(a.status)} · gen ${a.active_generation}</span>
+          ${livePillHTML(a.id, liveSt, a.busy_since)}
         </div>
-        <div class="meta">
+        ${activityLine}
+        <div class="meta" style="margin-top:6px">
           <span class="id-tag">${esc(a.id)}</span>
           <span class="chip neutral">${esc(a.space)}</span>
           <select class="inline-select" data-cli="${esc(a.id)}" title="Runtime">${rtOpts}</select>
@@ -1190,17 +1305,24 @@ function renderAgents(agents) {
     root.querySelectorAll('[data-clear-avatar]').forEach((b) => b.addEventListener('click', () => deleteAgentAvatar(b.dataset.clearAvatar, b.dataset.avatarName)));
   }
 
-  // Also update Terminal Side Panel agent list
+  // Also update Terminal Side Panel agent list (working/waiting first, with dot + elapsed + activity)
   const tList = $('termAgentList');
-  if (!agents.length) {
+  if (!sorted.length) {
     tList.innerHTML = '<div class="subtitle">No agents yet.</div>';
   } else {
-    tList.innerHTML = agents.map((a) => {
+    tList.innerHTML = sorted.map((a) => {
       const online = a.status === 'online';
-      const hasTerm = online || a.status === 'stuck';
+      const liveSt = normalizedLiveState(a);
       return `<div class="term-agent-row">
-        <div class="agent-head" style="gap:7px">${avatarHTML({ name: a.canonical_name, agentId: a.id, avatarUrl: a.avatar_url, size: 'xs' })}<strong>${esc(a.canonical_name)}</strong> <span class="chip ${online ? 'online' : 'sleeping'}">${esc(a.status)}</span></div>
-        <div style="display:flex;gap:5px">
+        <div style="min-width:0;flex:1">
+          <div class="agent-head" style="gap:7px">
+            ${avatarHTML({ name: a.canonical_name, agentId: a.id, avatarUrl: a.avatar_url, size: 'xs' })}
+            <strong>${esc(a.canonical_name)}</strong>
+            ${livePillHTML(a.id, liveSt, a.busy_since)}
+          </div>
+          ${a.current_activity ? `<div class="term-agent-sub" title="${esc(a.current_activity)}">${esc(a.current_activity)}</div>` : ''}
+        </div>
+        <div style="display:flex;gap:5px;flex-shrink:0">
           ${online
             ? `<button class="btn primary" data-topen="${esc(a.id)}" data-name="${esc(a.canonical_name)}">Open</button>
                <button class="btn" data-tsleep="${esc(a.id)}">Sleep</button>`
@@ -1859,6 +1981,17 @@ function startSSEAsLeader() {
       } catch {}
       scheduleInboxRefresh();
     });
+    es.addEventListener('update', (ev) => {
+      try {
+        const d = JSON.parse(ev.data || '{}');
+        const upd = (d && d.payload && typeof d.payload === 'object') ? d.payload : d;
+        if (upd && upd.agent_id && upd.live_state) {
+          recordLiveStateChange(upd.agent_id, upd.live_state);
+        }
+        if (inboxSyncChannel) inboxSyncChannel.postMessage({ type: 'agent_update', upd });
+      } catch {}
+      scheduleAgentStateRefresh();
+    });
     es.onerror = () => {
       // EventSource reconnects automatically while leader & visible; polling also continues as fallback.
     };
@@ -1895,6 +2028,11 @@ function initInboxEventStream() {
             closedItemResolutionCache[msg.item.id] = msg.item.resolution;
           }
           scheduleInboxRefresh();
+        } else if (msg && msg.type === 'agent_update') {
+          if (msg.upd && msg.upd.agent_id && msg.upd.live_state) {
+            recordLiveStateChange(msg.upd.agent_id, msg.upd.live_state);
+          }
+          scheduleAgentStateRefresh();
         }
       };
     } catch {}

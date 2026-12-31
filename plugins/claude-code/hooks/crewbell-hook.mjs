@@ -164,10 +164,12 @@ async function main() {
   }
 
   if (event === 'UserPromptSubmit') {
-    const ids = extractFramedIDs(input.prompt || input.text || '');
+    const promptText = input.prompt || input.text || '';
+    const ids = extractFramedIDs(promptText);
     if (ids.length) {
       await post('/v1/deliveries/ack', { ids, stage: 'seen_in_turn' });
     }
+    await post('/v1/agents/activity', { state: 'working', prompt: promptText }, 1500);
     const tc = await get('/v1/agents/turn-context');
     if (tc.unreachable) {
       process.stdout.write(JSON.stringify({

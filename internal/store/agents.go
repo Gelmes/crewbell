@@ -43,6 +43,9 @@ type Agent struct {
 	TerminalRef        string `json:"terminal_ref,omitempty"`
 	Status             string `json:"status"`
 	Busy               bool   `json:"busy"`
+	LiveState          string `json:"live_state,omitempty"`
+	BusySince          int64  `json:"busy_since,omitempty"`
+	CurrentActivity    string `json:"current_activity,omitempty"`
 	Model              string `json:"model,omitempty"`
 	Effort             string `json:"effort,omitempty"`
 	PermissionMode     string `json:"permission_mode"`
@@ -184,7 +187,7 @@ func (s *Store) ListAgents(space string) ([]Agent, error) {
 	if space != "" {
 		rows, err = s.db.Query(`SELECT `+agentSelectCols+` FROM agents WHERE retired_at = 0 AND space = ? ORDER BY canonical_name, id`, strings.ToLower(space))
 	} else {
-		rows, err = s.db.Query(`SELECT `+agentSelectCols+` FROM agents WHERE retired_at = 0 ORDER BY space, canonical_name, id`)
+		rows, err = s.db.Query(`SELECT ` + agentSelectCols + ` FROM agents WHERE retired_at = 0 ORDER BY space, canonical_name, id`)
 	}
 	if err != nil {
 		return nil, err

@@ -224,6 +224,13 @@ func (s *Server) handlePullDeliveries(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if body.ConfirmTransport {
+		if len(msgs) > 0 {
+			s.setAgentLiveState(r.Context(), l.AgentID, "working", msgs[0].Text, true)
+		} else {
+			s.setAgentLiveState(r.Context(), l.AgentID, "idle", "", false)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": nonNil(msgs)})
 }
 

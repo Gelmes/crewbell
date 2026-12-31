@@ -118,6 +118,28 @@ h1 { font-size: 24px; font-weight: 800; letter-spacing: -.03em; }
 [data-theme="dark"] .chip.full-auto { background: #451a1a; color: #fca5a5; border-color: #7f1d1d; }
 .full-auto-card { border-left: 3px solid #dc2626; }
 .pair-card { border-left: 3px solid var(--copper); }
+
+/* Live agent state indicators (static dots + single 600ms pulse on state change; no infinite loops for 240 Hz displays) */
+.live-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.live-pill.working { background: var(--green-soft); color: var(--green); }
+.live-pill.waiting { background: var(--amber-soft); color: var(--amber); }
+.live-pill.idle { background: var(--blue-soft); color: var(--blue); }
+.live-pill.sleeping { background: var(--surface-2); color: var(--muted); }
+.live-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.live-dot.working { background: var(--green); }
+.live-dot.waiting { background: var(--amber); }
+.live-dot.idle { background: var(--blue); }
+.live-dot.sleeping { background: var(--muted); opacity: .55; }
+@keyframes live-pulse-once {
+  0% { box-shadow: 0 0 0 0 currentColor; }
+  100% { box-shadow: 0 0 0 7px transparent; }
+}
+.live-dot.pulse-once { animation: live-pulse-once 600ms ease-out 1; }
+.live-activity { font-size: 12.5px; color: var(--text); margin-top: 6px; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.digest-agents { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+.digest-agent-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; min-width: 0; }
+.digest-agent-row .digest-act { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.term-agent-sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
 .pair-grid { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; margin-top: 10px; }
 .qr-box { background: #ffffff; padding: 8px; border-radius: 10px; border: 1px solid var(--border); display: inline-flex; flex-shrink: 0; }
 .pair-details { flex: 1; min-width: 240px; display: flex; flex-direction: column; gap: 10px; }

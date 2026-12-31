@@ -610,6 +610,7 @@ func (s *Server) handleClientAgents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.enrichAgentsLiveState(list)
 	for i := range list {
 		if list[i].AvatarHash != "" {
 			list[i].AvatarURL = store.ClientAvatarURL(list[i].ID, list[i].AvatarHash)
@@ -690,6 +691,7 @@ func (s *Server) handleClientSessions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.enrichAgentsLiveState(agents)
 	sessions := make([]map[string]any, 0, len(agents))
 	for _, a := range agents {
 		sessions = append(sessions, map[string]any{
@@ -700,6 +702,9 @@ func (s *Server) handleClientSessions(w http.ResponseWriter, r *http.Request) {
 			"cli_kind":             a.CLIKind,
 			"status":               a.Status,
 			"busy":                 a.Busy,
+			"live_state":           a.LiveState,
+			"busy_since":           a.BusySince,
+			"current_activity":     a.CurrentActivity,
 			"terminal_ref":         a.TerminalRef,
 			"last_conversation_id": a.LastConversationID,
 			"model":                a.Model,

@@ -401,6 +401,7 @@ func (s *Server) handleAgentQuestionWait(w http.ResponseWriter, r *http.Request)
 		q = s.newTerminalQuestion(l.AgentID, l.Generation, "hook", body.Tool, body.ToolInput, body.ToolUseID)
 		q.lastPollAt = time.Now()
 		s.questions.register(q)
+		s.setAgentLiveState(r.Context(), l.AgentID, "waiting", "", false)
 		s.log.Info("question.open", "id", q.ID, "agent", q.AgentID, "mode", q.Mode, "tool", q.Tool,
 			"allowed", q.ToolAllowed, "redacted", q.HasRedaction)
 	}
@@ -633,6 +634,7 @@ func (s *Server) handleAgentQuestionClear(w http.ResponseWriter, r *http.Request
 				}
 			}
 		}
+		s.setAgentLiveState(r.Context(), l.AgentID, "working", "", false)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

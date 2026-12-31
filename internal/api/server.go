@@ -82,6 +82,9 @@ type Server struct {
 	blockedSince              map[string]*blockedAgentState // agent_id -> continuous blocked-question tracking
 	blockedAlertDelay         time.Duration                 // optional override for tests (default 60s)
 	blockedNowFn              func() time.Time              // optional override for tests
+	liveMu                    sync.Mutex
+	liveState                 map[string]*agentLiveEntry // agent_id -> live working/waiting/idle/sleeping state
+	liveNowFn                 func() time.Time           // optional override for tests
 	clientBus                 *clientEventBus
 	questions                 *questionManager
 	log                       *events.Logger
@@ -120,6 +123,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		pairCodes:            make(map[string]pairCodeEntry),
 		waChallenges:         make(map[string]webAuthnChallengeEntry),
 		blockedSince:         make(map[string]*blockedAgentState),
+		liveState:            make(map[string]*agentLiveEntry),
 		clientBus:            newClientEventBus(),
 		questions:            newQuestionManager(),
 		log:                  log,
@@ -193,6 +197,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routesTerminal()
 	s.routesClient()
 	s.routesQuestions()
+	s.routesLiveState()
 	s.routesPush()
 	s.routesWebAuthn()
 	s.routesInboxAsk()
@@ -369,6 +374,7 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.enrichAgentsLiveState(list)
 	writeJSON(w, http.StatusOK, map[string]any{"agents": nonNil(list)})
 }
 

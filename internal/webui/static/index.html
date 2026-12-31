@@ -48,7 +48,13 @@
 
     <section id="view-agents" class="view">
       <header>
-        <div><h1>Agents &amp; Spaces</h1><div class="subtitle">Durable IDs, workday stay-on lifecycle, continuity-first resume, and one-click sleep.</div></div>
+        <div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <h1>Agents &amp; Spaces</h1>
+            <span id="agentsLiveSummary" class="meta"></span>
+          </div>
+          <div class="subtitle">Durable IDs, workday stay-on lifecycle, continuity-first resume, and one-click sleep.</div>
+        </div>
         <button class="btn primary" id="newAgentBtn">+ New Agent</button>
       </header>
       <div id="agentGrid" class="agent-grid"></div>

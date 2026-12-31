@@ -5,12 +5,27 @@ import (
 	"sort"
 )
 
+type digestAgent struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	LiveState       string `json:"live_state"`
+	Busy            bool   `json:"busy"`
+	BusySince       int64  `json:"busy_since,omitempty"`
+	CurrentActivity string `json:"current_activity,omitempty"`
+	AvatarURL       string `json:"avatar_url,omitempty"`
+}
+
 type spaceDigest struct {
-	Space     string `json:"space"`
-	Agents    int    `json:"agents"`
-	OpenTasks int    `json:"open_tasks"`
-	DoneTasks int    `json:"done_tasks"`
-	InboxOpen int    `json:"inbox_open"`
+	Space      string        `json:"space"`
+	Agents     int           `json:"agents"`
+	Working    int           `json:"working"`
+	Waiting    int           `json:"waiting"`
+	Idle       int           `json:"idle"`
+	Sleeping   int           `json:"sleeping"`
+	OpenTasks  int           `json:"open_tasks"`
+	DoneTasks  int           `json:"done_tasks"`
+	InboxOpen  int           `json:"inbox_open"`
+	LiveAgents []digestAgent `json:"live_agents"`
 }
 
 func (s *Server) routesM3() {
@@ -30,7 +45,7 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 		if d, ok := bySpace[name]; ok {
 			return d
 		}
-		d := &spaceDigest{Space: name}
+		d := &spaceDigest{Space: name, LiveAgents: []digestAgent{}}
 		bySpace[name] = d
 		return d
 	}
@@ -41,8 +56,29 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if agents, err := s.store.ListAgents(""); err == nil {
+		s.enrichAgentsLiveState(agents)
 		for _, a := range agents {
-			ensure(a.Space).Agents++
+			d := ensure(a.Space)
+			d.Agents++
+			switch a.LiveState {
+			case "working":
+				d.Working++
+			case "waiting":
+				d.Waiting++
+			case "idle":
+				d.Idle++
+			default:
+				d.Sleeping++
+			}
+			d.LiveAgents = append(d.LiveAgents, digestAgent{
+				ID:              a.ID,
+				Name:            a.CanonicalName,
+				LiveState:       a.LiveState,
+				Busy:            a.Busy,
+				BusySince:       a.BusySince,
+				CurrentActivity: a.CurrentActivity,
+				AvatarURL:       a.AvatarURL,
+			})
 		}
 	}
 	if tasks, err := s.store.ListTasks(""); err == nil {
@@ -63,8 +99,27 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	stateRank := func(st string) int {
+		switch st {
+		case "waiting":
+			return 0
+		case "working":
+			return 1
+		case "idle":
+			return 2
+		default:
+			return 3
+		}
+	}
 	out := make([]spaceDigest, 0, len(bySpace))
 	for _, d := range bySpace {
+		sort.Slice(d.LiveAgents, func(i, j int) bool {
+			ri, rj := stateRank(d.LiveAgents[i].LiveState), stateRank(d.LiveAgents[j].LiveState)
+			if ri != rj {
+				return ri < rj
+			}
+			return d.LiveAgents[i].Name < d.LiveAgents[j].Name
+		})
 		out = append(out, *d)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Space < out[j].Space })

@@ -185,6 +185,7 @@ func runServe(args []string) {
 		}
 	}()
 	go func() {
+		handler.SyncAgentLiveStates(ctx)
 		t := time.NewTicker(10 * time.Second)
 		defer t.Stop()
 		for {
@@ -192,6 +193,7 @@ func runServe(args []string) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
+				handler.SyncAgentLiveStates(ctx)
 				handler.SweepBlockedQuestions(ctx)
 			}
 		}
@@ -951,6 +953,15 @@ func runHook(args []string) {
 			if ids := extractFramedIDs(in.LastUserInput); len(ids) > 0 {
 				ackBody, _ := json.Marshal(map[string]any{"ids": ids, "stage": "seen_in_turn"})
 				_, _ = call("/v1/deliveries/ack", string(ackBody))
+			}
+			actBody, _ := json.Marshal(map[string]any{"state": "working", "prompt": in.LastUserInput})
+			fastClient := &http.Client{Timeout: 350 * time.Millisecond}
+			req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/agents/activity", bytes.NewBuffer(actBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("X-Crewbell-PID", pid)
+			if resp, err := fastClient.Do(req); err == nil {
+				resp.Body.Close()
 			}
 		}
 		rawTC, err := get("/v1/agents/turn-context")
