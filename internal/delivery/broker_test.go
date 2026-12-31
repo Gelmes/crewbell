@@ -320,3 +320,110 @@ func TestPullDueWithBudgetLeavesOverflowQueued(t *testing.T) {
 		t.Fatalf("expected oversized single message %s to still deliver, got %+v", huge.ID, batch3)
 	}
 }
+
+func TestCloseThreadOutcomesSuppressFYIForAnsweredOrReplaced(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open(filepath.Join(t.TempDir(), "ev"))
+	defer log.Close()
+	ctx := context.Background()
+
+	ag, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Planner", Space: "projects"})
+	b := NewBroker(st, log)
+
+	// 1. answered_elsewhere: no FYI card, item moves to Answered (status=resolved) with reason.
+	q1, err := b.Send(ctx, Message{
+		FromAgentID: ag.ID, FromName: ag.CanonicalName, ToKind: "user", ToRef: "user",
+		Text: "Should we deploy v2?", ExpectsReply: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q1.ID}, CloseThreadOptions{
+		Outcome: "answered_elsewhere",
+	}); err == nil {
+		t.Fatalf("expected answered_elsewhere without reason to fail")
+	}
+	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q1.ID}, CloseThreadOptions{
+		Outcome: "answered_elsewhere",
+		Reason:  "Owner approved in terminal",
+	}); err != nil {
+		t.Fatalf("answered_elsewhere close failed: %v", err)
+	}
+	openItems, _ := st.ListInbox("open")
+	if len(openItems) != 0 {
+		t.Fatalf("answered_elsewhere must not create any FYI card, got open=%+v", openItems)
+	}
+	answered, _ := st.SearchInbox(store.InboxSearchFilter{Tab: "answered"})
+	if len(answered) != 1 || answered[0].Item.Status != "resolved" || !strings.Contains(answered[0].Item.Resolution, "Answered elsewhere") || !strings.Contains(answered[0].Item.Resolution, "Owner approved in terminal") {
+		t.Fatalf("expected q1 under Answered with resolved status & reason, got %+v", answered)
+	}
+
+	// 2. replaced: no FYI card, item moves to Answered (status=dismissed) with replaced_by + reason.
+	q2, err := b.Send(ctx, Message{
+		FromAgentID: ag.ID, FromName: ag.CanonicalName, ToKind: "user", ToRef: "user",
+		Text: "Old phrasing of question", ExpectsReply: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q2.ID}, CloseThreadOptions{
+		Outcome: "replaced",
+	}); err == nil {
+		t.Fatalf("expected replaced without replaced_by or reason to fail")
+	}
+	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q2.ID}, CloseThreadOptions{
+		Outcome:    "replaced",
+		ReplacedBy: "m999",
+		Reason:     "Combined into single question",
+	}); err != nil {
+		t.Fatalf("replaced close failed: %v", err)
+	}
+	openItems, _ = st.ListInbox("open")
+	if len(openItems) != 0 {
+		t.Fatalf("replaced must not create any FYI card, got open=%+v", openItems)
+	}
+	answered, _ = st.SearchInbox(store.InboxSearchFilter{Tab: "answered"})
+	foundQ2 := false
+	for _, h := range answered {
+		if h.Item.RefID == q2.ID {
+			foundQ2 = true
+			if h.Item.Status != "dismissed" || !strings.Contains(h.Item.Resolution, "Replaced by m999") || !strings.Contains(h.Item.Resolution, "Combined into single question") {
+				t.Fatalf("unexpected q2 resolution: %+v", h.Item)
+			}
+		}
+	}
+	if !foundQ2 {
+		t.Fatalf("expected q2 under Answered tab, got %+v", answered)
+	}
+
+	// 3. dropped (default): STILL posts the one-line FYI card per rule r5.
+	q3, err := b.Send(ctx, Message{
+		FromAgentID: ag.ID, FromName: ag.CanonicalName, ToKind: "user", ToRef: "user",
+		Text: "No longer relevant question", ExpectsReply: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q3.ID}, CloseThreadOptions{
+		Outcome: "dropped",
+		Reason:  "Issue resolved automatically",
+	}); err != nil {
+		t.Fatalf("dropped close failed: %v", err)
+	}
+	openItems, _ = st.ListInbox("open")
+	if len(openItems) != 1 || openItems[0].Kind != "fyi" || !strings.Contains(openItems[0].Title, "Dropped "+q3.ID) {
+		t.Fatalf("dropped must still post one-line FYI card, got open=%+v", openItems)
+	}
+
+	// 4. Unknown outcome is rejected.
+	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q3.ID}, CloseThreadOptions{
+		Outcome: "bogus",
+		Reason:  "test",
+	}); err == nil {
+		t.Fatalf("expected unknown outcome to fail")
+	}
+}

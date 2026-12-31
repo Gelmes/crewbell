@@ -583,18 +583,54 @@ func (b *Broker) ConfirmTransportSeen(ctx context.Context, agentID string) error
 	})
 }
 
-// CloseThreads closes threads with per-role authorization:
+// CloseThreadOptions controls how CloseThreads closes unanswered user Inbox items.
+type CloseThreadOptions struct {
+	Reason     string `json:"reason"`
+	Outcome    string `json:"outcome"`     // "" | "dropped" | "answered_elsewhere" | "replaced"
+	ReplacedBy string `json:"replaced_by"` // optional replacement message/inbox id for outcome="replaced"
+}
+
+func normalizeCloseOutcome(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.ReplaceAll(s, " ", "_")
+	s = strings.ReplaceAll(s, "-", "_")
+	switch s {
+	case "", "dropped":
+		return "dropped", nil
+	case "answered_elsewhere":
+		return "answered_elsewhere", nil
+	case "replaced", "replaced_by":
+		return "replaced", nil
+	default:
+		return "", fmt.Errorf("unknown close_thread outcome %q (expected dropped, answered_elsewhere, or replaced)", raw)
+	}
+}
+
+// CloseThreads closes threads with the default "dropped" outcome.
+func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []string, reason string) ([]string, error) {
+	return b.CloseThreadsWithOptions(ctx, agentID, msgIDs, CloseThreadOptions{Reason: reason})
+}
+
+// CloseThreadsWithOptions closes threads with per-role authorization:
 //   - Owner (agentID == "") or sender cancels all undelivered copies and marks the message handled.
 //   - A recipient closes only its own delivery row (leaving other recipients untouched).
 //   - Any agent that is neither sender nor recipient is refused.
 //
-// Closing an unanswered user Inbox item requires a reason and posts an audited FYI notice.
-func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []string, reason string) ([]string, error) {
-	reason = strings.TrimSpace(reason)
+// For unanswered user Inbox items:
+//   - outcome "dropped" (default): requires a reason, marks the item dismissed, and posts a one-line FYI notice.
+//   - outcome "answered_elsewhere": requires a reason, records the outcome under Answered (resolved), and posts NO FYI card.
+//   - outcome "replaced": requires replaced_by or reason, records the outcome under Answered (dismissed), and posts NO FYI card.
+func (b *Broker) CloseThreadsWithOptions(ctx context.Context, agentID string, msgIDs []string, opts CloseThreadOptions) ([]string, error) {
+	reason := strings.TrimSpace(opts.Reason)
+	replacedBy := strings.TrimSpace(opts.ReplacedBy)
+	outcome, err := normalizeCloseOutcome(opts.Outcome)
+	if err != nil {
+		return nil, err
+	}
 	var closed []string
 	var userNotices []string
 	var closedInboxItems []store.InboxItem
-	err := b.store.WriteTx(ctx, func(tx *sql.Tx) error {
+	err = b.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		now := time.Now().Unix()
 		closerLabel := "agent"
 		if agentID == "" {
@@ -603,6 +639,14 @@ func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []stri
 			var cname string
 			if err := tx.QueryRow(`SELECT canonical_name FROM agents WHERE id = ?`, agentID).Scan(&cname); err == nil && strings.TrimSpace(cname) != "" {
 				closerLabel = strings.TrimSpace(cname)
+			}
+		}
+		storedReason := reason
+		if outcome == "replaced" && replacedBy != "" {
+			if storedReason != "" {
+				storedReason = fmt.Sprintf("replaced by %s: %s", replacedBy, storedReason)
+			} else {
+				storedReason = fmt.Sprintf("replaced by %s", replacedBy)
 			}
 		}
 		for _, mid := range msgIDs {
@@ -628,11 +672,35 @@ func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []stri
 				return fmt.Errorf("permission denied: agent %s is neither sender nor recipient of %s", agentID, mid)
 			}
 			if toKind == "user" && inboxDone == 0 {
-				if reason == "" {
-					return fmt.Errorf("inbox-safety policy: closing unanswered user item %s requires a non-empty reason", mid)
+				var inboxStatus, closeRes string
+				switch outcome {
+				case "answered_elsewhere":
+					if reason == "" {
+						return fmt.Errorf("inbox-safety policy: closing user item %s as answered_elsewhere requires a non-empty reason", mid)
+					}
+					inboxStatus = "resolved"
+					closeRes = fmt.Sprintf("Answered elsewhere (closed by %s): %s", closerLabel, reason)
+				case "replaced":
+					if replacedBy == "" && reason == "" {
+						return fmt.Errorf("inbox-safety policy: closing user item %s as replaced requires replaced_by or reason", mid)
+					}
+					inboxStatus = "dismissed"
+					switch {
+					case replacedBy != "" && reason != "":
+						closeRes = fmt.Sprintf("Replaced by %s (closed by %s): %s", replacedBy, closerLabel, reason)
+					case replacedBy != "":
+						closeRes = fmt.Sprintf("Replaced by %s (closed by %s)", replacedBy, closerLabel)
+					default:
+						closeRes = fmt.Sprintf("Replaced (closed by %s): %s", closerLabel, reason)
+					}
+				default: // "dropped"
+					if reason == "" {
+						return fmt.Errorf("inbox-safety policy: closing unanswered user item %s requires a non-empty reason", mid)
+					}
+					inboxStatus = "dismissed"
+					closeRes = fmt.Sprintf("closed by %s: %s", closerLabel, reason)
+					userNotices = append(userNotices, mid)
 				}
-				userNotices = append(userNotices, mid)
-				closeRes := fmt.Sprintf("closed by %s: %s", closerLabel, reason)
 				var inboxIDs []string
 				if qRows, qErr := tx.Query(`SELECT id FROM inbox_items WHERE ref_id = ? AND status = 'open'`, mid); qErr == nil {
 					for qRows.Next() {
@@ -644,8 +712,8 @@ func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []stri
 					_ = qRows.Close()
 				}
 				for _, inboxID := range inboxIDs {
-					_, _ = tx.Exec(`UPDATE inbox_items SET status='dismissed', resolution=?, resolved_at=? WHERE id=? AND status='open'`,
-						closeRes, now, inboxID)
+					_, _ = tx.Exec(`UPDATE inbox_items SET status=?, resolution=?, resolved_at=? WHERE id=? AND status='open'`,
+						inboxStatus, closeRes, now, inboxID)
 					var it store.InboxItem
 					var optsRaw string
 					if sErr := tx.QueryRow(`SELECT id, kind, agent_id, space, ref_id, title, body, payload_json, options_json,
@@ -659,7 +727,7 @@ func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []stri
 				}
 			}
 			if isOwner || isSender {
-				if _, err := tx.Exec(`UPDATE messages SET handled=1, inbox_done=1, close_reason=? WHERE id=?`, reason, mid); err != nil {
+				if _, err := tx.Exec(`UPDATE messages SET handled=1, inbox_done=1, close_reason=? WHERE id=?`, storedReason, mid); err != nil {
 					return err
 				}
 				if _, err := tx.Exec(`
@@ -681,7 +749,7 @@ func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []stri
 				}
 				var remaining int
 				if err := tx.QueryRow(`SELECT COUNT(*) FROM deliveries WHERE msg_id = ? AND state NOT IN ('completed', 'dead_letter')`, mid).Scan(&remaining); err == nil && remaining == 0 {
-					if _, err := tx.Exec(`UPDATE messages SET handled=1, inbox_done=1, close_reason=? WHERE id=?`, reason, mid); err != nil {
+					if _, err := tx.Exec(`UPDATE messages SET handled=1, inbox_done=1, close_reason=? WHERE id=?`, storedReason, mid); err != nil {
 						return err
 					}
 				}

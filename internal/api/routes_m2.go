@@ -257,14 +257,20 @@ func (s *Server) handleCloseThreads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		IDs    []string `json:"ids"`
-		Reason string   `json:"reason"`
+		IDs        []string `json:"ids"`
+		Reason     string   `json:"reason"`
+		Outcome    string   `json:"outcome"`
+		ReplacedBy string   `json:"replaced_by"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	closed, err := s.broker.CloseThreads(r.Context(), l.AgentID, body.IDs, body.Reason)
+	closed, err := s.broker.CloseThreadsWithOptions(r.Context(), l.AgentID, body.IDs, delivery.CloseThreadOptions{
+		Reason:     body.Reason,
+		Outcome:    body.Outcome,
+		ReplacedBy: body.ReplacedBy,
+	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

@@ -224,3 +224,29 @@ func TestRuleToolListScopedToAgentSpacePlusGlobal(t *testing.T) {
 		}
 	}
 }
+
+func TestCloseThreadMCPToolAnsweredElsewhereAndReplaced(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	log, _ := events.Open("")
+	broker := delivery.NewBroker(st, log)
+	srv := NewWithServices(st, broker, nil)
+
+	ag, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Worker", Space: "projects"})
+	q1, _ := broker.Send(ctx, delivery.Message{
+		FromAgentID: ag.ID, FromName: ag.CanonicalName, ToKind: "user", ToRef: "user",
+		Text: "Question answered in terminal", ExpectsReply: true,
+	})
+	out, _ := srv.HandleRequest(ctx, ag.ID, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"close_thread","arguments":{"ids":["`+q1.ID+`"],"outcome":"answered_elsewhere","reason":"Owner answered in terminal"}}}`))
+	if strings.Contains(string(out), `"isError":true`) {
+		t.Fatalf("close_thread answered_elsewhere failed: %s", out)
+	}
+	openItems, _ := st.ListInbox("open")
+	if len(openItems) != 0 {
+		t.Fatalf("expected 0 open FYI cards after answered_elsewhere, got %+v", openItems)
+	}
+}

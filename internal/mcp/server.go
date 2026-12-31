@@ -84,9 +84,12 @@ func (s *Server) Tools() []ToolDef {
 			InputSchema: obj(map[string]any{
 				"id": str, "action": map[string]any{"type": "string", "enum": []string{"show", "note"}}, "text": str, "jira": str, "blocked": b,
 			}, "id")},
-		{Name: "close_thread", Description: "Close handled threads. Closing an unanswered user Inbox item requires a reason and notifies the user.",
+		{Name: "close_thread", Description: "Close handled threads. For unanswered user Inbox items: set outcome='answered_elsewhere' (records under Answered with no FYI card), outcome='replaced' (with replaced_by id, records under Answered with no FYI card), or outcome='dropped' (default; requires reason and posts a one-line FYI).",
 			InputSchema: obj(map[string]any{
-				"ids": map[string]any{"type": "array", "items": str}, "reason": str,
+				"ids":         map[string]any{"type": "array", "items": str},
+				"reason":      str,
+				"outcome":     map[string]any{"type": "string", "enum": []string{"dropped", "answered_elsewhere", "replaced"}},
+				"replaced_by": str,
 			}, "ids")},
 		{Name: "set_summary", Description: "Set the short summary peers see for you.", InputSchema: obj(map[string]any{"summary": str}, "summary")},
 		{Name: "set_role", Description: "Set your role description.", InputSchema: obj(map[string]any{"role": str}, "role")},
@@ -502,7 +505,11 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 				ids = append(ids, fmt.Sprint(x))
 			}
 		}
-		closed, err := s.broker.CloseThreads(ctx, agentID, ids, strArg("reason"))
+		closed, err := s.broker.CloseThreadsWithOptions(ctx, agentID, ids, delivery.CloseThreadOptions{
+			Reason:     strArg("reason"),
+			Outcome:    strArg("outcome"),
+			ReplacedBy: strArg("replaced_by"),
+		})
 		if err != nil {
 			return err.Error(), true
 		}
