@@ -192,6 +192,7 @@ func (s *Server) routesClient() {
 	// Sessions & permission prompts (peerlink-app-api.md step 2)
 	s.mux.HandleFunc("GET /v1/client/sessions", s.handleClientSessions)
 	s.mux.HandleFunc("GET /v1/client/sessions/{id}/transcript", s.handleClientTranscript)
+	s.mux.HandleFunc("GET /v1/client/sessions/{id}/conversation", s.handleClientConversation)
 	s.mux.HandleFunc("GET /v1/client/prompts", s.handleClientPrompts)
 	s.mux.HandleFunc("POST /v1/client/prompts/{id}/answer", s.handleClientAnswerPrompt)
 
@@ -741,14 +742,20 @@ func (s *Server) handleClientTranscript(w http.ResponseWriter, r *http.Request) 
 			cancel()
 		}
 	}
+	ag, agErr := s.store.GetAgent(id)
+	isPrivate := agErr == nil && ag.PrivateConversation
 	deviceID := dev.ID
 	canAnswer := dev.HasCapability("questions:answer")
 	if isOwner {
 		deviceID = "owner"
 		canAnswer = true
 	}
-	qView := s.buildClientQuestionView(id, deviceID, canAnswer, termStatus, rawScreen)
-	screen := redactScreenSecrets(rawScreen)
+	var qView *clientQuestionView
+	screen := ""
+	if !isPrivate {
+		qView = s.buildClientQuestionView(id, deviceID, canAnswer, termStatus, rawScreen)
+		screen = redactScreenSecrets(rawScreen)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session_id":      id,
 		"messages":        nonNil(msgs),
@@ -907,6 +914,13 @@ func (s *Server) handleClientTerminalRead(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := r.PathValue("id")
+	if ag, err := s.store.GetAgent(id); err == nil && ag.PrivateConversation {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"state": "private",
+			"error": "This agent's conversation is private",
+		})
+		return
+	}
 	ref := s.getTerminal(id)
 	if ref == "" {
 		writeErr(w, http.StatusNotFound, "agent has no live terminal")

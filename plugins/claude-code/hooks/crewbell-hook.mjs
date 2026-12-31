@@ -77,6 +77,12 @@ function formatMessages(msgs) {
 
 async function main() {
   if (event === 'SessionStartContext') {
+    if (input.session_id || input.transcript_path) {
+      await post('/v1/agents/telemetry', {
+        session_id: input.session_id || '',
+        transcript_path: input.transcript_path || '',
+      });
+    }
     const pack = await get('/v1/agents/context-pack');
     let text = '';
     if (pack.unreachable) {
@@ -123,6 +129,12 @@ async function main() {
   }
 
   if (event === 'SessionStart') {
+    if (input.session_id || input.transcript_path) {
+      await post('/v1/agents/telemetry', {
+        session_id: input.session_id || '',
+        transcript_path: input.transcript_path || '',
+      });
+    }
     const sections = [];
     const pack = await get('/v1/agents/context-pack');
     if (pack.unreachable) {

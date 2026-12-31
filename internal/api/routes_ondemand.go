@@ -187,18 +187,19 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	var body struct {
-		RunStyle           *string `json:"run_style"`
-		IdleTimeoutHours   *int    `json:"idle_timeout_hours"`
-		ScheduleExpr       *string `json:"schedule_expr"`
-		ContextLimitTokens *int64  `json:"context_limit_tokens"`
-		Role               *string `json:"role"`
-		Summary            *string `json:"summary"`
-		CLIKind            *string `json:"cli_kind"`
-		Model              *string `json:"model"`
-		Effort             *string `json:"effort"`
-		PermissionMode     *string `json:"permission_mode"`
-		LastConversationID *string `json:"last_conversation_id"`
-		Avatar             *string `json:"avatar"`
+		RunStyle            *string `json:"run_style"`
+		IdleTimeoutHours    *int    `json:"idle_timeout_hours"`
+		ScheduleExpr        *string `json:"schedule_expr"`
+		ContextLimitTokens  *int64  `json:"context_limit_tokens"`
+		Role                *string `json:"role"`
+		Summary             *string `json:"summary"`
+		CLIKind             *string `json:"cli_kind"`
+		Model               *string `json:"model"`
+		Effort              *string `json:"effort"`
+		PermissionMode      *string `json:"permission_mode"`
+		LastConversationID  *string `json:"last_conversation_id"`
+		PrivateConversation *bool   `json:"private_conversation"`
+		Avatar              *string `json:"avatar"`
 	}
 	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
 	if err := dec.Decode(&body); err != nil {
@@ -324,6 +325,9 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 				convReplaced = true
 			}
 			a.LastConversationID = *body.LastConversationID
+		}
+		if body.PrivateConversation != nil {
+			a.PrivateConversation = *body.PrivateConversation
 		}
 	})
 	if errors.Is(err, store.ErrNotFound) {
@@ -1299,6 +1303,15 @@ func (s *Server) handleAgentTelemetry(w http.ResponseWriter, r *http.Request) {
 				oldTelemetryConv = a.LastConversationID
 			}
 			a.LastConversationID = body.SessionID
+		}
+		if body.TranscriptPath != "" {
+			sessForPath := body.SessionID
+			if sessForPath == "" {
+				sessForPath = a.LastConversationID
+			}
+			if validPath, ok := validateClaudeTranscriptPath(body.TranscriptPath, sessForPath); ok {
+				a.LastTranscriptPath = validPath
+			}
 		}
 		a.LastSessionDay = workday
 		a.LastActivityAt = now.Unix()

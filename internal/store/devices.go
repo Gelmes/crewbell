@@ -305,6 +305,44 @@ func (s *Store) ListRecentMessages(agentID string, limit int) ([]MessageView, er
 	return out, rows.Err()
 }
 
+// ListAgentMessages returns messages sent by or delivered to agentID ordered oldest-first.
+func (s *Store) ListAgentMessages(agentID string, limit int) ([]MessageView, error) {
+	if strings.TrimSpace(agentID) == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 5000 {
+		limit = 2000
+	}
+	rows, err := s.db.Query(`
+		SELECT id, ts, from_agent_id, from_name, to_kind, to_ref, kind, text, expects_reply, reply_to, task_id, options_json, files_json
+		FROM (
+			SELECT id, ts, from_agent_id, from_name, to_kind, to_ref, kind, text, expects_reply, reply_to, task_id, options_json, files_json, rowid AS _rid
+			FROM messages
+			WHERE from_agent_id = ?
+			   OR (to_kind = 'agent' AND to_ref = ?)
+			   OR id IN (SELECT msg_id FROM deliveries WHERE target_agent_id = ?)
+			ORDER BY ts DESC, rowid DESC LIMIT ?
+		) ORDER BY ts ASC, _rid ASC`, agentID, agentID, agentID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MessageView
+	for rows.Next() {
+		var m MessageView
+		var exp int
+		var optsRaw, filesRaw string
+		if err := rows.Scan(&m.ID, &m.Ts, &m.FromAgentID, &m.FromName, &m.ToKind, &m.ToRef, &m.Kind, &m.Text, &exp, &m.ReplyTo, &m.TaskID, &optsRaw, &filesRaw); err != nil {
+			return nil, err
+		}
+		m.ExpectsReply = exp != 0
+		_ = json.Unmarshal([]byte(optsRaw), &m.Options)
+		_ = json.Unmarshal([]byte(filesRaw), &m.Files)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // ListMessagesByReplyTo returns messages linked to a given reply_to ID (e.g. an Inbox item Q&A thread),
 // ordered oldest-first so the UI renders the conversation chronologically.
 func (s *Store) ListMessagesByReplyTo(replyTo string, limit int) ([]MessageView, error) {

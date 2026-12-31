@@ -119,6 +119,28 @@ func (s *Store) LatestHandoff(agentID string) (AgentHandoff, error) {
 	return h, nil
 }
 
+// ListAgentHandoffs returns recorded handoffs for agentID ordered oldest-first.
+func (s *Store) ListAgentHandoffs(agentID string) ([]AgentHandoff, error) {
+	rows, err := s.db.Query(`
+		SELECT id, agent_id, created_at, reason, source, summary, open_tasks_json, session_id, context_tokens
+		FROM agent_handoffs WHERE agent_id = ? ORDER BY created_at ASC, rowid ASC`, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AgentHandoff
+	for rows.Next() {
+		var h AgentHandoff
+		var tasksRaw string
+		if err := rows.Scan(&h.ID, &h.AgentID, &h.CreatedAt, &h.Reason, &h.Source, &h.Summary, &tasksRaw, &h.SessionID, &h.ContextTokens); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(tasksRaw), &h.OpenTasks)
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) CreatePipeline(ctx context.Context, p Pipeline) (Pipeline, error) {
 	now := time.Now().Unix()
 	if p.Space == "" {

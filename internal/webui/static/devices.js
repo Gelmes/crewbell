@@ -175,6 +175,21 @@
     }
   }
 
+  async function toggleConversationRead(id, name, currentCaps, enable) {
+    if (enable && !confirm(`This phone can read everything you and your agents write to each other.\n\nAllow full chat for ${name}?`)) {
+      return;
+    }
+    const caps = (Array.isArray(currentCaps) ? currentCaps : []).filter((c) => c !== 'conversation:read');
+    if (enable) caps.push('conversation:read');
+    try {
+      await global.api('PATCH', `/v1/devices/${encodeURIComponent(id)}`, { capabilities: caps });
+      global.showToast(enable ? `Allowed full chat for ${name}` : `Turned off full chat for ${name}`);
+      global.refreshAll();
+    } catch (e) {
+      global.showToast(e.message);
+    }
+  }
+
   async function revokeDevice(id, name) {
     if (!confirm(`Revoke access for ${name} (${id})? Its token will stop working immediately.`)) return;
     try {
@@ -230,6 +245,7 @@
       const isRevoked = !!d.revoked_at;
       const capsList = Array.isArray(d.capabilities) ? d.capabilities : [];
       const canAnswerQuestions = capsList.includes('questions:answer');
+      const canReadConv = capsList.includes('conversation:read');
       const caps = capsList.map((c) => `<span class="chip neutral">${esc(c)}</span>`).join('');
       const pushChip = isRevoked
         ? ''
@@ -247,6 +263,7 @@
             ${pushChip}
           </div>
           ${isRevoked ? '' : `<div class="meta">
+            <button class="btn ${canReadConv ? 'primary' : ''}" data-convread="${esc(d.id)}" data-cenable="${canReadConv ? '0' : '1'}" data-devname="${esc(d.name || d.id)}">${canReadConv ? 'Full chat: ON' : 'Allow full chat'}</button>
             <button class="btn ${canAnswerQuestions ? 'primary' : ''}" data-qanswer="${esc(d.id)}" data-qenable="${canAnswerQuestions ? '0' : '1'}" data-devname="${esc(d.name || d.id)}">${canAnswerQuestions ? 'Phone answers: ON' : 'Allow phone answers'}</button>
             <button class="btn danger" data-revoke="${esc(d.id)}" data-devname="${esc(d.name || d.id)}">Revoke</button>
           </div>`}
@@ -265,6 +282,12 @@
     ].join('');
 
     const devById = new Map(devs.map((d) => [d.id, d]));
+    root.querySelectorAll('[data-convread]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const d = devById.get(btn.dataset.convread);
+        toggleConversationRead(btn.dataset.convread, btn.dataset.devname, (d && d.capabilities) || [], btn.dataset.cenable === '1');
+      });
+    });
     root.querySelectorAll('[data-qanswer]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const d = devById.get(btn.dataset.qanswer);

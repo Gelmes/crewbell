@@ -27,51 +27,53 @@ type Space struct {
 
 // Agent is a durable, explicitly identified peer. Names are display labels only.
 type Agent struct {
-	ID                 string `json:"id"`
-	CanonicalName      string `json:"canonical_name"`
-	Space              string `json:"space"`
-	Cwd                string `json:"cwd"`
-	Role               string `json:"role,omitempty"`
-	Summary            string `json:"summary,omitempty"`
-	Headline           string `json:"headline,omitempty"`
-	CLIKind            string `json:"cli_kind"`
-	IsWorker           bool   `json:"is_worker"`
-	HiredBy            string `json:"hired_by,omitempty"`
-	Muted              bool   `json:"muted"`
-	ActiveGeneration   int64  `json:"active_generation"`
-	LastConversationID string `json:"last_conversation_id,omitempty"`
-	TerminalRef        string `json:"terminal_ref,omitempty"`
-	Status             string `json:"status"`
-	Busy               bool   `json:"busy"`
-	LiveState          string `json:"live_state,omitempty"`
-	BusySince          int64  `json:"busy_since,omitempty"`
-	CurrentActivity    string `json:"current_activity,omitempty"`
-	Model              string `json:"model,omitempty"`
-	Effort             string `json:"effort,omitempty"`
-	PermissionMode     string `json:"permission_mode"`
-	Branch             string `json:"branch,omitempty"`
-	CapabilitiesJSON   string `json:"capabilities_json,omitempty"`
-	RunStyle           string `json:"run_style"`
-	IdleTimeoutHours   int    `json:"idle_timeout_hours"`
-	ScheduleExpr       string `json:"schedule_expr,omitempty"`
-	LastSessionDay     string `json:"last_session_day,omitempty"`
-	ContextTokens      int64  `json:"context_tokens"`
-	ContextSource      string `json:"context_source"`
-	ContextLimitTokens int64  `json:"context_limit_tokens"`
-	TotalTokensIn      int64  `json:"total_tokens_in"`
-	TotalTokensOut     int64  `json:"total_tokens_out"`
-	LastActivityAt     int64  `json:"last_activity_at"`
-	AvatarHash         string `json:"avatar_hash,omitempty"`
-	AvatarURL          string `json:"avatar_url,omitempty"`
-	CreatedAt          int64  `json:"created_at"`
-	LastSeenAt         int64  `json:"last_seen_at"`
-	RetiredAt          int64  `json:"retired_at,omitempty"`
+	ID                  string `json:"id"`
+	CanonicalName       string `json:"canonical_name"`
+	Space               string `json:"space"`
+	Cwd                 string `json:"cwd"`
+	Role                string `json:"role,omitempty"`
+	Summary             string `json:"summary,omitempty"`
+	Headline            string `json:"headline,omitempty"`
+	CLIKind             string `json:"cli_kind"`
+	IsWorker            bool   `json:"is_worker"`
+	HiredBy             string `json:"hired_by,omitempty"`
+	Muted               bool   `json:"muted"`
+	ActiveGeneration    int64  `json:"active_generation"`
+	LastConversationID  string `json:"last_conversation_id,omitempty"`
+	TerminalRef         string `json:"terminal_ref,omitempty"`
+	Status              string `json:"status"`
+	Busy                bool   `json:"busy"`
+	LiveState           string `json:"live_state,omitempty"`
+	BusySince           int64  `json:"busy_since,omitempty"`
+	CurrentActivity     string `json:"current_activity,omitempty"`
+	Model               string `json:"model,omitempty"`
+	Effort              string `json:"effort,omitempty"`
+	PermissionMode      string `json:"permission_mode"`
+	Branch              string `json:"branch,omitempty"`
+	CapabilitiesJSON    string `json:"capabilities_json,omitempty"`
+	RunStyle            string `json:"run_style"`
+	IdleTimeoutHours    int    `json:"idle_timeout_hours"`
+	ScheduleExpr        string `json:"schedule_expr,omitempty"`
+	LastSessionDay      string `json:"last_session_day,omitempty"`
+	ContextTokens       int64  `json:"context_tokens"`
+	ContextSource       string `json:"context_source"`
+	ContextLimitTokens  int64  `json:"context_limit_tokens"`
+	TotalTokensIn       int64  `json:"total_tokens_in"`
+	TotalTokensOut      int64  `json:"total_tokens_out"`
+	LastActivityAt      int64  `json:"last_activity_at"`
+	AvatarHash          string `json:"avatar_hash,omitempty"`
+	AvatarURL           string `json:"avatar_url,omitempty"`
+	PrivateConversation bool   `json:"private_conversation,omitempty"`
+	LastTranscriptPath  string `json:"-"`
+	CreatedAt           int64  `json:"created_at"`
+	LastSeenAt          int64  `json:"last_seen_at"`
+	RetiredAt           int64  `json:"retired_at,omitempty"`
 }
 
 const agentSelectCols = `id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
 	muted, active_generation, last_conversation_id, terminal_ref, status, busy, model, effort, permission_mode, branch, capabilities_json,
 	run_style, idle_timeout_hours, schedule_expr, last_session_day, context_tokens, context_source,
-	context_limit_tokens, total_tokens_in, total_tokens_out, last_activity_at, avatar_hash, created_at, last_seen_at, retired_at`
+	context_limit_tokens, total_tokens_in, total_tokens_out, last_activity_at, avatar_hash, private_conversation, last_transcript_path, created_at, last_seen_at, retired_at`
 
 func (s *Store) UpsertSpace(ctx context.Context, sp Space) error {
 	sp.Name = strings.ToLower(strings.TrimSpace(sp.Name))
@@ -155,13 +157,13 @@ func (s *Store) CreateAgent(ctx context.Context, a Agent) (Agent, error) {
 			INSERT INTO agents(id, canonical_name, space, cwd, role, summary, headline, cli_kind, is_worker, hired_by,
 				muted, active_generation, last_conversation_id, terminal_ref, status, busy, model, effort, permission_mode, branch, capabilities_json,
 				run_style, idle_timeout_hours, schedule_expr, last_session_day, context_tokens, context_source,
-				context_limit_tokens, total_tokens_in, total_tokens_out, last_activity_at, created_at, last_seen_at, retired_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				context_limit_tokens, total_tokens_in, total_tokens_out, last_activity_at, private_conversation, last_transcript_path, created_at, last_seen_at, retired_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			a.ID, a.CanonicalName, strings.ToLower(a.Space), a.Cwd, a.Role, a.Summary, a.Headline, a.CLIKind,
 			boolInt(a.IsWorker), a.HiredBy, boolInt(a.Muted), a.ActiveGeneration, a.LastConversationID, a.TerminalRef,
 			a.Status, boolInt(a.Busy), a.Model, a.Effort, a.PermissionMode, a.Branch, a.CapabilitiesJSON,
 			a.RunStyle, a.IdleTimeoutHours, a.ScheduleExpr, a.LastSessionDay, a.ContextTokens, a.ContextSource,
-			a.ContextLimitTokens, a.TotalTokensIn, a.TotalTokensOut, a.LastActivityAt, a.CreatedAt, a.LastSeenAt, a.RetiredAt)
+			a.ContextLimitTokens, a.TotalTokensIn, a.TotalTokensOut, a.LastActivityAt, boolInt(a.PrivateConversation), a.LastTranscriptPath, a.CreatedAt, a.LastSeenAt, a.RetiredAt)
 		if err != nil && strings.Contains(err.Error(), "UNIQUE") {
 			return ErrNameTaken
 		}
@@ -327,13 +329,13 @@ func (s *Store) UpdateAgentFields(ctx context.Context, id string, fn func(a *Age
 				active_generation=?, last_conversation_id=?, terminal_ref=?, status=?, busy=?, model=?, effort=?, permission_mode=?, branch=?,
 				capabilities_json=?, run_style=?, idle_timeout_hours=?, schedule_expr=?, last_session_day=?,
 				context_tokens=?, context_source=?, context_limit_tokens=?, total_tokens_in=?, total_tokens_out=?,
-				last_activity_at=?, last_seen_at=?, retired_at=?
+				last_activity_at=?, private_conversation=?, last_transcript_path=?, last_seen_at=?, retired_at=?
 			WHERE id = ?`,
 			a.CanonicalName, strings.ToLower(a.Space), a.Cwd, a.Role, a.Summary, a.Headline, a.CLIKind, boolInt(a.Muted),
 			a.ActiveGeneration, a.LastConversationID, a.TerminalRef, a.Status, boolInt(a.Busy), a.Model, a.Effort, a.PermissionMode, a.Branch,
 			a.CapabilitiesJSON, a.RunStyle, a.IdleTimeoutHours, a.ScheduleExpr, a.LastSessionDay,
 			a.ContextTokens, a.ContextSource, a.ContextLimitTokens, a.TotalTokensIn, a.TotalTokensOut,
-			a.LastActivityAt, a.LastSeenAt, a.RetiredAt, a.ID)
+			a.LastActivityAt, boolInt(a.PrivateConversation), a.LastTranscriptPath, a.LastSeenAt, a.RetiredAt, a.ID)
 		if err != nil && strings.Contains(err.Error(), "UNIQUE") {
 			return ErrNameTaken
 		}
@@ -347,14 +349,14 @@ type rowScanner interface{ Scan(dest ...any) error }
 
 func scanAgent(r rowScanner) (Agent, error) {
 	var a Agent
-	var isW, muted, busy int
+	var isW, muted, busy, priv int
 	err := r.Scan(&a.ID, &a.CanonicalName, &a.Space, &a.Cwd, &a.Role, &a.Summary, &a.Headline, &a.CLIKind,
 		&isW, &a.HiredBy, &muted, &a.ActiveGeneration, &a.LastConversationID, &a.TerminalRef, &a.Status, &busy,
 		&a.Model, &a.Effort, &a.PermissionMode, &a.Branch, &a.CapabilitiesJSON,
 		&a.RunStyle, &a.IdleTimeoutHours, &a.ScheduleExpr, &a.LastSessionDay, &a.ContextTokens, &a.ContextSource,
 		&a.ContextLimitTokens, &a.TotalTokensIn, &a.TotalTokensOut, &a.LastActivityAt, &a.AvatarHash,
-		&a.CreatedAt, &a.LastSeenAt, &a.RetiredAt)
-	a.IsWorker, a.Muted, a.Busy = isW != 0, muted != 0, busy != 0
+		&priv, &a.LastTranscriptPath, &a.CreatedAt, &a.LastSeenAt, &a.RetiredAt)
+	a.IsWorker, a.Muted, a.Busy, a.PrivateConversation = isW != 0, muted != 0, busy != 0, priv != 0
 	if a.AvatarHash != "" {
 		a.AvatarURL = OwnerAvatarURL(a.ID, a.AvatarHash)
 	}

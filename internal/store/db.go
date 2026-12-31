@@ -110,6 +110,7 @@ func (s *Store) migrate() error {
 		{14, schemaV14},
 		{15, schemaV15},
 		{16, schemaV16},
+		{17, schemaV17},
 	}
 	for _, m := range migrations {
 		if v >= m.ver {
