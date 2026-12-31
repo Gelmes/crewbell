@@ -1723,8 +1723,21 @@ function renderSetup(rules, settings, isBackground = false) {
       </div>
     </div>
     <div class="card"><strong>Inbox-Safety Policy</strong><div class="subtitle">Minimum fallback default delay: 24h (1 day). Unanswered user items require an explicit reason to close.</div></div>
-    <div class="card"><strong>Standing Rules (${rules.length})</strong><div class="subtitle">${rules.length ? rules.map((r) => `${esc(r.id)}: ${richText(r.text)}`).join('<br>') : 'No active standing rules yet.'}</div></div>
+    <div class="card">
+      <div class="card-top">
+        <strong>Standing Rules (${rules.length})</strong>
+        <button class="btn" id="openRulesFromSetupBtn">Manage Rules →</button>
+      </div>
+      <div class="subtitle">Edit, pause, filter, add, or remove standing rules on the Rules screen.</div>
+    </div>
   `;
+  const openRulesBtn = $('openRulesFromSetupBtn');
+  if (openRulesBtn) {
+    openRulesBtn.addEventListener('click', () => {
+      const nav = document.querySelector('.nav-btn[data-view="rules"]');
+      if (nav) nav.click();
+    });
+  }
   $('saveSettingsBtn').addEventListener('click', async () => {
     try {
       await api('PUT', '/v1/settings', {
@@ -1772,6 +1785,7 @@ async function refreshAll(isBackground = false) {
     renderWorkflows(wfs.workflows || [], wfRuns.runs || [], isBackground);
     renderOrgChart((org && org.spaces) || []);
     if (window.CrewbellDevices) window.CrewbellDevices.renderDevices(devices || {}, settings || {}, isBackground);
+    if (window.CrewbellRules) window.CrewbellRules.update(rules.rules || [], digest.spaces || [], agents.agents || [], isBackground, rules.removed_count);
     renderSetup(rules.rules || [], settings || {}, isBackground);
     // Load Cost & RAM asynchronously so it never blocks Inbox or Agents rendering.
     api('GET', '/v1/cost').then((cost) => renderCost(cost || {})).catch(() => {});

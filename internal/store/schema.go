@@ -331,7 +331,7 @@ ALTER TABLE schedules ADD COLUMN max_late_minutes INTEGER NOT NULL DEFAULT 0;
 `
 
 // CurrentSchemaVersion is the highest SQLite schema version this build understands.
-const CurrentSchemaVersion = 14
+const CurrentSchemaVersion = 15
 
 // MinReaderConfigKey stores the oldest schema version permitted to open this database.
 // Additive migrations leave it unchanged; breaking migrations raise it in their transaction.
@@ -339,4 +339,25 @@ const MinReaderConfigKey = "db_min_reader_version"
 
 const schemaV14 = `
 INSERT OR IGNORE INTO kv_config(key, value) VALUES('db_min_reader_version', '11');
+`
+
+const schemaV15 = `
+ALTER TABLE rules ADD COLUMN title TEXT NOT NULL DEFAULT '';
+ALTER TABLE rules ADD COLUMN topic TEXT NOT NULL DEFAULT '';
+ALTER TABLE rules ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rules ADD COLUMN removed_at INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS rule_history (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	rule_id    TEXT NOT NULL,
+	action     TEXT NOT NULL,
+	old_title  TEXT NOT NULL DEFAULT '',
+	old_text   TEXT NOT NULL DEFAULT '',
+	old_space  TEXT NOT NULL DEFAULT '',
+	old_topic  TEXT NOT NULL DEFAULT '',
+	old_status TEXT NOT NULL DEFAULT '',
+	changed_by TEXT NOT NULL DEFAULT 'owner',
+	changed_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rule_history_rule ON rule_history(rule_id, changed_at DESC);
 `

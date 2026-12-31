@@ -37,11 +37,28 @@ type Task struct {
 
 type Rule struct {
 	ID         string `json:"id"`
+	Title      string `json:"title,omitempty"`
+	Topic      string `json:"topic,omitempty"`
 	Space      string `json:"space,omitempty"`
 	Text       string `json:"text"`
 	Status     string `json:"status"`
 	ProposedBy string `json:"proposed_by,omitempty"`
 	CreatedAt  int64  `json:"created_at"`
+	UpdatedAt  int64  `json:"updated_at,omitempty"`
+	RemovedAt  int64  `json:"removed_at,omitempty"`
+}
+
+type RuleHistoryEntry struct {
+	ID        int64  `json:"id"`
+	RuleID    string `json:"rule_id"`
+	Action    string `json:"action"` // edited, status, removed, restored
+	OldTitle  string `json:"old_title,omitempty"`
+	OldText   string `json:"old_text"`
+	OldSpace  string `json:"old_space,omitempty"`
+	OldTopic  string `json:"old_topic,omitempty"`
+	OldStatus string `json:"old_status"`
+	ChangedBy string `json:"changed_by"`
+	ChangedAt int64  `json:"changed_at"`
 }
 
 type InboxItem struct {
@@ -283,16 +300,34 @@ func (s *Store) CreateRule(ctx context.Context, r Rule) (Rule, error) {
 		} else if err := BumpCounterForIDTx(tx, "rule", "r", r.ID); err != nil {
 			return err
 		}
-		_, err := tx.Exec(`INSERT INTO rules(id, space, text, status, proposed_by, created_at) VALUES(?, ?, ?, ?, ?, ?)`,
-			r.ID, strings.ToLower(r.Space), r.Text, r.Status, r.ProposedBy, r.CreatedAt)
+		_, err := tx.Exec(`INSERT INTO rules(id, title, topic, space, text, status, proposed_by, created_at, updated_at, removed_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			r.ID, strings.TrimSpace(r.Title), strings.TrimSpace(r.Topic), strings.ToLower(strings.TrimSpace(r.Space)),
+			r.Text, r.Status, r.ProposedBy, r.CreatedAt, r.UpdatedAt, r.RemovedAt)
 		return err
 	})
 	return r, err
 }
 
+func (s *Store) GetRule(id string) (Rule, error) {
+	var r Rule
+	err := s.db.QueryRow(`SELECT id, title, topic, space, text, status, proposed_by, created_at, updated_at, removed_at FROM rules WHERE id = ?`, id).
+		Scan(&r.ID, &r.Title, &r.Topic, &r.Space, &r.Text, &r.Status, &r.ProposedBy, &r.CreatedAt, &r.UpdatedAt, &r.RemovedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Rule{}, ErrNotFound
+	}
+	return r, err
+}
+
 func (s *Store) ListRules(space string, onlyActive bool) ([]Rule, error) {
-	q := `SELECT id, space, text, status, proposed_by, created_at FROM rules WHERE 1=1`
+	return s.ListRulesWithOptions(space, onlyActive, false)
+}
+
+func (s *Store) ListRulesWithOptions(space string, onlyActive, includeRemoved bool) ([]Rule, error) {
+	q := `SELECT id, title, topic, space, text, status, proposed_by, created_at, updated_at, removed_at FROM rules WHERE 1=1`
 	var args []any
+	if !includeRemoved {
+		q += ` AND removed_at = 0`
+	}
 	if space != "" {
 		q += ` AND (space = '' OR space = '*' OR space = ?)`
 		args = append(args, strings.ToLower(space))
@@ -309,10 +344,156 @@ func (s *Store) ListRules(space string, onlyActive bool) ([]Rule, error) {
 	var out []Rule
 	for rows.Next() {
 		var r Rule
-		if err := rows.Scan(&r.ID, &r.Space, &r.Text, &r.Status, &r.ProposedBy, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Title, &r.Topic, &r.Space, &r.Text, &r.Status, &r.ProposedBy, &r.CreatedAt, &r.UpdatedAt, &r.RemovedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ErrRuleRemoved is returned when attempting to edit a soft-removed rule before restoring it.
+var ErrRuleRemoved = errors.New("rule is removed")
+
+func (s *Store) UpdateRule(ctx context.Context, id string, fn func(*Rule), changedBy string) (Rule, error) {
+	if changedBy == "" {
+		changedBy = "owner"
+	}
+	var updated Rule
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var cur Rule
+		err := tx.QueryRow(`SELECT id, title, topic, space, text, status, proposed_by, created_at, updated_at, removed_at FROM rules WHERE id = ?`, id).
+			Scan(&cur.ID, &cur.Title, &cur.Topic, &cur.Space, &cur.Text, &cur.Status, &cur.ProposedBy, &cur.CreatedAt, &cur.UpdatedAt, &cur.RemovedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if cur.RemovedAt > 0 {
+			return ErrRuleRemoved
+		}
+		next := cur
+		fn(&next)
+		next.ID = cur.ID // Rule IDs are immutable.
+		next.Title = strings.TrimSpace(next.Title)
+		next.Topic = strings.TrimSpace(next.Topic)
+		next.Space = strings.ToLower(strings.TrimSpace(next.Space))
+		if next.Title == cur.Title && next.Topic == cur.Topic && next.Space == cur.Space && next.Text == cur.Text && next.Status == cur.Status {
+			updated = cur
+			return nil
+		}
+		now := time.Now().Unix()
+		next.UpdatedAt = now
+
+		action := "edited"
+		if next.Text == cur.Text && next.Title == cur.Title && next.Space == cur.Space && next.Topic == cur.Topic && next.Status != cur.Status {
+			action = "status"
+		}
+		if _, err := tx.Exec(`INSERT INTO rule_history(rule_id, action, old_title, old_text, old_space, old_topic, old_status, changed_by, changed_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			cur.ID, action, cur.Title, cur.Text, cur.Space, cur.Topic, cur.Status, changedBy, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE rules SET title=?, topic=?, space=?, text=?, status=?, updated_at=? WHERE id=?`,
+			next.Title, next.Topic, next.Space, next.Text, next.Status, next.UpdatedAt, cur.ID); err != nil {
+			return err
+		}
+		updated = next
+		return nil
+	})
+	return updated, err
+}
+
+func (s *Store) RemoveRule(ctx context.Context, id, changedBy string) (Rule, error) {
+	if changedBy == "" {
+		changedBy = "owner"
+	}
+	var removed Rule
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var cur Rule
+		err := tx.QueryRow(`SELECT id, title, topic, space, text, status, proposed_by, created_at, updated_at, removed_at FROM rules WHERE id = ?`, id).
+			Scan(&cur.ID, &cur.Title, &cur.Topic, &cur.Space, &cur.Text, &cur.Status, &cur.ProposedBy, &cur.CreatedAt, &cur.UpdatedAt, &cur.RemovedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		now := time.Now().Unix()
+		if _, err := tx.Exec(`INSERT INTO rule_history(rule_id, action, old_title, old_text, old_space, old_topic, old_status, changed_by, changed_at)
+			VALUES(?, 'removed', ?, ?, ?, ?, ?, ?, ?)`,
+			cur.ID, cur.Title, cur.Text, cur.Space, cur.Topic, cur.Status, changedBy, now); err != nil {
+			return err
+		}
+		cur.Status = "off"
+		cur.UpdatedAt = now
+		cur.RemovedAt = now
+		if _, err := tx.Exec(`UPDATE rules SET status='off', updated_at=?, removed_at=? WHERE id=?`, now, now, cur.ID); err != nil {
+			return err
+		}
+		removed = cur
+		return nil
+	})
+	return removed, err
+}
+
+func (s *Store) RestoreRule(ctx context.Context, id, changedBy string) (Rule, error) {
+	if changedBy == "" {
+		changedBy = "owner"
+	}
+	var restored Rule
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var cur Rule
+		err := tx.QueryRow(`SELECT id, title, topic, space, text, status, proposed_by, created_at, updated_at, removed_at FROM rules WHERE id = ?`, id).
+			Scan(&cur.ID, &cur.Title, &cur.Topic, &cur.Space, &cur.Text, &cur.Status, &cur.ProposedBy, &cur.CreatedAt, &cur.UpdatedAt, &cur.RemovedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if cur.RemovedAt == 0 {
+			restored = cur
+			return nil
+		}
+		prevStatus := "active"
+		var histStatus string
+		if err := tx.QueryRow(`SELECT old_status FROM rule_history WHERE rule_id = ? AND action = 'removed' ORDER BY id DESC LIMIT 1`, id).Scan(&histStatus); err == nil && histStatus != "" {
+			prevStatus = histStatus
+		}
+		now := time.Now().Unix()
+		if _, err := tx.Exec(`INSERT INTO rule_history(rule_id, action, old_title, old_text, old_space, old_topic, old_status, changed_by, changed_at)
+			VALUES(?, 'restored', ?, ?, ?, ?, ?, ?, ?)`,
+			cur.ID, cur.Title, cur.Text, cur.Space, cur.Topic, cur.Status, changedBy, now); err != nil {
+			return err
+		}
+		cur.Status = prevStatus
+		cur.UpdatedAt = now
+		cur.RemovedAt = 0
+		if _, err := tx.Exec(`UPDATE rules SET status=?, updated_at=?, removed_at=0 WHERE id=?`, prevStatus, now, cur.ID); err != nil {
+			return err
+		}
+		restored = cur
+		return nil
+	})
+	return restored, err
+}
+
+func (s *Store) ListRuleHistory(ruleID string) ([]RuleHistoryEntry, error) {
+	rows, err := s.db.Query(`SELECT id, rule_id, action, old_title, old_text, old_space, old_topic, old_status, changed_by, changed_at
+		FROM rule_history WHERE rule_id = ? ORDER BY id DESC LIMIT 50`, ruleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RuleHistoryEntry
+	for rows.Next() {
+		var e RuleHistoryEntry
+		if err := rows.Scan(&e.ID, &e.RuleID, &e.Action, &e.OldTitle, &e.OldText, &e.OldSpace, &e.OldTopic, &e.OldStatus, &e.ChangedBy, &e.ChangedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
 	}
 	return out, rows.Err()
 }

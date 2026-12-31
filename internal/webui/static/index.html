@@ -15,6 +15,7 @@
     <button class="nav-btn" data-view="agents"><span>Agents &amp; Spaces</span><span class="chip neutral" id="navAgentCount">0</span></button>
     <button class="nav-btn" data-view="tasks"><span>Tasks</span><span class="chip neutral" id="navTaskCount">0</span></button>
     <button class="nav-btn" data-view="schedules"><span>Schedules</span><span class="chip neutral" id="navScheduleCount">0</span></button>
+    <button class="nav-btn" data-view="rules"><span>Rules</span><span class="chip neutral" id="navRuleCount">0</span></button>
     <button class="nav-btn" data-view="workflows"><span>Workflows &amp; Org</span><span class="chip neutral" id="navPipeCount">0</span></button>
     <button class="nav-btn" data-view="cost"><span>Cost &amp; RAM</span><span class="chip neutral" id="navCostRam">0 MB</span></button>
     <button class="nav-btn" data-view="devices"><span>Devices</span><span class="chip neutral" id="navDeviceCount">0</span></button>
@@ -85,6 +86,17 @@
           <div class="subtitle">Select a schedule to inspect its ID, next run, prompt, gate command, and controls.</div>
         </aside>
       </div>
+    </section>
+
+    <section id="view-rules" class="view">
+      <header>
+        <div>
+          <h1>Standing Rules</h1>
+          <div class="subtitle">Tap any rule to read, edit in place, pause, inspect history, or remove.</div>
+        </div>
+        <button class="btn primary" id="newRuleBtn">+ Add Rule</button>
+      </header>
+      <div id="rulesRoot" class="stack"></div>
     </section>
 
     <section id="view-workflows" class="view">
@@ -184,6 +196,7 @@
   <script src="/linkify.js"></script>
   <script src="/devices.js"></script>
   <script src="/inbox_history.js"></script>
+  <script src="/rules.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

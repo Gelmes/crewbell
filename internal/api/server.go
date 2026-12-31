@@ -225,6 +225,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/tasks", s.handleCreateTask)
 	s.mux.HandleFunc("GET /v1/rules", s.handleListRules)
 	s.mux.HandleFunc("POST /v1/rules", s.handleCreateRule)
+	s.registerRuleRoutes()
 	s.mux.HandleFunc("GET /v1/inbox", s.handleListInbox)
 	s.mux.HandleFunc("POST /v1/inbox/adopt-peerlink", s.handleAdoptPeerlinkInbox)
 	s.mux.HandleFunc("POST /v1/inbox/{id}/resolve", s.handleResolveInbox)
@@ -432,13 +433,23 @@ func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
 	if !s.requireOwner(w, r) {
 		return
 	}
+	space := r.URL.Query().Get("space")
 	onlyActive := r.URL.Query().Get("active") == "1"
-	list, err := s.store.ListRules(r.URL.Query().Get("space"), onlyActive)
+	includeRemoved := r.URL.Query().Get("include_removed") == "1"
+	list, err := s.store.ListRulesWithOptions(space, onlyActive, includeRemoved)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"rules": nonNil(list)})
+	removedCount := 0
+	if all, rerr := s.store.ListRulesWithOptions(space, false, true); rerr == nil {
+		for _, rl := range all {
+			if rl.RemovedAt > 0 {
+				removedCount++
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": nonNil(list), "removed_count": removedCount})
 }
 
 func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
@@ -453,6 +464,12 @@ func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(rule.Text) == "" {
 		writeErr(w, http.StatusBadRequest, "text is required")
 		return
+	}
+	if strings.TrimSpace(rule.Status) == "" {
+		rule.Status = "active"
+	}
+	if strings.TrimSpace(rule.ProposedBy) == "" {
+		rule.ProposedBy = "owner"
 	}
 	created, err := s.store.CreateRule(r.Context(), rule)
 	if err != nil {
