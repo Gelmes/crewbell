@@ -185,6 +185,18 @@ func runServe(args []string) {
 		}
 	}()
 	go func() {
+		t := time.NewTicker(10 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				handler.SweepBlockedQuestions(ctx)
+			}
+		}
+	}()
+	go func() {
 		handler.RecoverStuckWakes(ctx, true)
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()

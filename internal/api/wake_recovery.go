@@ -837,10 +837,11 @@ func (s *Server) handleStartOrWakeFailure(agentID, ref string, msg delivery.Mess
 		return
 	}
 	stuckRef := "stuck:" + agentID
+	blockedRef := "blocked:" + agentID
 	alreadyOpen := false
 	if openItems, err := s.store.ListInbox("open"); err == nil {
 		for _, it := range openItems {
-			if it.RefID == stuckRef || (it.Kind == "resume_missing" && it.AgentID == agentID) {
+			if it.RefID == stuckRef || it.RefID == blockedRef || (it.Kind == "resume_missing" && it.AgentID == agentID) {
 				alreadyOpen = true
 				break
 			}
@@ -1114,7 +1115,7 @@ func (s *Server) RecoverStuckWakes(ctx context.Context, isStartup bool) int {
 		if s.isAgentStopping(a.ID) || s.isInWakeQueue(a.ID) {
 			continue
 		}
-		if openCardRefs["cap:"+a.ID] || openCardRefs["stuck:"+a.ID] {
+		if openCardRefs["cap:"+a.ID] || openCardRefs["stuck:"+a.ID] || openCardRefs["blocked:"+a.ID] {
 			continue
 		}
 		if ref := s.getTerminal(a.ID); ref != "" {

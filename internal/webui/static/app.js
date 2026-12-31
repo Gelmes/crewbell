@@ -981,10 +981,13 @@ function renderInboxCardHTML(it) {
     const opts = (it.options || []).map((o) =>
       `<button class="btn primary" data-resolve="${esc(it.id)}" data-val="${esc(o)}" data-kind="${esc(it.kind)}">${esc(o)}</button>`
     ).join('');
-    const fallback = !opts
-      ? `<button class="btn primary" data-resolve="${esc(it.id)}" data-val="${it.kind === 'fyi' ? 'dismissed' : 'approved'}" data-kind="${esc(it.kind)}">${it.kind === 'fyi' ? 'Dismiss' : 'Approve / Done'}</button>`
-      : '';
+    const isBlockedAlert = String(it.ref_id || '').startsWith('blocked:');
     const who = it.agent_name || it.agent_id;
+    const fallback = isBlockedAlert
+      ? `${it.agent_id ? `<button class="btn primary" type="button" data-open-blocked="${esc(it.agent_id)}" data-name="${esc(who || it.agent_id)}">Open terminal</button>` : ''}<button class="btn subtle" data-resolve="${esc(it.id)}" data-val="dismissed" data-kind="${esc(it.kind)}">Dismiss</button>`
+      : (!opts
+        ? `<button class="btn primary" data-resolve="${esc(it.id)}" data-val="${it.kind === 'fyi' ? 'dismissed' : 'approved'}" data-kind="${esc(it.kind)}">${it.kind === 'fyi' ? 'Dismiss' : 'Approve / Done'}</button>`
+        : '');
     const whoChip = who && who !== 'user' ? `<span class="chip question">${esc(who)}</span>` : '';
     const viaChip = it.via_peerlink ? '<span class="chip neutral">via peerlink</span>' : '';
     const dupWarn = it.peerlink_active
@@ -1030,7 +1033,7 @@ function renderInboxCardHTML(it) {
       <div class="card-top">
         <div class="meta">
           ${cardAvatar}
-          <span class="chip ${esc(it.kind)}">${esc(it.kind)}</span>
+          <span class="chip ${esc(it.kind)}">${isBlockedAlert ? 'Answer in the terminal' : esc(it.kind)}</span>
           ${schedRefChip}
           ${whoChip}
           ${viaChip}
@@ -1047,11 +1050,14 @@ function renderInboxCardHTML(it) {
       ${inboxImageThumbsHTML(it)}
       ${threadHTML}
       <div class="card-actions">${opts}${fallback}</div>
-      ${composerHTML}
+      ${isBlockedAlert ? '' : composerHTML}
     </article>`;
 }
 
 function wireInboxCardEvents(root) {
+  root.querySelectorAll('[data-open-blocked]').forEach((b) => {
+    b.addEventListener('click', () => openTerminal(b.dataset.openBlocked, b.dataset.name));
+  });
   root.querySelectorAll('[data-resolve]').forEach((b) => {
     b.addEventListener('click', () => resolveInbox(b.dataset.resolve, b.dataset.val, b.closest('article.card'), b, b.dataset.kind));
   });

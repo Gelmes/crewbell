@@ -75,6 +75,10 @@ type Server struct {
 	ramCacheMB                map[string]int // agent_id -> last sampled process tree RAM MB
 	ramCacheAt                time.Time
 	ramSampling               bool
+	blockedMu                 sync.Mutex
+	blockedSince              map[string]*blockedAgentState // agent_id -> continuous blocked-question tracking
+	blockedAlertDelay         time.Duration                 // optional override for tests (default 60s)
+	blockedNowFn              func() time.Time              // optional override for tests
 	clientBus                 *clientEventBus
 	log                       *events.Logger
 	startedAt                 time.Time
@@ -110,6 +114,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		schedMsgMap:          make(map[string]string),
 		pairCodes:            make(map[string]pairCodeEntry),
 		waChallenges:         make(map[string]webAuthnChallengeEntry),
+		blockedSince:         make(map[string]*blockedAgentState),
 		clientBus:            newClientEventBus(),
 		log:                  log,
 		startedAt:            time.Now(),
@@ -543,8 +548,13 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	body.Resolution = resText
-	// Pre-check schedule_approval guard BEFORE resolving so a blocked schedule stays open.
+	// Pre-check blocked-terminal alert card guard BEFORE resolving: approve/deny cannot answer the terminal.
 	curItem, curErr := s.store.GetInboxItem(id)
+	if curErr == nil && isBlockedAlertRef(curItem.RefID) && isBlockedCardDisallowedResolution(rawRes) {
+		writeErr(w, http.StatusConflict, "Answer this in the terminal; this card cannot approve or deny the command.")
+		return
+	}
+	// Pre-check schedule_approval guard BEFORE resolving so a blocked schedule stays open.
 	if curErr == nil && curItem.Kind == "schedule_approval" &&
 		strings.HasPrefix(strings.ToLower(strings.TrimSpace(body.Resolution)), "approve") && curItem.RefID != "" {
 		if guardErr := s.checkScheduleEnableAllowed(curItem.RefID); guardErr != nil {

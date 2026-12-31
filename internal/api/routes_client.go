@@ -618,6 +618,10 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 	body.Resolution = resText
 	id := r.PathValue("id")
 	existing, existErr := s.store.GetInboxItem(id)
+	if existErr == nil && isBlockedAlertRef(existing.RefID) && isBlockedCardDisallowedResolution(rawRes) {
+		writeErr(w, http.StatusConflict, "Answer this in the terminal; this card cannot approve or deny the command.")
+		return
+	}
 	if existErr == nil && !isOwner && isOwnerOnlyInboxKind(existing.Kind) {
 		writeErr(w, http.StatusForbidden, "owner-only approval item cannot be resolved by a remote client")
 		return

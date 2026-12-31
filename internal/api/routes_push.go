@@ -330,14 +330,22 @@ func (s *Server) buildInboxPushPayload(it store.InboxItem) (payload map[string]a
 		if idx := strings.Index(pushBody, "Screen shows:"); idx >= 0 {
 			pushBody = strings.TrimSpace(pushBody[:idx])
 		}
+		pushKind := it.Kind
+		if strings.HasPrefix(it.RefID, "blocked:") {
+			pushKind = "terminal_question"
+			pushBody = "Answer this in the terminal."
+		}
 		payload = map[string]any{
 			"hub":   hid,
-			"kind":  it.Kind,
+			"kind":  pushKind,
 			"id":    it.ID,
 			"title": truncateRunes(it.Title, 140),
 			"body":  truncateRunes(pushBody, bodyLimit),
 			"agent": agentLabel,
 			"tag":   it.ID,
+		}
+		if strings.HasPrefix(it.RefID, "blocked:") && it.AgentID != "" {
+			payload["agent_id"] = it.AgentID
 		}
 		if len(it.Options) > 0 {
 			capped := make([]string, 0, 4)

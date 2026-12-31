@@ -665,3 +665,37 @@ func (s *Store) ResolveInboxItem(ctx context.Context, id, resolution string) (In
 	}
 	return out, err
 }
+
+// DismissInboxItem silently marks an open inbox item dismissed (without posting any FYI)
+// and notifies inbox subscribers (closing any Web Push notification for the item).
+func (s *Store) DismissInboxItem(ctx context.Context, id, resolution string) (InboxItem, error) {
+	var out InboxItem
+	now := time.Now().Unix()
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE inbox_items SET status='dismissed', resolution=?, resolved_at=? WHERE id=? AND status='open'`, resolution, now, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			var cur string
+			if qErr := tx.QueryRow(`SELECT status FROM inbox_items WHERE id=?`, id).Scan(&cur); qErr != nil {
+				return ErrNotFound
+			}
+			return ErrAlreadyResolved
+		}
+		var optsRaw string
+		if err := tx.QueryRow(`SELECT id, kind, agent_id, space, ref_id, title, body, payload_json, options_json,
+			default_value, default_at, status, resolution, created_at, resolved_at FROM inbox_items WHERE id=?`, id).Scan(
+			&out.ID, &out.Kind, &out.AgentID, &out.Space, &out.RefID, &out.Title, &out.Body,
+			&out.PayloadJSON, &optsRaw, &out.DefaultValue, &out.DefaultAt, &out.Status, &out.Resolution,
+			&out.CreatedAt, &out.ResolvedAt); err != nil {
+			return err
+		}
+		_ = json.Unmarshal([]byte(optsRaw), &out.Options)
+		return nil
+	})
+	if err == nil {
+		s.notifyInbox(out)
+	}
+	return out, err
+}
