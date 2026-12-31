@@ -333,7 +333,7 @@ func (s *Server) buildInboxPushPayload(it store.InboxItem) (payload map[string]a
 		pushKind := it.Kind
 		if strings.HasPrefix(it.RefID, "blocked:") {
 			pushKind = "terminal_question"
-			pushBody = "Answer this in the terminal."
+			pushBody = "Open the chat to see it."
 		}
 		payload = map[string]any{
 			"hub":   hid,
@@ -382,11 +382,6 @@ func (s *Server) dispatchInboxPush(it store.InboxItem) {
 	if s.store == nil {
 		return
 	}
-	// One alert per question: if the hook-tracked question already sent a phone alert
-	// for this agent, don't send a second open push when the 1-minute blocked card is created.
-	if it.Status == "open" && strings.HasPrefix(it.RefID, "blocked:") && s.hasActiveQuestionAlertForAgent(it.AgentID) {
-		return
-	}
 	key, ok := s.loadActiveVAPIDKey()
 	if !ok {
 		return
@@ -426,85 +421,6 @@ func (s *Server) dispatchInboxPush(it store.InboxItem) {
 				return
 			}
 			s.log.Warn("push.failed", "device", devID, "item", it.ID, "status", res.StatusCode, "error", err.Error())
-		}(sub)
-	}
-}
-
-// dispatchQuestionPush sends a Web Push alert when a terminal question opens (without
-// command text and without buttons) or a close event when the question is gone.
-func (s *Server) dispatchQuestionPush(q *terminalQuestion, closeEvent bool) {
-	if s.store == nil || q == nil {
-		return
-	}
-	key, ok := s.loadActiveVAPIDKey()
-	if !ok {
-		return
-	}
-	hid := s.hubID()
-	topic := pushTopicForItem(hid, q.ID)
-	var payload map[string]any
-	var opts webpush.SendOptions
-	eventKind := "terminal_question"
-	if closeEvent {
-		eventKind = "close"
-		payload = map[string]any{
-			"hub":  hid,
-			"kind": "close",
-			"tag":  q.ID,
-		}
-		opts = webpush.SendOptions{TTL: 300, Urgency: "normal", Topic: topic}
-	} else {
-		agentLabel := q.AgentName
-		if agentLabel == "" {
-			agentLabel = q.AgentID
-		}
-		toolLabel := q.Tool
-		if toolLabel == "" {
-			toolLabel = "tool"
-		}
-		payload = map[string]any{
-			"hub":      hid,
-			"kind":     "terminal_question",
-			"id":       q.ID,
-			"agent_id": q.AgentID,
-			"agent":    agentLabel,
-			"title":    truncateRunes(fmt.Sprintf("%s needs an answer (%s)", agentLabel, toolLabel), 140),
-			"body":     "Open the chat to review and answer.",
-			"tag":      q.ID,
-		}
-		opts = webpush.SendOptions{TTL: 600, Urgency: "high", Topic: topic}
-	}
-
-	devs, err := s.store.ListDevices()
-	if err != nil || len(devs) == 0 {
-		return
-	}
-	sender := s.getPushSender()
-	for _, dev := range devs {
-		if dev.RevokedAt != 0 || !dev.HasCapability("inbox:read") || strings.TrimSpace(dev.PushSubJSON) == "" {
-			continue
-		}
-		var sub webpush.Subscription
-		if err := json.Unmarshal([]byte(dev.PushSubJSON), &sub); err != nil || strings.TrimSpace(sub.Endpoint) == "" {
-			continue
-		}
-		devID := dev.ID
-		go func(sub webpush.Subscription) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			res, err := sender.Send(ctx, key, sub, payload, opts)
-			if err == nil {
-				s.log.Info("push.sent", "device", devID, "item", q.ID, "kind", eventKind, "status", res.StatusCode)
-				return
-			}
-			if res.Gone {
-				pruneCtx, pruneCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = s.store.UpdateDevicePushSub(pruneCtx, devID, "")
-				pruneCancel()
-				s.log.Warn("push.pruned", "device", devID, "item", q.ID, "status", res.StatusCode)
-				return
-			}
-			s.log.Warn("push.failed", "device", devID, "item", q.ID, "status", res.StatusCode, "error", err.Error())
 		}(sub)
 	}
 }

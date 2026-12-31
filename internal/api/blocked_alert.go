@@ -225,7 +225,11 @@ func (s *Server) SweepBlockedQuestions(ctx context.Context) {
 		} else {
 			body.WriteString("Could not read the command from the terminal.\n\n")
 		}
-		body.WriteString("Answer this in the terminal.")
+		if s.hasAnswerableHookQuestion(ag.ID) {
+			body.WriteString("Open the chat or terminal to answer.")
+		} else {
+			body.WriteString("Answer this in the terminal.")
+		}
 
 		created, cErr := s.store.CreateInboxItem(ctx, store.InboxItem{
 			Kind:    "permission",

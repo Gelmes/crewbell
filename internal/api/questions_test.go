@@ -857,17 +857,32 @@ func TestPhoneQuestionWebPushAlertHasNoCommandOrButtonsAndCloses(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	now := time.Now().UTC()
+	srv.blockedNowFn = func() time.Time { return now }
+
 	fl.set("blocked", claudePromptScreen("echo hello-world"))
 	rawHW, _ := json.Marshal(map[string]any{"command": "echo hello-world"})
 	q := srv.newTerminalQuestion(ag.ID, ag.ActiveGeneration, "hook", "Bash", rawHW, "tu-push")
 	srv.questions.register(q)
 
+	// Reading transcript BEFORE 1 minute must NOT send an early push alert.
 	reqT := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7901/v1/client/sessions/"+ag.ID+"/transcript", nil)
 	reqT.Header.Set("Authorization", "Bearer "+devTok)
 	srv.ServeHTTP(httptest.NewRecorder(), reqT)
+	srv.SweepBlockedQuestions(ctx)
+	time.Sleep(80 * time.Millisecond)
+	pushMu.Lock()
+	early := len(received)
+	pushMu.Unlock()
+	if early != 0 {
+		t.Fatalf("must not send early push alert before 1 minute, got %d", early)
+	}
 
-	srv.questions.markResolved(q, "pc")
-	srv.closeQuestionAlert(q)
+	// After 65 seconds, SweepBlockedQuestions sends 1 open push.
+	now = now.Add(65 * time.Second)
+	srv.SweepBlockedQuestions(ctx)
+	// Answering closes the blocked card and sends 1 close push.
+	srv.closeBlockedCardForAgent(ctx, ag.ID, "Answered from phone")
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -882,8 +897,8 @@ func TestPhoneQuestionWebPushAlertHasNoCommandOrButtonsAndCloses(t *testing.T) {
 	pushMu.Lock()
 	n := len(received)
 	pushMu.Unlock()
-	if n < 2 {
-		t.Fatalf("expected 2 pushes (open + close), got %d", n)
+	if n != 2 {
+		t.Fatalf("expected 2 pushes (1 open after 1m + 1 close), got %d", n)
 	}
 }
 
@@ -1119,11 +1134,25 @@ func TestCombinedBlockedAlertAndPhoneQuestionsSendsExactlyOnePushAlert(t *testin
 	q := srv.newTerminalQuestion(ag.ID, ag.ActiveGeneration, "hook", "Bash", rawCmd, "tu-one-alert")
 	srv.questions.register(q)
 
-	// 1. Transcript read triggers the hook-question alert (1 open push).
+	// 1. Transcript read + SweepBlockedQuestions at t=0s and t=30s send ZERO early pushes.
 	reqT := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7901/v1/client/sessions/"+ag.ID+"/transcript", nil)
 	reqT.Header.Set("Authorization", "Bearer "+devTok)
 	srv.ServeHTTP(httptest.NewRecorder(), reqT)
+	srv.SweepBlockedQuestions(ctx)
+	now = now.Add(30 * time.Second)
+	srv.SweepBlockedQuestions(ctx)
+	time.Sleep(100 * time.Millisecond)
 
+	pushMu.Lock()
+	gotEarly := openPushes
+	pushMu.Unlock()
+	if gotEarly != 0 {
+		t.Fatalf("expected 0 early push alerts before 1 minute, got %d", gotEarly)
+	}
+
+	// 2. At t=65s, SweepBlockedQuestions creates the Inbox card and sends EXACTLY 1 open push!
+	now = now.Add(35 * time.Second)
+	srv.SweepBlockedQuestions(ctx)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		pushMu.Lock()
@@ -1134,24 +1163,25 @@ func TestCombinedBlockedAlertAndPhoneQuestionsSendsExactlyOnePushAlert(t *testin
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-
-	// 2. 65 seconds later, SweepBlockedQuestions creates the Inbox card for the PC web UI,
-	//    but MUST NOT send a second open push alert to the phone!
-	srv.SweepBlockedQuestions(ctx)
-	now = now.Add(65 * time.Second)
-	srv.SweepBlockedQuestions(ctx)
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
 
 	pushMu.Lock()
 	gotOpen := openPushes
 	pushMu.Unlock()
 	if gotOpen != 1 {
-		t.Fatalf("expected exactly 1 open push alert per question (not 2), got %d", gotOpen)
+		t.Fatalf("expected exactly 1 open push alert per question after 1 minute, got %d", gotOpen)
 	}
 
-	// The Inbox card still exists on the PC web UI.
+	// The Inbox card exists and notes chat or terminal since this Claude question has buttons.
 	openItems, _ := st.ListInbox("open")
 	if len(openItems) != 1 || openItems[0].RefID != "blocked:"+ag.ID {
 		t.Fatalf("expected 1 blocked Inbox card alongside the single push alert, got %+v", openItems)
+	}
+	if !strings.Contains(openItems[0].Body, "Open the chat or terminal to answer.") {
+		t.Fatalf("expected chat-or-terminal wording on answerable Claude card, got:\n%s", openItems[0].Body)
+	}
+	payload, _, _, ok := srv.buildInboxPushPayload(openItems[0])
+	if !ok || payload["body"] != "Open the chat to see it." {
+		t.Fatalf("expected push body 'Open the chat to see it.', got %+v", payload)
 	}
 }

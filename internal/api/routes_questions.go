@@ -463,16 +463,12 @@ func (s *Server) handleAgentQuestionWait(w http.ResponseWriter, r *http.Request)
 		byPhone := q.AnsweredByPhone
 		s.questions.mu.Unlock()
 		if !byPhone {
-			if s.questions.markResolved(q, "pc") {
-				s.closeQuestionAlert(q)
-			}
+			s.questions.markResolved(q, "pc")
 		}
 	case <-timer.C:
 		// If total age exceeded hookWaitTimeout, expire cleanly; otherwise tell the hook to resume the same question_id.
 		if time.Since(q.CreatedAt) >= s.questions.hookWaitTimeout {
-			if s.questions.markResolved(q, "timeout") {
-				s.closeQuestionAlert(q)
-			}
+			s.questions.markResolved(q, "timeout")
 			writeJSON(w, http.StatusOK, questionHookDecision{Decision: "passthrough", QuestionID: q.ID})
 			return
 		}
@@ -500,9 +496,7 @@ func (s *Server) watchHookQuestion(q *terminalQuestion) {
 		}
 		if time.Since(created) >= s.questions.hookWaitTimeout || (!lastPoll.IsZero() && time.Since(lastPoll) > 45*time.Second) {
 			if !byPhone {
-				if s.questions.markResolved(q, "timeout") {
-					s.closeQuestionAlert(q)
-				}
+				s.questions.markResolved(q, "timeout")
 			}
 			return
 		}
@@ -512,10 +506,11 @@ func (s *Server) watchHookQuestion(q *terminalQuestion) {
 			cancel()
 			if err == nil {
 				if strings.EqualFold(info.Status, "blocked") {
-					s.ensureQuestionAlert(q)
+					s.questions.mu.Lock()
+					q.SeenBlocked = true
+					s.questions.mu.Unlock()
 				} else if seenBlocked && !byPhone {
 					if s.questions.markResolved(q, "pc") {
-						s.closeQuestionAlert(q)
 						select {
 						case q.answerCh <- questionHookDecision{Decision: "passthrough"}:
 						default:
@@ -574,12 +569,11 @@ func (s *Server) watchObservedQuestion(q *terminalQuestion) {
 		info, err := ctrl.Inspect(iCtx, q.TerminalRef)
 		cancel()
 		if err == nil && strings.EqualFold(info.Status, "blocked") {
-			// Always send the alert when stopped at a question, even without a command match or for non-run_command tools.
-			s.ensureQuestionAlert(q)
+			s.questions.mu.Lock()
+			q.SeenBlocked = true
+			s.questions.mu.Unlock()
 		} else if seenBlocked && !byPhone {
-			if s.questions.markResolved(q, "pc") {
-				s.closeQuestionAlert(q)
-			}
+			s.questions.markResolved(q, "pc")
 			return
 		} else if !seenBlocked {
 			// Tool ran without blocking; stop watching this call.
@@ -632,7 +626,6 @@ func (s *Server) handleAgentQuestionClear(w http.ResponseWriter, r *http.Request
 			where = "phone"
 		}
 		if s.questions.markResolved(q, where) {
-			s.closeQuestionAlert(q)
 			if q.answerCh != nil && !byPhone {
 				select {
 				case q.answerCh <- questionHookDecision{Decision: "passthrough"}:
@@ -664,65 +657,36 @@ func postToolMatchesQuestion(q *terminalQuestion, postID, postTool, postCmd stri
 	return q.ToolUseID == "" && postID == "" && q.RawText == "" && postCmd == ""
 }
 
-// hasActiveQuestionAlertForAgent reports whether an unresolved terminalQuestion
-// for agentID has already sent a Web Push alert that has not yet been closed.
-func (s *Server) hasActiveQuestionAlertForAgent(agentID string) bool {
+// hasAnswerableHookQuestion reports whether agentID currently has an open
+// Claude hook question that can be answered from the chat.
+func (s *Server) hasAnswerableHookQuestion(agentID string) bool {
 	if s.questions == nil || agentID == "" {
 		return false
 	}
-	s.questions.mu.Lock()
-	defer s.questions.mu.Unlock()
-	for _, q := range s.questions.open[agentID] {
-		if q != nil && !q.Resolved && q.AlertSent && !q.AlertClosed {
+	for _, q := range s.questions.getOpen(agentID) {
+		if q.Mode == "hook" && q.ToolAllowed && !q.HasRedaction && !q.HasUnsafeChars && strings.TrimSpace(q.RawText) != "" {
 			return true
 		}
 	}
 	return false
 }
 
-func (s *Server) ensureQuestionAlert(q *terminalQuestion) {
-	if q == nil {
+// closeBlockedCardForAgent immediately dismisses any open blocked:<agentID> Inbox card
+// (which also closes its phone Web Push alert) after the question is answered from the phone.
+func (s *Server) closeBlockedCardForAgent(ctx context.Context, agentID, resolution string) {
+	if s.store == nil || agentID == "" {
 		return
 	}
-	// If SweepBlockedQuestions already opened a blocked:<agentID> Inbox card (which
-	// sent its own Web Push alert), don't send a duplicate alert for the same question.
-	if s.store != nil {
-		if openItems, err := s.store.ListInbox("open"); err == nil {
-			blockedRef := "blocked:" + q.AgentID
-			for _, it := range openItems {
-				if it.RefID == blockedRef {
-					s.questions.mu.Lock()
-					q.SeenBlocked = true
-					s.questions.mu.Unlock()
-					return
-				}
+	s.blockedMu.Lock()
+	delete(s.blockedSince, agentID)
+	s.blockedMu.Unlock()
+	if openItems, err := s.store.ListInbox("open"); err == nil {
+		ref := "blocked:" + agentID
+		for _, it := range openItems {
+			if it.RefID == ref {
+				_, _ = s.store.DismissInboxItem(ctx, it.ID, resolution)
 			}
 		}
-	}
-	s.questions.mu.Lock()
-	q.SeenBlocked = true
-	shouldAlert := !q.AlertSent && !q.Resolved
-	if shouldAlert {
-		q.AlertSent = true
-	}
-	s.questions.mu.Unlock()
-	if shouldAlert {
-		s.dispatchQuestionPush(q, false)
-	}
-}
-
-func (s *Server) closeQuestionAlert(q *terminalQuestion) {
-	if q == nil {
-		return
-	}
-	s.questions.mu.Lock()
-	shouldClose := q.AlertSent && !q.AlertClosed
-	if shouldClose {
-		q.AlertClosed = true
-	}
-	s.questions.mu.Unlock()
-	if shouldClose {
-		s.dispatchQuestionPush(q, true)
 	}
 }
 
@@ -743,9 +707,7 @@ func (s *Server) buildClientQuestionView(agentID, deviceID string, canAnswer boo
 	var live []*terminalQuestion
 	for _, q := range openList {
 		if (curGen > 0 && q.LaunchGen != curGen) || (q.TerminalRef != "" && curRef != q.TerminalRef) {
-			if s.questions.markResolved(q, "restart") {
-				s.closeQuestionAlert(q)
-			}
+			s.questions.markResolved(q, "restart")
 			continue
 		}
 		live = append(live, q)
@@ -784,9 +746,7 @@ func (s *Server) buildClaudeQuestionView(hookQs []*terminalQuestion, deviceID st
 		byPhone := q.AnsweredByPhone
 		s.questions.mu.Unlock()
 		if seenBlocked && !isBlocked && !byPhone {
-			if s.questions.markResolved(q, "pc") {
-				s.closeQuestionAlert(q)
-			}
+			s.questions.markResolved(q, "pc")
 			continue
 		}
 		active = append(active, q)
@@ -800,9 +760,6 @@ func (s *Server) buildClaudeQuestionView(hookQs []*terminalQuestion, deviceID st
 		q := active[len(active)-1]
 		return s.unanswerableView(q, "Terminal is not waiting at a question; answer this in the terminal.")
 	}
-
-	// Always send the alert whenever Claude is stopped at a question (even for non-Bash tools).
-	s.ensureQuestionAlert(active[len(active)-1])
 
 	box, boxOK, boxReason := parseClaudePermissionBox(rawScreen)
 	if !boxOK {
@@ -846,17 +803,13 @@ func (s *Server) buildAntigravityQuestionView(keysQs []*terminalQuestion, device
 			byPhone := q.AnsweredByPhone
 			s.questions.mu.Unlock()
 			if seenBlocked && !byPhone {
-				if s.questions.markResolved(q, "pc") {
-					s.closeQuestionAlert(q)
-				}
+				s.questions.markResolved(q, "pc")
 			}
 		}
 		return nil
 	}
 
 	latest := keysQs[len(keysQs)-1]
-	// Always send the alert whenever Antigravity is stopped at a question (also without a match and for other tools).
-	s.ensureQuestionAlert(latest)
 	unknownView := func(reason string) *clientQuestionView {
 		// Never show a possibly-wrong command when we cannot identify the exact command in the box.
 		return &clientQuestionView{
@@ -896,16 +849,9 @@ func (s *Server) buildAntigravityQuestionView(keysQs []*terminalQuestion, device
 	q := matches[0]
 	s.questions.mu.Lock()
 	q.SeenBlocked = true
-	shouldAlert := !q.AlertSent && !q.Resolved
-	if shouldAlert {
-		q.AlertSent = true
-	}
 	s.questions.mu.Unlock()
-	if shouldAlert {
-		s.dispatchQuestionPush(q, false)
-	}
 
-	// First version: Antigravity shows alert + exact command with "Answer this in the terminal" (no buttons).
+	// First version: Antigravity shows exact command with "Answer this in the terminal" (no buttons).
 	return s.unanswerableView(q, "Antigravity questions must be answered in the terminal.")
 }
 
@@ -938,14 +884,7 @@ func (s *Server) finalizeQuestionView(q *terminalQuestion, deviceID string, canA
 
 	s.questions.mu.Lock()
 	q.SeenBlocked = true
-	shouldAlert := !q.AlertSent && !q.Resolved
-	if shouldAlert {
-		q.AlertSent = true
-	}
 	s.questions.mu.Unlock()
-	if shouldAlert {
-		s.dispatchQuestionPush(q, false)
-	}
 
 	if !canAnswer {
 		return s.unanswerableView(q, "Answering questions from this phone is turned off in Devices.")
@@ -1084,7 +1023,6 @@ func (s *Server) handleClientQuestionAnswer(w http.ResponseWriter, r *http.Reque
 	// Re-check agent launch generation and terminal ref.
 	if ag, err := s.store.GetAgent(q.AgentID); err != nil || ag.ActiveGeneration != q.LaunchGen {
 		s.questions.markResolved(q, "restart")
-		s.closeQuestionAlert(q)
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error": "This question changed (agent restarted).",
 			"state": "changed",
@@ -1094,7 +1032,6 @@ func (s *Server) handleClientQuestionAnswer(w http.ResponseWriter, r *http.Reque
 	curRef := s.getTerminal(q.AgentID)
 	if q.TerminalRef == "" || curRef != q.TerminalRef {
 		s.questions.markResolved(q, "restart")
-		s.closeQuestionAlert(q)
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error": "This question changed.",
 			"state": "changed",
@@ -1131,7 +1068,6 @@ func (s *Server) handleClientQuestionAnswer(w http.ResponseWriter, r *http.Reque
 	}
 	if !strings.EqualFold(info.Status, "blocked") {
 		if s.questions.markResolved(q, "pc") {
-			s.closeQuestionAlert(q)
 			if q.answerCh != nil {
 				select {
 				case q.answerCh <- questionHookDecision{Decision: "passthrough"}:
@@ -1174,7 +1110,6 @@ func (s *Server) handleClientQuestionAnswer(w http.ResponseWriter, r *http.Reque
 	case q.answerCh <- hookDec:
 	default:
 		s.questions.markResolved(q, "pc")
-		s.closeQuestionAlert(q)
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error": "Already answered on the PC.",
 			"state": "answered",
@@ -1187,7 +1122,6 @@ func (s *Server) handleClientQuestionAnswer(w http.ResponseWriter, r *http.Reque
 	case wErr := <-q.hookWriteErr:
 		if wErr != nil {
 			s.questions.markResolved(q, "pc")
-			s.closeQuestionAlert(q)
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"error": "Already answered on the PC.",
 				"state": "answered",
@@ -1197,7 +1131,6 @@ func (s *Server) handleClientQuestionAnswer(w http.ResponseWriter, r *http.Reque
 		}
 	case <-time.After(2 * time.Second):
 		s.questions.markResolved(q, "phone")
-		s.closeQuestionAlert(q)
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error": "Can't tell whether it worked: check the terminal.",
 			"state": "unsure",
@@ -1213,7 +1146,7 @@ func (s *Server) handleClientQuestionAnswer(w http.ResponseWriter, r *http.Reque
 	result := s.confirmQuestionOutcome(q, opt, ctrl)
 	if result == "pc_won" {
 		s.questions.markResolved(q, "pc")
-		s.closeQuestionAlert(q)
+		s.closeBlockedCardForAgent(r.Context(), q.AgentID, "Answered on the PC")
 		s.log.Info("question.answer", "id", q.ID, "device", deviceID, "device_name", dev.Name, "agent", q.AgentID,
 			"tool", q.Tool, "option", opt, "result", "pc_won", "command", truncateRunes(q.RedactedText, 200))
 		writeJSON(w, http.StatusConflict, map[string]any{
@@ -1225,7 +1158,9 @@ func (s *Server) handleClientQuestionAnswer(w http.ResponseWriter, r *http.Reque
 	}
 
 	s.questions.markResolved(q, "phone")
-	s.closeQuestionAlert(q)
+	if result == "ok" || result == "sent" {
+		s.closeBlockedCardForAgent(r.Context(), q.AgentID, "Answered from phone")
+	}
 
 	if result == "sent" {
 		s.log.Info("question.answer", "id", q.ID, "device", deviceID, "device_name", dev.Name, "agent", q.AgentID,
