@@ -1069,3 +1069,89 @@ func TestClaudePermissionRequestHookPollsAcrossMultipleWindowsAndPostToolUseFail
 		t.Fatalf("expected hook to output allow after multiple polls, got: %s", hookOut)
 	}
 }
+
+// Combined ea9e98a + phone-answers must: one blocked question triggers at most ONE open
+// phone push alert even when both PermissionRequest and the 1-minute SweepBlockedQuestions fire.
+func TestCombinedBlockedAlertAndPhoneQuestionsSendsExactlyOnePushAlert(t *testing.T) {
+	srv, st, fl, ag, _, devTok, dev := setupQuestionTestServer(t)
+	ctx := context.Background()
+	_, _ = st.UpdateDeviceCapabilities(ctx, dev.ID, append(defaultClientCapabilities, "questions:answer"))
+
+	key, err := webpush.GenerateVAPIDKey("mailto:test@example.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.saveActiveVAPIDKey(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	var pushMu sync.Mutex
+	openPushes := 0
+	mockPush := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pushMu.Lock()
+		openPushes++
+		pushMu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer mockPush.Close()
+
+	sender := webpush.NewSender()
+	sender.SkipEndpointCheck = true
+	srv.SetPushSender(sender)
+	uaPriv, _ := ecdh.P256().GenerateKey(rand.Reader)
+	authBytes := make([]byte, 16)
+	_, _ = rand.Read(authBytes)
+	subJSON, _ := json.Marshal(map[string]any{
+		"endpoint": mockPush.URL + "/push/dev1",
+		"keys": map[string]string{
+			"p256dh": base64.RawURLEncoding.EncodeToString(uaPriv.PublicKey().Bytes()),
+			"auth":   base64.RawURLEncoding.EncodeToString(authBytes),
+		},
+	})
+	if err := st.UpdateDevicePushSub(ctx, dev.ID, string(subJSON)); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	srv.blockedNowFn = func() time.Time { return now }
+
+	fl.set("blocked", claudePromptScreen("echo one-alert-only"))
+	rawCmd, _ := json.Marshal(map[string]any{"command": "echo one-alert-only"})
+	q := srv.newTerminalQuestion(ag.ID, ag.ActiveGeneration, "hook", "Bash", rawCmd, "tu-one-alert")
+	srv.questions.register(q)
+
+	// 1. Transcript read triggers the hook-question alert (1 open push).
+	reqT := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7901/v1/client/sessions/"+ag.ID+"/transcript", nil)
+	reqT.Header.Set("Authorization", "Bearer "+devTok)
+	srv.ServeHTTP(httptest.NewRecorder(), reqT)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		pushMu.Lock()
+		n := openPushes
+		pushMu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 2. 65 seconds later, SweepBlockedQuestions creates the Inbox card for the PC web UI,
+	//    but MUST NOT send a second open push alert to the phone!
+	srv.SweepBlockedQuestions(ctx)
+	now = now.Add(65 * time.Second)
+	srv.SweepBlockedQuestions(ctx)
+	time.Sleep(150 * time.Millisecond)
+
+	pushMu.Lock()
+	gotOpen := openPushes
+	pushMu.Unlock()
+	if gotOpen != 1 {
+		t.Fatalf("expected exactly 1 open push alert per question (not 2), got %d", gotOpen)
+	}
+
+	// The Inbox card still exists on the PC web UI.
+	openItems, _ := st.ListInbox("open")
+	if len(openItems) != 1 || openItems[0].RefID != "blocked:"+ag.ID {
+		t.Fatalf("expected 1 blocked Inbox card alongside the single push alert, got %+v", openItems)
+	}
+}

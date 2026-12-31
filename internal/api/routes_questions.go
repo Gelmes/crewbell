@@ -664,9 +664,40 @@ func postToolMatchesQuestion(q *terminalQuestion, postID, postTool, postCmd stri
 	return q.ToolUseID == "" && postID == "" && q.RawText == "" && postCmd == ""
 }
 
+// hasActiveQuestionAlertForAgent reports whether an unresolved terminalQuestion
+// for agentID has already sent a Web Push alert that has not yet been closed.
+func (s *Server) hasActiveQuestionAlertForAgent(agentID string) bool {
+	if s.questions == nil || agentID == "" {
+		return false
+	}
+	s.questions.mu.Lock()
+	defer s.questions.mu.Unlock()
+	for _, q := range s.questions.open[agentID] {
+		if q != nil && !q.Resolved && q.AlertSent && !q.AlertClosed {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) ensureQuestionAlert(q *terminalQuestion) {
 	if q == nil {
 		return
+	}
+	// If SweepBlockedQuestions already opened a blocked:<agentID> Inbox card (which
+	// sent its own Web Push alert), don't send a duplicate alert for the same question.
+	if s.store != nil {
+		if openItems, err := s.store.ListInbox("open"); err == nil {
+			blockedRef := "blocked:" + q.AgentID
+			for _, it := range openItems {
+				if it.RefID == blockedRef {
+					s.questions.mu.Lock()
+					q.SeenBlocked = true
+					s.questions.mu.Unlock()
+					return
+				}
+			}
+		}
 	}
 	s.questions.mu.Lock()
 	q.SeenBlocked = true

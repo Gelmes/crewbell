@@ -382,6 +382,11 @@ func (s *Server) dispatchInboxPush(it store.InboxItem) {
 	if s.store == nil {
 		return
 	}
+	// One alert per question: if the hook-tracked question already sent a phone alert
+	// for this agent, don't send a second open push when the 1-minute blocked card is created.
+	if it.Status == "open" && strings.HasPrefix(it.RefID, "blocked:") && s.hasActiveQuestionAlertForAgent(it.AgentID) {
+		return
+	}
 	key, ok := s.loadActiveVAPIDKey()
 	if !ok {
 		return
