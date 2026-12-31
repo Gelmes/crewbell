@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -73,6 +74,9 @@ func (s *Server) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("rule.update", "rule", updated.ID, "status", updated.Status)
+	if updated.Status != "pending" {
+		s.resolveRuleProposalCards(r.Context(), updated.ID, updated.Status)
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -95,7 +99,20 @@ func (s *Server) handleRemoveRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("rule.remove", "rule", removed.ID)
+	s.resolveRuleProposalCards(r.Context(), removed.ID, "removed")
 	writeJSON(w, http.StatusOK, removed)
+}
+
+func (s *Server) resolveRuleProposalCards(ctx context.Context, ruleID, resolution string) {
+	openItems, err := s.store.ListInbox("open")
+	if err != nil {
+		return
+	}
+	for _, it := range openItems {
+		if it.Kind == "rule_proposal" && it.RefID == ruleID {
+			_, _ = s.store.ResolveInboxItem(ctx, it.ID, resolution)
+		}
+	}
 }
 
 func (s *Server) handleRestoreRule(w http.ResponseWriter, r *http.Request) {

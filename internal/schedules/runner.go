@@ -51,10 +51,10 @@ type Hooks struct {
 	// When true, Fire records LastStatus="waking" before sending so the waker updates it to "fired" or "wake_failed".
 	HasWaker func() bool
 	// RunGate evaluates a schedule's gate_cmd:
-	//   - GateProceed: exit 0 (or timeout, matching peerlink) -> send scheduled prompt
-	//   - GateSkip:    clean non-zero exit (e.g. 1) -> mark gate_skipped, do not send
-	//   - GateError:   command not found (exit 9009 on Windows / 127 on POSIX) or exec error ->
-	//                  mark gate_error, alert owner Inbox, and do NOT send.
+	//   - GateProceed: exit 0 -> send scheduled prompt
+	//   - GateSkip:    clean non-zero exit (1) -> mark gate_skipped, do not send
+	//   - GateError:   timeout, command not found (9009/127), or exec/non-1 error ->
+	//                  hold job (mark gate_error), alert owner Inbox, and do NOT send.
 	RunGate func(ctx context.Context, cwd, cmd string) (outcome GateOutcome, output string)
 }
 
@@ -111,7 +111,11 @@ func runGateWithTimeout(ctx context.Context, cwd, cmdStr string, timeout time.Du
 		return GateProceed, outStr // exit 0 -> proceed
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return GateProceed, "gate timeout (proceeding anyway): " + outStr
+		msg := fmt.Sprintf("gate_cmd timed out after %s (holding job)", timeout)
+		if outStr != "" {
+			msg += ": " + outStr
+		}
+		return GateError, msg
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && exitErr.ExitCode() != 0 {

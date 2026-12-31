@@ -705,6 +705,23 @@ func (s *Server) resolveInboxCommon(w http.ResponseWriter, r *http.Request, id s
 			return
 		}
 	}
+	if curItem.Kind == "rule_proposal" && curItem.RefID != "" {
+		newStatus := ""
+		if isApproved {
+			newStatus = "active"
+		} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(body.Resolution)), "reject") ||
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(body.Resolution)), "deny") {
+			newStatus = "rejected"
+		}
+		if newStatus != "" {
+			if _, rErr := s.store.UpdateRule(actionCtx, curItem.RefID, func(cur *store.Rule) {
+				cur.Status = newStatus
+			}, "owner"); rErr != nil {
+				writeErr(w, http.StatusConflict, rErr.Error())
+				return
+			}
+		}
+	}
 	if curItem.Kind == "workflow_gate" {
 		candidate := curItem
 		candidate.Resolution = body.Resolution
@@ -804,6 +821,61 @@ func (s *Server) resolveInboxCommon(w http.ResponseWriter, r *http.Request, id s
 		return
 	}
 	writeJSON(w, http.StatusOK, resolved)
+}
+
+// SweepExpiredDefaults finds open Inbox items created AFTER this feature was first
+// enabled (kv_config "defaults_enabled_at") whose default_at deadline has passed,
+// resolves them with their default value, and delivers the default answer to the agent.
+// Pre-existing overdue open questions from before the upgrade are left untouched.
+func (s *Server) SweepExpiredDefaults(ctx context.Context) int {
+	if s.store == nil || s.broker == nil {
+		return 0
+	}
+	now := time.Now().Unix()
+	var enabledAt int64
+	if raw := strings.TrimSpace(s.store.GetConfig("defaults_enabled_at", "")); raw != "" {
+		if v, pErr := strconv.ParseInt(raw, 10, 64); pErr == nil && v > 0 {
+			enabledAt = v
+		}
+	}
+	if enabledAt == 0 {
+		enabledAt = now
+		_ = s.store.SetConfig(ctx, "defaults_enabled_at", strconv.FormatInt(enabledAt, 10))
+	}
+	openItems, err := s.store.ListInbox("open")
+	if err != nil {
+		return 0
+	}
+	applied := 0
+	for _, it := range openItems {
+		if it.CreatedAt < enabledAt {
+			continue
+		}
+		if it.DefaultAt <= 0 || it.DefaultAt > now || strings.TrimSpace(it.DefaultValue) == "" {
+			continue
+		}
+		mu := s.inboxResolveLock(it.ID)
+		mu.Lock()
+		cur, gErr := s.store.GetInboxItem(it.ID)
+		if gErr != nil || cur.Status != "open" || cur.CreatedAt < enabledAt || cur.DefaultAt <= 0 || cur.DefaultAt > now || strings.TrimSpace(cur.DefaultValue) == "" {
+			mu.Unlock()
+			continue
+		}
+		resText := "Default applied: " + strings.TrimSpace(cur.DefaultValue)
+		var replyMsg *delivery.Message
+		if t, tErr := s.resolveInboxReplyTarget(cur, nil); tErr == nil {
+			m := buildInboxReplyMessage(cur, resText, t)
+			replyMsg = &m
+		}
+		resolved, _, rErr := s.broker.ResolveInboxAndSend(ctx, cur.ID, resText, replyMsg, false)
+		mu.Unlock()
+		if rErr != nil {
+			continue
+		}
+		applied++
+		s.log.Info("inbox.default_applied", "item", resolved.ID, "agent", resolved.AgentID, "default", cur.DefaultValue)
+	}
+	return applied
 }
 
 func isMCPToolCall(body []byte) bool {

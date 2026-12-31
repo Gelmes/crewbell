@@ -137,6 +137,11 @@ func TestDefaultGateTimeoutAtLeast60s(t *testing.T) {
 		if outMissingPath != GateError {
 			t.Fatalf("expected missing exe path ('cannot find the path') to be gate_error, got %q (out=%q)", outMissingPath, txt)
 		}
+		// Timeout must return GateError (hold job + alert), NEVER GateProceed!
+		outTimeout, txtTimeout := runGateWithTimeout(context.Background(), "", `ping -n 6 127.0.0.1 >nul`, 250*time.Millisecond)
+		if outTimeout != GateError || !strings.Contains(strings.ToLower(txtTimeout), "timed out") {
+			t.Fatalf("expected gate timeout to return GateError (hold + alert), got %q (out=%q)", outTimeout, txtTimeout)
+		}
 	}
 }
 

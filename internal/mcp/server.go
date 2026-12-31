@@ -330,11 +330,33 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 
 	case "rule":
 		if strArg("action") == "add" && strArg("text") != "" {
-			r, err := s.store.CreateRule(ctx, store.Rule{Text: strArg("text"), ProposedBy: agentID, Status: "pending"})
+			space := strings.TrimSpace(strArg("space"))
+			proposerName := agentID
+			if ag, gErr := s.store.GetAgent(agentID); gErr == nil {
+				if ag.CanonicalName != "" {
+					proposerName = ag.CanonicalName
+				}
+				if space == "" && strings.TrimSpace(ag.Space) != "" {
+					space = strings.TrimSpace(ag.Space)
+				}
+			}
+			if space == "" {
+				space = "global"
+			}
+			r, err := s.store.CreateRule(ctx, store.Rule{Space: space, Text: strArg("text"), ProposedBy: agentID, Status: "pending"})
 			if err != nil {
 				return err.Error(), true
 			}
-			return fmt.Sprintf("Rule %s proposed and waiting for owner approval in Inbox.", r.ID), false
+			it, _ := s.store.CreateInboxItem(ctx, store.InboxItem{
+				Kind:    "rule_proposal",
+				AgentID: agentID,
+				Space:   r.Space,
+				RefID:   r.ID,
+				Title:   fmt.Sprintf("%s proposed rule %s", proposerName, r.ID),
+				Body:    r.Text,
+				Options: []string{"Approve", "Reject"},
+			})
+			return fmt.Sprintf("Rule %s proposed and waiting for owner approval in Inbox (%s).", r.ID, it.ID), false
 		}
 		var rules []store.Rule
 		var err error
@@ -469,6 +491,22 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 				wake = false
 			}
 		}
+		defaultVal := strArg("default")
+		defaultAfterRaw := strArg("default_after")
+		var defaultAt int64
+		if defaultAfterRaw != "" {
+			if defaultVal == "" {
+				return "default is required when default_after is set", true
+			}
+			dur, pErr := parseDefaultAfterDuration(defaultAfterRaw)
+			if pErr != nil {
+				return pErr.Error(), true
+			}
+			if int64(dur.Seconds()) < store.MinDefaultDelaySeconds {
+				return "inbox-safety policy: default_after must be at least 24h", true
+			}
+			defaultAt = time.Now().Unix() + int64(dur.Seconds())
+		}
 		sent, err := s.broker.Send(ctx, delivery.Message{
 			FromAgentID:  agentID,
 			FromName:     fromName,
@@ -482,7 +520,8 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 			Options:      opts,
 			Files:        files,
 			Wake:         wake,
-			DefaultValue: strArg("default"),
+			DefaultValue: defaultVal,
+			DefaultAt:    defaultAt,
 		})
 		if err != nil {
 			return err.Error(), true
@@ -691,6 +730,9 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 			if id == "" {
 				return "id is required", true
 			}
+			if errMsg := s.checkScheduleManagePermission(agentID, id); errMsg != "" {
+				return errMsg, true
+			}
 			en := act == "resume"
 			if _, err := s.store.UpdateSchedule(ctx, id, func(sc *store.Schedule) { sc.Enabled = en }); err != nil {
 				return err.Error(), true
@@ -700,6 +742,9 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 			id := strArg("id")
 			if id == "" {
 				return "id is required", true
+			}
+			if errMsg := s.checkScheduleManagePermission(agentID, id); errMsg != "" {
+				return errMsg, true
 			}
 			if err := s.store.DeleteSchedule(ctx, id); err != nil {
 				return err.Error(), true
@@ -748,4 +793,51 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 	default:
 		return fmt.Sprintf("unknown tool %q", name), true
 	}
+}
+
+// parseDefaultAfterDuration parses durations like "24h", "48h", "2d", "3d", or "1d12h".
+func parseDefaultAfterDuration(raw string) (time.Duration, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return 0, fmt.Errorf("default_after is empty")
+	}
+	if strings.HasSuffix(s, "d") && !strings.ContainsAny(s[:len(s)-1], "hms") {
+		nStr := strings.TrimSpace(s[:len(s)-1])
+		var days float64
+		if _, err := fmt.Sscanf(nStr, "%f", &days); err != nil || days <= 0 {
+			return 0, fmt.Errorf("invalid default_after %q (use e.g. 24h or 2d)", raw)
+		}
+		return time.Duration(days * float64(24*time.Hour)), nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid default_after %q (use e.g. 24h or 2d)", raw)
+	}
+	return d, nil
+}
+
+// checkScheduleManagePermission enforces that only the schedule's target agent,
+// creator, space lead, or owner (agentID == "") may pause, resume, or delete it.
+func (s *Server) checkScheduleManagePermission(agentID, schedID string) string {
+	if strings.TrimSpace(agentID) == "" {
+		return "" // owner
+	}
+	sc, err := s.store.GetSchedule(schedID)
+	if errors.Is(err, store.ErrNotFound) {
+		return "schedule not found"
+	}
+	if err != nil {
+		return err.Error()
+	}
+	if sc.TargetAgentID == agentID || sc.CreatedBy == agentID {
+		return ""
+	}
+	if spaces, err := s.store.ListSpaces(); err == nil {
+		for _, sp := range spaces {
+			if strings.EqualFold(sp.Name, sc.Space) && sp.LeadAgent == agentID {
+				return ""
+			}
+		}
+	}
+	return fmt.Sprintf("permission denied: only the target agent, space lead, or owner may modify schedule %s", sc.ID)
 }

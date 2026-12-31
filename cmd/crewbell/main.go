@@ -200,6 +200,7 @@ func runServe(args []string) {
 	}()
 	go func() {
 		handler.RecoverStuckWakes(ctx, true)
+		handler.SweepExpiredDefaults(ctx)
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
@@ -208,6 +209,7 @@ func runServe(args []string) {
 				return
 			case <-t.C:
 				handler.RecoverStuckWakes(ctx, false)
+				handler.SweepExpiredDefaults(ctx)
 			}
 		}
 	}()
