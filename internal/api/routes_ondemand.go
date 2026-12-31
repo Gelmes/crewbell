@@ -1149,6 +1149,21 @@ func (s *Server) recordTurnContextHash(agentID string, gen int64, ctxText string
 	return true
 }
 
+func (s *Server) recordTurnRulesHash(agentID string, gen int64, rulesSig string) bool {
+	key := fmt.Sprintf("%s:%d", agentID, gen)
+	h := hashClientToken(rulesSig)
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	if s.turnRulesHash == nil {
+		s.turnRulesHash = make(map[string]string)
+	}
+	if s.turnRulesHash[key] == h {
+		return false
+	}
+	s.turnRulesHash[key] = h
+	return true
+}
+
 func (s *Server) handleAgentContextPack(w http.ResponseWriter, r *http.Request) {
 	l, ok := s.authLaunch(w, r)
 	if !ok {
@@ -1159,22 +1174,26 @@ func (s *Server) handleAgentContextPack(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "agent not found")
 		return
 	}
-	turnCtx := ondemand.BuildTurnContext(s.store, a)
-	// Always record the hash at SessionStart (startup/resume/clear/compact) so subsequent
-	// turns stay quiet until rules, threads, tasks, or roster actually change.
-	s.recordTurnContextHash(l.AgentID, l.Generation, turnCtx)
+	fullTurnCtx := ondemand.BuildTurnContext(s.store, a)
+	compactTurnCtx := ondemand.BuildTurnContextWithOptions(s.store, a, true)
+	rulesSig := ondemand.ActiveRulesSignature(s.store, a.Space)
+	// Always record BOTH the rules hash and the compact turn-context hash at SessionStart
+	// (fresh launch, wake-up, resume, or compaction) so subsequent unchanged turns emit nothing,
+	// and turns where only threads/tasks/peers change carry a single short rules-unchanged line.
+	s.recordTurnRulesHash(l.AgentID, l.Generation, rulesSig)
+	s.recordTurnContextHash(l.AgentID, l.Generation, compactTurnCtx)
 	if s.consumeFreshLaunch(l.AgentID) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"context_pack": ondemand.BuildContextPack(s.store, a),
-			"turn_context": turnCtx,
+			"turn_context": fullTurnCtx,
 			"fresh":        true,
 		})
 		return
 	}
-	// Resumed/compacted sessions receive the full compact context block at SessionStart.
+	// Resumed/compacted sessions receive the full standing rules + context block at SessionStart.
 	writeJSON(w, http.StatusOK, map[string]any{
-		"context_pack": turnCtx,
-		"turn_context": turnCtx,
+		"context_pack": fullTurnCtx,
+		"turn_context": fullTurnCtx,
 		"fresh":        false,
 	})
 }
@@ -1189,13 +1208,23 @@ func (s *Server) handleAgentTurnContext(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "agent not found")
 		return
 	}
-	turnCtx := ondemand.BuildTurnContext(s.store, a)
-	if !s.recordTurnContextHash(l.AgentID, l.Generation, turnCtx) {
+	rulesSig := ondemand.ActiveRulesSignature(s.store, a.Space)
+	rulesChanged := s.recordTurnRulesHash(l.AgentID, l.Generation, rulesSig)
+	compactTurnCtx := ondemand.BuildTurnContextWithOptions(s.store, a, true)
+	if rulesChanged {
+		// Rules were added/edited/removed, or SessionStart hasn't injected full rules for this
+		// generation yet: deliver all active rules in full and sync compact hash for subsequent turns.
+		fullTurnCtx := ondemand.BuildTurnContext(s.store, a)
+		s.recordTurnContextHash(l.AgentID, l.Generation, compactTurnCtx)
+		writeJSON(w, http.StatusOK, map[string]any{"turn_context": fullTurnCtx, "unchanged": false})
+		return
+	}
+	if !s.recordTurnContextHash(l.AgentID, l.Generation, compactTurnCtx) {
 		// Unchanged since SessionStart or previous turn: emit nothing to save tokens.
 		writeJSON(w, http.StatusOK, map[string]any{"turn_context": "", "unchanged": true})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"turn_context": turnCtx, "unchanged": false})
+	writeJSON(w, http.StatusOK, map[string]any{"turn_context": compactTurnCtx, "unchanged": false})
 }
 
 func (s *Server) handleOwnerContextPack(w http.ResponseWriter, r *http.Request) {

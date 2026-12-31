@@ -20,7 +20,24 @@ const (
 	DefaultMaxLiveAgents = 12
 	MinIdleTimeoutHours  = 2
 	DefaultContextLimit  = 120000
-	MaxContextPackChars  = 2400
+
+	// Per-section character budgets for BuildContextPack and BuildTurnContext.
+	// Active standing rules always come first with their own generous budget and are never
+	// silently cut mid-rule; other sections cannot crowd out rules.
+	MaxRulesChars          = 6000
+	MaxContextRoleChars    = 400
+	MaxContextSummaryChars = 300
+	MaxContextNotesChars   = 700
+	MaxContextTasksChars   = 600
+	MaxContextHandoffChars = 800
+
+	MaxTurnRoleChars    = 300
+	MaxTurnThreadsChars = 600
+	MaxTurnTasksChars   = 400
+	MaxTurnPeersChars   = 400
+
+	// Kept for backwards-compatibility with any external reference.
+	MaxContextPackChars = 2400
 )
 
 // ValidRunStyle reports whether s is one of Crewbell's five supported run styles.
@@ -88,19 +105,77 @@ func NeedsAgentHandoff(a store.Agent, reason string, now time.Time, cutoffHHMM s
 	return ChooseLaunchMode(a, now, cutoffHHMM, false) == "fresh"
 }
 
-// BuildContextPack assembles a deterministic, compact Start Context Pack for fresh agent launches.
+// formatActiveRulesSection formats active standing rules without ever cutting a rule mid-text.
+// If the total exceeds maxChars, it includes every complete rule that fits (always at least one)
+// and appends an explicit notice naming how many rules were omitted and how to fetch them.
+func formatActiveRulesSection(rules []store.Rule, heading string, maxChars int) string {
+	if len(rules) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(heading)
+	used := 0
+	included := 0
+	for _, r := range rules {
+		line := fmt.Sprintf("- %s: %s\n", r.ID, r.Text)
+		lineLen := len([]rune(line))
+		if included > 0 && used+lineLen > maxChars {
+			break
+		}
+		b.WriteString(line)
+		used += lineLen
+		included++
+	}
+	if omitted := len(rules) - included; omitted > 0 {
+		noun := "rules"
+		if omitted == 1 {
+			noun = "rule"
+		}
+		fmt.Fprintf(&b, "... (%d more active %s omitted; call the Crewbell rule tool to read all active rules.)\n", omitted, noun)
+	}
+	return b.String()
+}
+
+// ActiveRulesSignature returns a deterministic signature of all active rules for a space,
+// used to detect when standing rules have changed since the last full injection.
+func ActiveRulesSignature(st *store.Store, space string) string {
+	rules, err := st.ListRules(space, true)
+	if err != nil || len(rules) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range rules {
+		b.WriteString(r.ID)
+		b.WriteByte(':')
+		b.WriteString(r.Text)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// BuildContextPack assembles a deterministic Start Context Pack for fresh agent launches.
+// Active standing rules always come first in full (up to MaxRulesChars, never silently cut);
+// role, summary, project notes, open tasks, and handoff each have their own character budget.
 func BuildContextPack(st *store.Store, a store.Agent) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Start Context Pack for %s (%s)\n", a.CanonicalName, a.ID)
 	fmt.Fprintf(&b, "- Space: %s | Run style: %s\n", a.Space, a.RunStyle)
-	if a.Role != "" {
-		fmt.Fprintf(&b, "- Role: %s\n", a.Role)
-	}
-	if a.Summary != "" {
-		fmt.Fprintf(&b, "- Summary: %s\n", a.Summary)
+
+	// 1. Active standing rules FIRST, in full (never crowded out by role/notes/tasks/handoff).
+	if rules, err := st.ListRules(a.Space, true); err == nil && len(rules) > 0 {
+		b.WriteString("\n")
+		b.WriteString(formatActiveRulesSection(rules, "## Active Rules\n", MaxRulesChars))
 	}
 
-	// Project notes from space description + optional <cwd>/CREWBELL.md excerpt.
+	// 2. Role and summary (each with its own budget).
+	if a.Role != "" {
+		fmt.Fprintf(&b, "\n- Role: %s\n", trimRunes(strings.TrimSpace(a.Role), MaxContextRoleChars))
+	}
+	if a.Summary != "" {
+		fmt.Fprintf(&b, "- Summary: %s\n", trimRunes(strings.TrimSpace(a.Summary), MaxContextSummaryChars))
+	}
+
+	// 3. Project notes from space description + optional <cwd>/CREWBELL.md excerpt.
 	var notes []string
 	if sp, err := st.GetSpace(a.Space); err == nil && strings.TrimSpace(sp.Description) != "" {
 		notes = append(notes, strings.TrimSpace(sp.Description))
@@ -108,9 +183,6 @@ func BuildContextPack(st *store.Store, a store.Agent) string {
 	if a.Cwd != "" {
 		if raw, err := os.ReadFile(filepath.Join(a.Cwd, "CREWBELL.md")); err == nil {
 			txt := strings.TrimSpace(string(raw))
-			if len(txt) > 600 {
-				txt = txt[:599] + "…"
-			}
 			if txt != "" {
 				notes = append(notes, txt)
 			}
@@ -118,46 +190,36 @@ func BuildContextPack(st *store.Store, a store.Agent) string {
 	}
 	if len(notes) > 0 {
 		b.WriteString("\n## Project Notes\n")
-		b.WriteString(strings.Join(notes, "\n"))
+		b.WriteString(trimRunes(strings.Join(notes, "\n"), MaxContextNotesChars))
 		b.WriteString("\n")
 	}
 
-	// Open / in-progress tasks owned by this agent.
+	// 4. Open / in-progress tasks owned by this agent (own budget).
 	if tasks, err := st.ListTasks(a.Space); err == nil {
-		var mine []store.Task
+		var tb strings.Builder
 		for _, t := range tasks {
 			if t.OwnerAgentID == a.ID && (t.Status == "open" || t.Status == "in_progress") {
-				mine = append(mine, t)
-			}
-		}
-		if len(mine) > 0 {
-			b.WriteString("\n## Open Tasks\n")
-			for _, t := range mine {
 				note := ""
 				if len(t.Notes) > 0 {
-					note = " — " + t.Notes[len(t.Notes)-1].Text
+					note = " — " + trimRunes(t.Notes[len(t.Notes)-1].Text, 120)
 				}
-				fmt.Fprintf(&b, "- %s [%s]: %s%s\n", t.ID, t.Status, t.Title, note)
+				fmt.Fprintf(&tb, "- %s [%s]: %s%s\n", t.ID, t.Status, t.Title, note)
 			}
 		}
-	}
-
-	// Latest handoff note.
-	if h, err := st.LatestHandoff(a.ID); err == nil && strings.TrimSpace(h.Summary) != "" {
-		ts := time.Unix(h.CreatedAt, 0).Format("2006-01-02 15:04")
-		fmt.Fprintf(&b, "\n## Last Handoff (%s · %s · %s)\n%s\n", ts, h.Reason, h.Source, strings.TrimSpace(h.Summary))
-	}
-
-	// Active standing rules.
-	if rules, err := st.ListRules(a.Space, true); err == nil && len(rules) > 0 {
-		b.WriteString("\n## Active Rules\n")
-		for _, r := range rules {
-			fmt.Fprintf(&b, "- %s: %s\n", r.ID, r.Text)
+		if tb.Len() > 0 {
+			b.WriteString("\n## Open Tasks\n")
+			b.WriteString(trimRunes(strings.TrimSpace(tb.String()), MaxContextTasksChars))
+			b.WriteString("\n")
 		}
 	}
 
-	out := strings.TrimSpace(b.String())
-	return trimRunes(out, MaxContextPackChars)
+	// 5. Latest handoff note (own budget).
+	if h, err := st.LatestHandoff(a.ID); err == nil && strings.TrimSpace(h.Summary) != "" {
+		ts := time.Unix(h.CreatedAt, 0).Format("2006-01-02 15:04")
+		fmt.Fprintf(&b, "\n## Last Handoff (%s · %s · %s)\n%s\n", ts, h.Reason, h.Source, trimRunes(strings.TrimSpace(h.Summary), MaxContextHandoffChars))
+	}
+
+	return strings.TrimSpace(b.String())
 }
 
 func trimRunes(s string, maxRunes int) string {
@@ -173,36 +235,49 @@ func trimRunes(s string, maxRunes int) string {
 
 const MaxTurnContextChars = 1800
 
-// BuildTurnContext assembles a compact per-session / per-turn context injection
-// (standing rules, space & role, open threads owed/waiting, open tasks, and live roster)
-// so resumed agents never lose sight of rules or open threads.
+// BuildTurnContext assembles a per-session / per-turn context injection with all active
+// standing rules in full (up to MaxRulesChars, never silently cut) plus per-section budgets
+// for role, open threads, open tasks, and live roster.
 func BuildTurnContext(st *store.Store, a store.Agent) string {
+	return BuildTurnContextWithOptions(st, a, false)
+}
+
+// BuildTurnContextWithOptions builds the turn context; when compactRules is true (because
+// the full active rules were already injected at session start and have not changed), the
+// rules block is replaced with a single short reminder line to save tokens.
+func BuildTurnContextWithOptions(st *store.Store, a store.Agent, compactRules bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Crewbell Context] %s (%s) | space: %s", a.CanonicalName, a.ID, a.Space)
 	if a.Role != "" {
-		fmt.Fprintf(&b, " | role: %s", a.Role)
+		fmt.Fprintf(&b, " | role: %s", trimRunes(strings.TrimSpace(a.Role), MaxTurnRoleChars))
 	}
 	b.WriteString("\n")
 
 	if rules, err := st.ListRules(a.Space, true); err == nil && len(rules) > 0 {
-		b.WriteString("Standing rules:\n")
-		for _, r := range rules {
-			fmt.Fprintf(&b, "- %s: %s\n", r.ID, r.Text)
+		if compactRules {
+			fmt.Fprintf(&b, "Standing rules: unchanged since session start (%d active; call the Crewbell rule tool if needed).\n", len(rules))
+		} else {
+			b.WriteString(formatActiveRulesSection(rules, "Standing rules:\n", MaxRulesChars))
 		}
 	}
 
 	if owed, waiting, err := st.ListOpenThreads(a.ID); err == nil {
+		var thBuf strings.Builder
 		if len(owed) > 0 {
-			b.WriteString("You owe a reply:\n")
+			thBuf.WriteString("You owe a reply:\n")
 			for _, th := range owed {
-				fmt.Fprintf(&b, "- cb:%s from %s: %s\n", th.ID, th.FromName, trimRunes(th.Text, 120))
+				fmt.Fprintf(&thBuf, "- cb:%s from %s: %s\n", th.ID, th.FromName, trimRunes(th.Text, 120))
 			}
 		}
 		if len(waiting) > 0 {
-			b.WriteString("Waiting on:\n")
+			thBuf.WriteString("Waiting on:\n")
 			for _, th := range waiting {
-				fmt.Fprintf(&b, "- cb:%s to %s: %s\n", th.ID, th.ToRef, trimRunes(th.Text, 120))
+				fmt.Fprintf(&thBuf, "- cb:%s to %s: %s\n", th.ID, th.ToRef, trimRunes(th.Text, 120))
 			}
+		}
+		if thBuf.Len() > 0 {
+			b.WriteString(trimRunes(strings.TrimSpace(thBuf.String()), MaxTurnThreadsChars))
+			b.WriteString("\n")
 		}
 	}
 
@@ -214,7 +289,8 @@ func BuildTurnContext(st *store.Store, a store.Agent) string {
 			}
 		}
 		if len(mine) > 0 {
-			b.WriteString("Open tasks: " + strings.Join(mine, "; ") + "\n")
+			b.WriteString(trimRunes("Open tasks: "+strings.Join(mine, "; "), MaxTurnTasksChars))
+			b.WriteString("\n")
 		}
 	}
 
@@ -227,12 +303,12 @@ func BuildTurnContext(st *store.Store, a store.Agent) string {
 			roster = append(roster, fmt.Sprintf("%s (%s:%s)", p.CanonicalName, p.ID, p.Status))
 		}
 		if len(roster) > 0 {
-			b.WriteString("Peers: " + strings.Join(roster, ", ") + "\n")
+			b.WriteString(trimRunes("Peers: "+strings.Join(roster, ", "), MaxTurnPeersChars))
+			b.WriteString("\n")
 		}
 	}
 
-	out := strings.TrimSpace(b.String())
-	return trimRunes(out, MaxTurnContextChars)
+	return strings.TrimSpace(b.String())
 }
 
 // ParseClaudeTranscriptUsage reads a Claude Code JSONL transcript and returns:

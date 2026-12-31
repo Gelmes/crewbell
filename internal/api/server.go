@@ -45,6 +45,7 @@ type Server struct {
 	startLocks                map[string]*sync.Mutex // per-agent lock serializing StartAgent
 	freshLaunches             map[string]bool        // agent_id -> inject Start Context Pack on next SessionStart
 	turnCtxHash               map[string]string      // "agent_id:gen" -> sha256 of last injected turn context
+	turnRulesHash             map[string]string      // "agent_id:gen" -> sha256 of last injected full active rules
 	wakeQueue                 []string               // FIFO wake queue when max_live_agents cap is reached
 	wakeMu                    sync.Mutex
 	agentSendMu               map[string]*sync.Mutex   // agent_id -> serializes check + send + markWakeDelivered
@@ -99,6 +100,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		startLocks:           make(map[string]*sync.Mutex),
 		freshLaunches:        make(map[string]bool),
 		turnCtxHash:          make(map[string]string),
+		turnRulesHash:        make(map[string]string),
 		pendingWakes:         make(map[string][]pendingWake),
 		stuckRecoverAttempts: make(map[string]int),
 		wakeDelivered:        make(map[string]bool),
