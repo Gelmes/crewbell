@@ -189,6 +189,10 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "launch token or owner authentication required")
 		return
 	}
+	if strings.TrimSpace(msg.ToRef) == "" && !strings.EqualFold(strings.TrimSpace(msg.ToKind), "user") {
+		writeErr(w, http.StatusBadRequest, "to_kind and to_ref are required")
+		return
+	}
 	sent, err := s.broker.Send(r.Context(), msg)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())

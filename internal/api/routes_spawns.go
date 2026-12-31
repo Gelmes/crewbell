@@ -184,6 +184,12 @@ func (s *Server) maybeLaunchApprovedSpawn(ctx context.Context, item store.InboxI
 	if err := s.checkConversationAvailable(ctx, p.ResumeID, ""); err != nil {
 		return nil, err
 	}
+	if err := s.peerlinkRunningError(store.Agent{
+		CanonicalName:      p.Name,
+		LastConversationID: normalizeConversationID(p.ResumeID),
+	}); err != nil {
+		return nil, err
+	}
 	agent, err := s.store.CreateAgent(ctx, store.Agent{
 		CanonicalName:      p.Name,
 		Space:              p.Space,
@@ -213,15 +219,15 @@ func (s *Server) maybeLaunchApprovedSpawn(ctx context.Context, item store.InboxI
 	}
 	exe, _ := os.Executable()
 	handle, err := s.launcher.Launch(ctx, launcher.Spec{
-		SpawnID:    item.ID,
-		AgentID:    agent.ID,
-		Name:       agent.CanonicalName,
-		Space:      agent.Space,
-		Dir:        agent.Cwd,
-		CLIKind:    agent.CLIKind,
-		Token:      launch.Token,
-		BaseURL:    s.baseURL,
-		CrewbellEx: exe,
+		SpawnID:        item.ID,
+		AgentID:        agent.ID,
+		Name:           agent.CanonicalName,
+		Space:          agent.Space,
+		Dir:            agent.Cwd,
+		CLIKind:        agent.CLIKind,
+		Token:          launch.Token,
+		BaseURL:        s.baseURL,
+		CrewbellEx:     exe,
 		ResumeID:       p.ResumeID,
 		Model:          agent.Model,
 		Effort:         agent.Effort,
@@ -256,6 +262,10 @@ func (s *Server) handleRelaunchAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if err := s.peerlinkRunningError(agent); err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	launch, err := s.identity.MintLaunch(r.Context(), agent.ID, "restart")
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -271,13 +281,13 @@ func (s *Server) handleRelaunchAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	exe, _ := os.Executable()
 	handle, err := s.launcher.Launch(r.Context(), launcher.Spec{
-		AgentID:    agent.ID,
-		Name:       agent.CanonicalName,
-		Space:      agent.Space,
-		Dir:        agent.Cwd,
-		CLIKind:    agent.CLIKind,
-		Token:      launch.Token,
-		BaseURL:    s.baseURL,
+		AgentID:        agent.ID,
+		Name:           agent.CanonicalName,
+		Space:          agent.Space,
+		Dir:            agent.Cwd,
+		CLIKind:        agent.CLIKind,
+		Token:          launch.Token,
+		BaseURL:        s.baseURL,
 		CrewbellEx:     exe,
 		Model:          agent.Model,
 		Effort:         agent.Effort,

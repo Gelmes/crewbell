@@ -410,6 +410,9 @@ func (s *Server) StartAgent(ctx context.Context, agentID string, forceFresh, own
 	if a.RetiredAt != 0 {
 		return nil, fmt.Errorf("agent %s is permanently retired", agentID)
 	}
+	if err := s.peerlinkRunningError(a); err != nil {
+		return map[string]any{"status": "running_in_peerlink", "agent_id": a.ID, "name": a.CanonicalName}, err
+	}
 	if a.Status == "held" {
 		if !ownerOverride {
 			return map[string]any{"status": "held", "agent_id": a.ID, "name": a.CanonicalName},
@@ -874,6 +877,15 @@ func (s *Server) handleStartAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// peerlinkRunningError returns an error if peerlink is not retired and a still
+// appears in ~/.peerlink/running.json, preventing duplicate sessions across both tools.
+func (s *Server) peerlinkRunningError(a store.Agent) error {
+	if !s.isPeerlinkRetired() && isRunningInPeerlink(a) {
+		return fmt.Errorf("agent %s (%s) is still running in peerlink (~/.peerlink/running.json); stop it in peerlink first", a.CanonicalName, a.ID)
+	}
+	return nil
 }
 
 // isRunningInPeerlink checks ~/.peerlink/running.json strictly read-only to prevent
