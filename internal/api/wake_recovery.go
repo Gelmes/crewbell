@@ -108,8 +108,8 @@ func isHighEntropyToken(tok string) bool {
 	return hasDigit && (hasLower || hasUpper)
 }
 
-// redactScreenSecrets strips API keys, tokens, passwords, Bearer headers, and high-entropy secrets
-// from terminal screen captures before storing them in Inbox cards.
+// redactScreenSecrets strips API keys, tokens, passwords, Bearer/Basic headers, PEM private keys,
+// URL credentials, and high-entropy secrets from terminal screens, client transcripts, and Inbox cards.
 func redactScreenSecrets(s string) string {
 	// Run Bearer/Basic, PEM, CLI flag, and URL credential redaction before generic key=value
 	// assignment so "Authorization: Bearer <tok>" redacts the token rather than only "Bearer".
@@ -632,10 +632,25 @@ func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
 			return
 		}
 		if ag.Status == "online" {
-			s.markScheduleQueued(schedID, "agent is online without a terminal; queued for hook pull")
-			return
+			// If this online agent lost its terminal_ref (e.g. after a restart or transient error),
+			// try adopting its live Herdr terminal by name before giving up.
+			if finder, ok := s.launcher.(launcher.TerminalFinder); ok {
+				findCtx, findCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				info, addr, fErr := finder.FindByName(findCtx, ag.CanonicalName)
+				findCancel()
+				if fErr == nil && addr != "" && verifyTerminalForAdoption(ag, info) == "" {
+					s.setTerminal(ag.ID, addr)
+					s.log.Info("wake.adopted_terminal", "agent", ag.ID, "terminal", addr, "msg", msg.ID)
+					ref = addr
+				}
+			}
+			if ref == "" {
+				s.log.Info("wake.skipped_no_terminal", "agent", agentID, "msg", msg.ID, "status", ag.Status)
+				s.markScheduleQueued(schedID, "agent is online without a terminal; queued for hook pull")
+				return
+			}
 		}
-		if ag.RetiredAt == 0 && (ag.RunStyle == "workday" || ag.RunStyle == "always-on" || ag.RunStyle == "wake-on-message" || ag.RunStyle == "one-shot") {
+		if ref == "" && ag.RetiredAt == 0 && (ag.RunStyle == "workday" || ag.RunStyle == "always-on" || ag.RunStyle == "wake-on-message" || ag.RunStyle == "one-shot") {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			res, startErr := s.StartAgent(ctx, agentID, false, false)
 			cancel()

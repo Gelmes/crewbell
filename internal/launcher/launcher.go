@@ -34,15 +34,15 @@ var (
 
 // Spec describes an approved agent launch.
 type Spec struct {
-	SpawnID    string
-	AgentID    string
-	Name       string
-	Space      string
-	Dir        string
-	CLIKind    string // "claude", "agy", or "mcp"
-	Token      string
-	BaseURL    string
-	CrewbellEx string // path to crewbell binary (for `crewbell exec`)
+	SpawnID        string
+	AgentID        string
+	Name           string
+	Space          string
+	Dir            string
+	CLIKind        string // "claude", "agy", or "mcp"
+	Token          string
+	BaseURL        string
+	CrewbellEx     string // path to crewbell binary (for `crewbell exec`)
 	ResumeID       string
 	Model          string
 	Effort         string
@@ -385,9 +385,14 @@ func isHCNotFound(out []byte, err error) bool {
 		if json.Unmarshal(out, &errEnv) == nil && errEnv.Error != nil && strings.EqualFold(errEnv.Error.Kind, "not_found") {
 			return true
 		}
-		low := strings.ToLower(string(out))
-		if strings.Contains(low, `"not_found"`) || strings.Contains(low, "no terminal ") {
-			return true
+		// Only fall back to substring matching when hc exited with an error;
+		// a successful hc get JSON includes title, name, and status.msg which may
+		// contain the words "no terminal " or "not_found" in normal text.
+		if err != nil {
+			low := strings.ToLower(string(out))
+			if strings.Contains(low, `"not_found"`) || strings.Contains(low, "no terminal ") {
+				return true
+			}
 		}
 	}
 	if err != nil {

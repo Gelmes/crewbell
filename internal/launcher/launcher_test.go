@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -209,5 +210,48 @@ func TestIsShellStillRunningReadyStrictMatch(t *testing.T) {
 		if err == nil || sent {
 			t.Fatalf("Send must not type during mid-turn msg %q (err=%v sent=%v)", midTurnMsg, err, sent)
 		}
+	}
+}
+
+func TestIsHCNotFoundIgnoresTitleNameAndStatusMsgOnSuccess(t *testing.T) {
+	liveJSON := []byte(`{"address":"t10d","state":"live","name":"fix-no-terminal-not_found","title":"handle no terminal and \"not_found\" errors","status":{"state":"idle","msg":"checked no terminal found and not_found"}}`)
+	notFoundJSON := []byte(`{"error":{"kind":"not_found","message":"no terminal \"t99\""}}`)
+
+	h := &HerdrBackend{
+		HCPath: "/bin/hc",
+		RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "get" {
+				if args[1] == "t99" {
+					return notFoundJSON, errors.New("exit status 3")
+				}
+				return liveJSON, nil
+			}
+			if len(args) >= 1 && args[0] == "send" {
+				return nil, nil
+			}
+			return nil, nil
+		},
+	}
+
+	// 1. Inspect must see live, NOT ErrTerminalNotFound.
+	ti, err := h.Inspect(context.Background(), "t10d")
+	if err != nil || ti.State != "live" || ti.Status != "idle" {
+		t.Fatalf("Inspect falsely rejected live terminal with 'no terminal '/'not_found' in metadata: ti=%+v err=%v", ti, err)
+	}
+
+	// 2. FindByName must find t10d as live.
+	fInfo, addr, err := h.FindByName(context.Background(), "fix-no-terminal-not_found")
+	if err != nil || addr != "t10d" || fInfo.State != "live" {
+		t.Fatalf("FindByName failed on live terminal with 'no terminal '/'not_found' in metadata: info=%+v addr=%q err=%v", fInfo, addr, err)
+	}
+
+	// 3. Send (WaitReady + SendReady) must succeed without ErrTerminalNotFound.
+	if err := h.Send(context.Background(), "t10d", "wake up"); err != nil {
+		t.Fatalf("Send failed on live terminal with 'no terminal '/'not_found' in metadata: %v", err)
+	}
+
+	// 4. Genuine missing terminal (exit 3 + error.kind=not_found) still returns ErrTerminalNotFound.
+	if _, err := h.Inspect(context.Background(), "t99"); !errors.Is(err, ErrTerminalNotFound) {
+		t.Fatalf("expected ErrTerminalNotFound for t99, got %v", err)
 	}
 }
