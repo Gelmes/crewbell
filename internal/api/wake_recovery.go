@@ -632,6 +632,27 @@ func (s *Server) deliverOrRecover(agentID string, msg delivery.Message) {
 			return
 		}
 		if ag.Status == "online" {
+			// If StartAgent or SleepAgent is currently in flight (e.g. MintLaunch already set
+			// status='online' before launcher.Launch finished setting terminal_ref), wait for
+			// it to release startMu, then re-read BOTH terminal_ref and the agent row.
+			startMu := s.agentStartLock(agentID)
+			startMu.Lock()
+			startMu.Unlock()
+			ref = s.getTerminal(agentID)
+			if ref == "" {
+				ag2, err2 := s.store.GetAgent(agentID)
+				if err2 != nil {
+					s.markScheduleQueued(schedID, "agent not found")
+					return
+				}
+				ag = ag2
+				if ag.Status == "held" {
+					s.markScheduleQueued(schedID, "agent is held")
+					return
+				}
+			}
+		}
+		if ref == "" && ag.Status == "online" {
 			// If this online agent lost its terminal_ref (e.g. after a restart or transient error),
 			// try adopting its live Herdr terminal by name before giving up.
 			if finder, ok := s.launcher.(launcher.TerminalFinder); ok {

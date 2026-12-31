@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,19 +18,31 @@ import (
 )
 
 type sleepWakeRaceLauncher struct {
-	mu           sync.Mutex
-	inStop       chan struct{}
-	releaseStop  chan struct{}
-	signaledStop bool
-	stoppedRefs  []string
-	launchedRefs []string
-	sentTo       map[string][]string
-	nextNum      int
+	mu             sync.Mutex
+	inStop         chan struct{}
+	releaseStop    chan struct{}
+	signaledStop   bool
+	inLaunch       chan struct{}
+	releaseLaunch  chan struct{}
+	signaledLaunch bool
+	stoppedRefs    []string
+	launchedRefs   []string
+	sentTo         map[string][]string
+	nextNum        int
 }
 
 func (l *sleepWakeRaceLauncher) Name() string    { return "fake-sleep-race" }
 func (l *sleepWakeRaceLauncher) Available() bool { return true }
 func (l *sleepWakeRaceLauncher) Launch(_ context.Context, _ launcher.Spec) (launcher.Handle, error) {
+	l.mu.Lock()
+	if l.inLaunch != nil && !l.signaledLaunch {
+		l.signaledLaunch = true
+		close(l.inLaunch)
+	}
+	l.mu.Unlock()
+	if l.releaseLaunch != nil {
+		<-l.releaseLaunch
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.nextNum++
@@ -404,5 +417,101 @@ func TestRecoverStuckWakesRespectsCapAndDeduplicatesCapCard(t *testing.T) {
 	}
 	if capCards != 1 {
 		t.Fatalf("expected exactly 1 open cap card for Waiting-Two, got %d", capCards)
+	}
+}
+
+// Verifies the real hc-launch race window: MintLaunch has already set status='online'
+// while Launch is still in flight (terminal_ref==""). A second waking message arriving
+// in that window must wait on startMu, NOT skip with wake.skipped_no_terminal, result in
+// exactly 1 launch, and have each message typed at most once with none left waiting.
+func TestDeliverOrRecoverWaitsForInFlightLaunchWithoutSkippingSecondMessage(t *testing.T) {
+	srv, st := newSleepWakeTestServer(t)
+	ctx := context.Background()
+
+	rl := &sleepWakeRaceLauncher{
+		inLaunch:      make(chan struct{}),
+		releaseLaunch: make(chan struct{}),
+	}
+	srv.SetLauncher(rl, "http://127.0.0.1:7901")
+
+	ag, err := st.CreateAgent(ctx, store.Agent{
+		CanonicalName: "Launch-Race-Worker", Space: "work", Cwd: t.TempDir(),
+		CLIKind: "claude", RunStyle: "workday", Status: "sleeping",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Send first waking message -> starts Launch and pauses inside rl.Launch (after MintLaunch set status='online').
+	m1, err := srv.broker.Send(ctx, delivery.Message{
+		FromAgentID: "user", FromName: "user", ToKind: "agent", ToRef: ag.ID,
+		Text: "First waking message", Wake: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1Done := make(chan struct{})
+	go func() {
+		srv.deliverOrRecover(ag.ID, m1)
+		close(d1Done)
+	}()
+
+	select {
+	case <-rl.inLaunch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StartAgent to enter Launch")
+	}
+
+	// Confirm the exact race precondition: status is already "online" while terminal_ref is still "".
+	if cur, err := st.GetAgent(ag.ID); err != nil || cur.Status != "online" {
+		t.Fatalf("expected agent status='online' mid-launch, got %q err=%v", cur.Status, err)
+	}
+	if ref := srv.getTerminal(ag.ID); ref != "" {
+		t.Fatalf("expected empty terminal_ref mid-launch, got %q", ref)
+	}
+
+	// 2. Send a second waking message while Launch is still in flight.
+	m2, err := srv.broker.Send(ctx, delivery.Message{
+		FromAgentID: "user", FromName: "user", ToKind: "agent", ToRef: ag.ID,
+		Text: "Second waking message", Wake: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2Done := make(chan struct{})
+	go func() {
+		srv.deliverOrRecover(ag.ID, m2)
+		close(d2Done)
+	}()
+
+	// Give goroutine 2 a moment to hit startMu.Lock() while Launch is held.
+	time.Sleep(25 * time.Millisecond)
+
+	// 3. Release Launch and wait for both deliverOrRecover goroutines to finish.
+	close(rl.releaseLaunch)
+	select {
+	case <-d1Done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for m1 deliverOrRecover")
+	}
+	select {
+	case <-d2Done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for m2 deliverOrRecover")
+	}
+
+	rl.mu.Lock()
+	launched := append([]string(nil), rl.launchedRefs...)
+	sent := append([]string(nil), rl.sentTo["t-new"]...)
+	rl.mu.Unlock()
+
+	if len(launched) != 1 || launched[0] != "t-new" {
+		t.Fatalf("expected exactly 1 launch [t-new], got %v", launched)
+	}
+	joined := strings.Join(sent, "\n---\n")
+	c1 := strings.Count(joined, "cb:"+m1.ID)
+	c2 := strings.Count(joined, "cb:"+m2.ID)
+	if c1 != 1 || c2 != 1 {
+		t.Fatalf("expected each message typed exactly once (m1=%d, m2=%d), sends=%v", c1, c2, sent)
 	}
 }
