@@ -59,6 +59,17 @@
           }
         ]
       }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/crewbell-hook.mjs\" PostToolUseFailure",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

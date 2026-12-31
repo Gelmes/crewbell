@@ -125,17 +125,20 @@ func claudePromptScreen(cmd string) string {
 
 func agyPromptScreen(cmd string, highlightLine int) string {
 	l1 := "  1. Yes, run command"
-	l2 := "  2. Yes, and always allow in this conversation"
-	l3 := "  3. No, cancel"
+	l2 := "  2. Yes, and always allow in this conversation for commands that start with '…'"
+	l3 := "  3. Yes, and always allow for commands that start with '…' (Persist to settings.json)"
+	l4 := "  4. No, cancel"
 	switch highlightLine {
 	case 1:
-		l1 = "❯ 1. Yes, run command"
+		l1 = "> 1. Yes, run command"
 	case 2:
-		l2 = "❯ 2. Yes, and always allow in this conversation"
+		l2 = "> 2. Yes, and always allow in this conversation for commands that start with '…'"
 	case 3:
-		l3 = "❯ 3. No, cancel"
+		l3 = "> 3. Yes, and always allow for commands that start with '…' (Persist to settings.json)"
+	case 4:
+		l4 = "> 4. No, cancel"
 	}
-	return "╭──────────────────────────────────────────╮\n│ Run command                              │\n│ " + cmd + " │\n│ Run this command?                        │\n│ " + l1 + " │\n│ " + l2 + " │\n│ " + l3 + " │\n╰──────────────────────────────────────────╯"
+	return "Command\n────────\nRequesting permission for:\n   " + cmd + "\n\nRun this command?\n" + l1 + "\n" + l2 + "\n" + l3 + "\n" + l4
 }
 
 func postClearHook(srv *Server, agentTok, tool, toolUseID string, toolInput map[string]any) {
@@ -589,13 +592,13 @@ func TestPhoneQuestionMust3ProofOfOutcomeAndPCRace(t *testing.T) {
 		t.Fatalf("deny when PostToolUse fires must return 409 on the PC, got %d: %s", rr2.Code, rr2.Body.String())
 	}
 
-	// Case C: Phone says No, Claude prints "Denied from phone" and no PostToolUse fires -> 200!
+	// Case C: Phone says No, Claude prints "Denied from phone [<id>]" and no PostToolUse fires -> 200!
 	fl.set("blocked", claudePromptScreen("echo phone-denied"))
 	w3 := openWait("echo phone-denied", "tu-pd")
 	qv3 := getTranscript()
 	go func() {
 		<-w3
-		fl.set("idle", "Permission denied: Denied from phone")
+		fl.set("idle", "Permission denied: Denied from phone ["+qv3.ID+"]")
 	}()
 	b3, _ := json.Marshal(map[string]any{"hub_id": srv.hubID(), "option": "deny", "pass": qv3.Pass})
 	req3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/client/questions/"+qv3.ID+"/answer", bytes.NewReader(b3))
@@ -604,7 +607,63 @@ func TestPhoneQuestionMust3ProofOfOutcomeAndPCRace(t *testing.T) {
 	rr3 := httptest.NewRecorder()
 	srv.ServeHTTP(rr3, req3)
 	if rr3.Code != http.StatusOK {
-		t.Fatalf("deny with screen proof and no PostToolUse must return 200, got %d: %s", rr3.Code, rr3.Body.String())
+		t.Fatalf("deny with unique per-question code and no PostToolUse must return 200, got %d: %s", rr3.Code, rr3.Body.String())
+	}
+
+	// Case D (Must 1): Older "Denied from phone [<old_id>]" is STILL on screen while PC allows slow command -> MUST NOT return 200!
+	fl.set("blocked", "Permission denied: Denied from phone ["+qv3.ID+"]\n"+claudePromptScreen("sleep 7; mkdir slow"))
+	w4 := openWait("sleep 7; mkdir slow", "tu-slow-race")
+	qv4 := getTranscript()
+	go func() {
+		<-w4
+		// PC allowed slow command: terminal is working, older deny text is still visible, PostToolUse hasn't fired yet.
+		fl.set("working", "Permission denied: Denied from phone ["+qv3.ID+"]\nRunning sleep 7; mkdir slow...")
+	}()
+	b4, _ := json.Marshal(map[string]any{"hub_id": srv.hubID(), "option": "deny", "pass": qv4.Pass})
+	req4 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/client/questions/"+qv4.ID+"/answer", bytes.NewReader(b4))
+	req4.Header.Set("Authorization", "Bearer "+devTok)
+	req4.Header.Set("Content-Type", "application/json")
+	rr4 := httptest.NewRecorder()
+	srv.ServeHTTP(rr4, req4)
+	if rr4.Code != http.StatusBadGateway || !strings.Contains(rr4.Body.String(), `"unsure"`) {
+		t.Fatalf("stale older deny text on screen must NOT prove denial for qv4 (expected 502 unsure), got %d: %s", rr4.Code, rr4.Body.String())
+	}
+
+	// Case E (Should 2): Phone says No while a second command immediately blocks the terminal -> 200 via unique code!
+	fl.set("blocked", claudePromptScreen("echo first-denied"))
+	w5 := openWait("echo first-denied", "tu-deny-queued")
+	qv5 := getTranscript()
+	go func() {
+		<-w5
+		// Terminal immediately stays "blocked" for a second command, but prints qv5's unique deny code!
+		fl.set("blocked", "Denied from phone ["+qv5.ID+"]\n"+claudePromptScreen("echo second-waiting"))
+	}()
+	b5, _ := json.Marshal(map[string]any{"hub_id": srv.hubID(), "option": "deny", "pass": qv5.Pass})
+	req5 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/client/questions/"+qv5.ID+"/answer", bytes.NewReader(b5))
+	req5.Header.Set("Authorization", "Bearer "+devTok)
+	req5.Header.Set("Content-Type", "application/json")
+	rr5 := httptest.NewRecorder()
+	srv.ServeHTTP(rr5, req5)
+	if rr5.Code != http.StatusOK {
+		t.Fatalf("deny while second command waits must return 200 via unique deny code, got %d: %s", rr5.Code, rr5.Body.String())
+	}
+
+	// Case F (Should 1): Slow command still running (terminal "working", no PostToolUse within confirmTimeout) -> 202 state="sent"!
+	fl.set("blocked", claudePromptScreen("sleep 8"))
+	w6 := openWait("sleep 8", "tu-slow-ok")
+	qv6 := getTranscript()
+	go func() {
+		<-w6
+		fl.set("working", "Running sleep 8...")
+	}()
+	b6, _ := json.Marshal(map[string]any{"hub_id": srv.hubID(), "option": "allow_once", "pass": qv6.Pass})
+	req6 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/client/questions/"+qv6.ID+"/answer", bytes.NewReader(b6))
+	req6.Header.Set("Authorization", "Bearer "+devTok)
+	req6.Header.Set("Content-Type", "application/json")
+	rr6 := httptest.NewRecorder()
+	srv.ServeHTTP(rr6, req6)
+	if rr6.Code != http.StatusAccepted || !strings.Contains(rr6.Body.String(), `"state":"sent"`) {
+		t.Fatalf("slow running command must return 202 state=sent, got %d: %s", rr6.Code, rr6.Body.String())
 	}
 }
 
@@ -916,5 +975,97 @@ func TestClaudePermissionRequestHookNeverAllowsOnHubDownAndIgnoresSuggestions(t 
 	}
 	if strings.Contains(hookOut, "updatedPermissions") || strings.Contains(hookOut, "acceptEdits") {
 		t.Fatalf("hook must NEVER apply permission_suggestions, got: %s", hookOut)
+	}
+}
+
+// Must 3 + Should 1: Hook repeats short waits with the same question_id (no 300s Node fetch cutoff),
+// and PostToolUseFailure counts as proof that the command ran.
+func TestClaudePermissionRequestHookPollsAcrossMultipleWindowsAndPostToolUseFailure(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	hookScript := filepath.Join("..", "..", "plugins", "claude-code", "hooks", "crewbell-hook.mjs")
+
+	srv, _, fl, ag, agentTok, devTok, dev := setupQuestionTestServer(t)
+	_, _ = srv.store.UpdateDeviceCapabilities(context.Background(), dev.ID, append(defaultClientCapabilities, "questions:answer"))
+	fl.set("blocked", claudePromptScreen("ls /missing-folder-test"))
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	hookResCh := make(chan string, 1)
+	go func() {
+		c := exec.Command(nodePath, hookScript, "PermissionRequest")
+		c.Env = append(os.Environ(),
+			"CREWBELL_TOKEN="+agentTok,
+			"CREWBELL_URL="+ts.URL,
+			"CREWBELL_PROC_PID=100",
+			"CREWBELL_POLL_MS=80",
+			"CREWBELL_MAX_WAIT_MS=5000",
+		)
+		c.Stdin = strings.NewReader(`{"tool_name":"Bash","tool_use_id":"tu-poll-1","tool_input":{"command":"ls /missing-folder-test"}}`)
+		b, _ := c.CombinedOutput()
+		hookResCh <- strings.TrimSpace(string(b))
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for len(srv.questions.getOpen(ag.ID)) == 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	firstID := srv.questions.getOpen(ag.ID)[0].ID
+
+	// Wait through 4+ poll cycles (350ms at 80ms/poll) and verify the EXACT SAME question_id stays open!
+	time.Sleep(350 * time.Millisecond)
+	openNow := srv.questions.getOpen(ag.ID)
+	if len(openNow) != 1 || openNow[0].ID != firstID {
+		t.Fatalf("expected same question_id %s across multiple poll cycles, got %+v", firstID, openNow)
+	}
+
+	reqT, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/client/sessions/"+ag.ID+"/transcript", nil)
+	reqT.Header.Set("Authorization", "Bearer "+devTok)
+	respT, err := http.DefaultClient.Do(reqT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tr struct {
+		Question *clientQuestionView `json:"question"`
+	}
+	_ = json.NewDecoder(respT.Body).Decode(&tr)
+	respT.Body.Close()
+	if tr.Question == nil || !tr.Question.Answerable || tr.Question.ID != firstID {
+		t.Fatalf("expected answerable question %s after multiple polls, got %+v", firstID, tr.Question)
+	}
+
+	// Answer allow_once; simulate failed command firing real crewbell-hook.mjs PostToolUseFailure!
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		fl.set("working", "ls: cannot access '/missing-folder-test'")
+		cFail := exec.Command(nodePath, hookScript, "PostToolUseFailure")
+		cFail.Env = append(os.Environ(),
+			"CREWBELL_TOKEN="+agentTok,
+			"CREWBELL_URL="+ts.URL,
+			"CREWBELL_PROC_PID=100",
+		)
+		cFail.Stdin = strings.NewReader(`{"tool_name":"Bash","tool_use_id":"tu-poll-1","tool_input":{"command":"ls /missing-folder-test"}}`)
+		_, _ = cFail.CombinedOutput()
+	}()
+
+	ansBody, _ := json.Marshal(map[string]any{"hub_id": srv.hubID(), "option": "allow_once", "pass": tr.Question.Pass})
+	reqAns, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/client/questions/"+tr.Question.ID+"/answer", bytes.NewReader(ansBody))
+	reqAns.Header.Set("Authorization", "Bearer "+devTok)
+	reqAns.Header.Set("Content-Type", "application/json")
+	respAns, err := http.DefaultClient.Do(reqAns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAns.Body.Close()
+	if respAns.StatusCode != http.StatusOK {
+		t.Fatalf("PostToolUseFailure must confirm allow_once with 200, got %d", respAns.StatusCode)
+	}
+
+	hookOut := <-hookResCh
+	if !strings.Contains(hookOut, `"behavior":"allow"`) {
+		t.Fatalf("expected hook to output allow after multiple polls, got: %s", hookOut)
 	}
 }

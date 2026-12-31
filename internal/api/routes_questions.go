@@ -23,8 +23,9 @@ const (
 )
 
 type questionHookDecision struct {
-	Decision string `json:"decision"`          // "allow" | "deny" | "passthrough"
-	Message  string `json:"message,omitempty"` // optional reason for deny
+	Decision   string `json:"decision"`              // "allow" | "deny" | "passthrough" | "pending"
+	Message    string `json:"message,omitempty"`     // optional reason for deny
+	QuestionID string `json:"question_id,omitempty"` // returned with "pending" so the hook resumes the same question
 }
 
 type terminalQuestion struct {
@@ -58,6 +59,8 @@ type terminalQuestion struct {
 	hookWriteErr  chan error
 	postToolCh    chan struct{}
 	postToolFired bool
+	watchStarted  bool
+	lastPollAt    time.Time
 }
 
 type questionPass struct {
@@ -336,8 +339,8 @@ func (s *Server) newTerminalQuestion(agentID string, launchGen int64, mode, tool
 }
 
 // handleAgentQuestionWait is called by Claude Code's PermissionRequest hook.
-// It registers the question and blocks until either the phone answers, the user
-// answers on the PC (hook cancelled or terminal unblocked), or timeout expires.
+// It supports repeated short waits (e.g. 25s) using the same question_id so Node fetch's
+// 300s default headersTimeout never drops a long-waiting question (up to 1 hour).
 // Timeout or error NEVER returns allow.
 func (s *Server) handleAgentQuestionWait(w http.ResponseWriter, r *http.Request) {
 	l, ok := s.authLaunch(w, r)
@@ -345,37 +348,85 @@ func (s *Server) handleAgentQuestionWait(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body struct {
-		Tool      string          `json:"tool"`
-		ToolUseID string          `json:"tool_use_id"`
-		ToolInput json.RawMessage `json:"tool_input"`
+		QuestionID string          `json:"question_id"`
+		WaitMS     int             `json:"wait_ms"`
+		Tool       string          `json:"tool"`
+		ToolUseID  string          `json:"tool_use_id"`
+		ToolInput  json.RawMessage `json:"tool_input"`
 		// Explicitly ignore permission_suggestions even if sent.
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusOK, questionHookDecision{Decision: "passthrough"})
 		return
 	}
-	q := s.newTerminalQuestion(l.AgentID, l.Generation, "hook", body.Tool, body.ToolInput, body.ToolUseID)
-	s.questions.register(q)
-	s.log.Info("question.open", "id", q.ID, "agent", q.AgentID, "mode", q.Mode, "tool", q.Tool,
-		"allowed", q.ToolAllowed, "redacted", q.HasRedaction)
 
-	// Watch terminal status in background to send push alert once blocked and close if answered on PC.
-	watchCtx, watchCancel := context.WithCancel(context.Background())
-	go s.watchHookQuestion(watchCtx, q)
-
-	defer func() {
-		watchCancel()
+	var q *terminalQuestion
+	if qid := strings.TrimSpace(body.QuestionID); qid != "" {
+		existing := s.questions.getByID(qid)
+		if existing == nil || existing.AgentID != l.AgentID || existing.LaunchGen != l.Generation {
+			writeJSON(w, http.StatusOK, questionHookDecision{Decision: "passthrough"})
+			return
+		}
 		s.questions.mu.Lock()
-		byPhone := q.AnsweredByPhone
+		resolved := existing.Resolved
+		existing.lastPollAt = time.Now()
 		s.questions.mu.Unlock()
-		if !byPhone {
-			if s.questions.markResolved(q, "pc") {
-				s.closeQuestionAlert(q)
+		if resolved {
+			// Drain any pending phone decision that arrived right between polls.
+			select {
+			case dec := <-existing.answerCh:
+				if dec.Decision != "allow" && dec.Decision != "deny" {
+					dec = questionHookDecision{Decision: "passthrough"}
+				}
+				dec.QuestionID = existing.ID
+				raw, _ := json.Marshal(dec)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, wErr := w.Write(raw)
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case existing.hookWriteErr <- wErr:
+				default:
+				}
+				return
+			default:
+				writeJSON(w, http.StatusOK, questionHookDecision{Decision: "passthrough"})
+				return
 			}
 		}
-	}()
+		q = existing
+	} else {
+		q = s.newTerminalQuestion(l.AgentID, l.Generation, "hook", body.Tool, body.ToolInput, body.ToolUseID)
+		q.lastPollAt = time.Now()
+		s.questions.register(q)
+		s.log.Info("question.open", "id", q.ID, "agent", q.AgentID, "mode", q.Mode, "tool", q.Tool,
+			"allowed", q.ToolAllowed, "redacted", q.HasRedaction)
+	}
 
-	timer := time.NewTimer(s.questions.hookWaitTimeout)
+	// Start a single background watcher per question (runs for the full question lifetime across polls).
+	s.questions.mu.Lock()
+	startWatch := !q.watchStarted
+	if startWatch {
+		q.watchStarted = true
+	}
+	s.questions.mu.Unlock()
+	if startWatch {
+		go s.watchHookQuestion(q)
+	}
+
+	waitDur := 25 * time.Second
+	if body.WaitMS > 0 {
+		waitDur = time.Duration(body.WaitMS) * time.Millisecond
+		if waitDur > 30*time.Second {
+			waitDur = 30 * time.Second
+		}
+	} else if s.questions.hookWaitTimeout < waitDur {
+		waitDur = s.questions.hookWaitTimeout
+	}
+
+	timer := time.NewTimer(waitDur)
 	defer timer.Stop()
 
 	select {
@@ -390,6 +441,7 @@ func (s *Server) handleAgentQuestionWait(w http.ResponseWriter, r *http.Request)
 		if dec.Decision != "allow" && dec.Decision != "deny" {
 			dec = questionHookDecision{Decision: "passthrough"}
 		}
+		dec.QuestionID = q.ID
 		raw, _ := json.Marshal(dec)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -416,49 +468,51 @@ func (s *Server) handleAgentQuestionWait(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	case <-timer.C:
-		if s.questions.markResolved(q, "timeout") {
-			s.closeQuestionAlert(q)
+		// If total age exceeded hookWaitTimeout, expire cleanly; otherwise tell the hook to resume the same question_id.
+		if time.Since(q.CreatedAt) >= s.questions.hookWaitTimeout {
+			if s.questions.markResolved(q, "timeout") {
+				s.closeQuestionAlert(q)
+			}
+			writeJSON(w, http.StatusOK, questionHookDecision{Decision: "passthrough", QuestionID: q.ID})
+			return
 		}
-		writeJSON(w, http.StatusOK, questionHookDecision{Decision: "passthrough"})
+		writeJSON(w, http.StatusOK, questionHookDecision{Decision: "pending", QuestionID: q.ID})
 	}
 }
 
-func (s *Server) watchHookQuestion(ctx context.Context, q *terminalQuestion) {
-	select {
-	case <-ctx.Done():
-		return
-	case <-time.After(250 * time.Millisecond):
-	}
+func (s *Server) watchHookQuestion(q *terminalQuestion) {
+	time.Sleep(250 * time.Millisecond)
 	ctrl, hasCtrl := s.launcher.(launcher.Controller)
 	ticker := time.NewTicker(1200 * time.Millisecond)
 	defer ticker.Stop()
 
-	check := func() bool {
+	for {
 		s.questions.mu.Lock()
 		resolved := q.Resolved
 		seenBlocked := q.SeenBlocked
 		byPhone := q.AnsweredByPhone
 		ref := q.TerminalRef
+		lastPoll := q.lastPollAt
+		created := q.CreatedAt
 		s.questions.mu.Unlock()
 		if resolved {
-			return false
+			return
+		}
+		if time.Since(created) >= s.questions.hookWaitTimeout || (!lastPoll.IsZero() && time.Since(lastPoll) > 45*time.Second) {
+			if !byPhone {
+				if s.questions.markResolved(q, "timeout") {
+					s.closeQuestionAlert(q)
+				}
+			}
+			return
 		}
 		if hasCtrl && ref != "" {
-			iCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			iCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 			info, err := ctrl.Inspect(iCtx, ref)
 			cancel()
 			if err == nil {
 				if strings.EqualFold(info.Status, "blocked") {
-					s.questions.mu.Lock()
-					q.SeenBlocked = true
-					shouldAlert := !q.AlertSent && !q.Resolved
-					if shouldAlert {
-						q.AlertSent = true
-					}
-					s.questions.mu.Unlock()
-					if shouldAlert {
-						s.dispatchQuestionPush(q, false)
-					}
+					s.ensureQuestionAlert(q)
 				} else if seenBlocked && !byPhone {
 					if s.questions.markResolved(q, "pc") {
 						s.closeQuestionAlert(q)
@@ -467,25 +521,11 @@ func (s *Server) watchHookQuestion(ctx context.Context, q *terminalQuestion) {
 						default:
 						}
 					}
-					return false
+					return
 				}
 			}
 		}
-		return true
-	}
-
-	if !check() {
-		return
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if !check() {
-				return
-			}
-		}
+		<-ticker.C
 	}
 }
 
@@ -532,25 +572,10 @@ func (s *Server) watchObservedQuestion(q *terminalQuestion) {
 		}
 		iCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		info, err := ctrl.Inspect(iCtx, q.TerminalRef)
-		var screen string
-		if err == nil && strings.EqualFold(info.Status, "blocked") {
-			screen, _ = ctrl.Read(iCtx, q.TerminalRef)
-		}
 		cancel()
 		if err == nil && strings.EqualFold(info.Status, "blocked") {
-			box, ok, _ := parseAntigravityQuestionBox(screen)
-			if ok && !box.Truncated && exactCommandEqual(box.Command, q.RawText) {
-				s.questions.mu.Lock()
-				q.SeenBlocked = true
-				shouldAlert := !q.AlertSent && !q.Resolved
-				if shouldAlert {
-					q.AlertSent = true
-				}
-				s.questions.mu.Unlock()
-				if shouldAlert {
-					s.dispatchQuestionPush(q, false)
-				}
-			}
+			// Always send the alert when stopped at a question, even without a command match or for non-run_command tools.
+			s.ensureQuestionAlert(q)
 		} else if seenBlocked && !byPhone {
 			if s.questions.markResolved(q, "pc") {
 				s.closeQuestionAlert(q)
@@ -637,6 +662,22 @@ func postToolMatchesQuestion(q *terminalQuestion, postID, postTool, postCmd stri
 	}
 	// If neither has command text and tool_use_id wasn't matched, don't guess.
 	return q.ToolUseID == "" && postID == "" && q.RawText == "" && postCmd == ""
+}
+
+func (s *Server) ensureQuestionAlert(q *terminalQuestion) {
+	if q == nil {
+		return
+	}
+	s.questions.mu.Lock()
+	q.SeenBlocked = true
+	shouldAlert := !q.AlertSent && !q.Resolved
+	if shouldAlert {
+		q.AlertSent = true
+	}
+	s.questions.mu.Unlock()
+	if shouldAlert {
+		s.dispatchQuestionPush(q, false)
+	}
 }
 
 func (s *Server) closeQuestionAlert(q *terminalQuestion) {
@@ -729,6 +770,9 @@ func (s *Server) buildClaudeQuestionView(hookQs []*terminalQuestion, deviceID st
 		return s.unanswerableView(q, "Terminal is not waiting at a question; answer this in the terminal.")
 	}
 
+	// Always send the alert whenever Claude is stopped at a question (even for non-Bash tools).
+	s.ensureQuestionAlert(active[len(active)-1])
+
 	box, boxOK, boxReason := parseClaudePermissionBox(rawScreen)
 	if !boxOK {
 		return s.unanswerableView(active[len(active)-1], boxReason)
@@ -780,6 +824,8 @@ func (s *Server) buildAntigravityQuestionView(keysQs []*terminalQuestion, device
 	}
 
 	latest := keysQs[len(keysQs)-1]
+	// Always send the alert whenever Antigravity is stopped at a question (also without a match and for other tools).
+	s.ensureQuestionAlert(latest)
 	unknownView := func(reason string) *clientQuestionView {
 		// Never show a possibly-wrong command when we cannot identify the exact command in the box.
 		return &clientQuestionView{
@@ -1088,7 +1134,8 @@ func (s *Server) handleClientQuestionAnswer(w http.ResponseWriter, r *http.Reque
 	s.questions.mu.Unlock()
 
 	// Deliver the answer strictly through Claude's PermissionRequest hook (never terminal keys).
-	hookDec := questionHookDecision{Decision: "deny", Message: "Denied from phone"}
+	// Include the unique per-question ID in the deny message so only THIS refusal can prove denial.
+	hookDec := questionHookDecision{Decision: "deny", Message: fmt.Sprintf("Denied from phone [%s]", q.ID)}
 	if opt == "allow_once" {
 		hookDec = questionHookDecision{Decision: "allow"}
 	}
@@ -1127,9 +1174,13 @@ func (s *Server) handleClientQuestionAnswer(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Proof of outcome: 200 ONLY with proof; otherwise 409 answered (if PC won) or 502 unsure.
-	outcome, pcWon := s.confirmQuestionOutcome(q, opt, ctrl)
-	if pcWon {
+	// Proof of outcome:
+	//   - 200: confirmed (PostToolUse / PostToolUseFailure for allow; unique deny code + no PostToolUse for deny)
+	//   - 202 state="sent": allow_once sent cleanly and terminal is actively "working" (slow command still running)
+	//   - 409 state="answered": PC's answer won
+	//   - 502 state="unsure": no proof
+	result := s.confirmQuestionOutcome(q, opt, ctrl)
+	if result == "pc_won" {
 		s.questions.markResolved(q, "pc")
 		s.closeQuestionAlert(q)
 		s.log.Info("question.answer", "id", q.ID, "device", deviceID, "device_name", dev.Name, "agent", q.AgentID,
@@ -1145,7 +1196,19 @@ func (s *Server) handleClientQuestionAnswer(w http.ResponseWriter, r *http.Reque
 	s.questions.markResolved(q, "phone")
 	s.closeQuestionAlert(q)
 
-	if !outcome {
+	if result == "sent" {
+		s.log.Info("question.answer", "id", q.ID, "device", deviceID, "device_name", dev.Name, "agent", q.AgentID,
+			"tool", q.Tool, "option", opt, "result", "sent", "command", truncateRunes(q.RedactedText, 200))
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"ok":     true,
+			"state":  "sent",
+			"id":     q.ID,
+			"option": opt,
+		})
+		return
+	}
+
+	if result != "ok" {
 		s.log.Warn("question.answer", "id", q.ID, "device", deviceID, "device_name", dev.Name, "agent", q.AgentID,
 			"tool", q.Tool, "option", opt, "result", "unsure", "command", truncateRunes(q.RedactedText, 200))
 		writeJSON(w, http.StatusBadGateway, map[string]any{
@@ -1165,29 +1228,36 @@ func (s *Server) handleClientQuestionAnswer(w http.ResponseWriter, r *http.Reque
 }
 
 // confirmQuestionOutcome waits for concrete proof of the chosen outcome:
-//   - allow_once: requires PostToolUse for this exact call (proving the command actually ran).
-//   - deny: requires terminal unblocked, NO PostToolUse (if PostToolUse fires, PC allowed it -> pcWon=true),
-//     AND screen confirmation of denial/cancellation.
-//
-// Without proof, returns (false, false) so the caller replies 502 unsure.
-func (s *Server) confirmQuestionOutcome(q *terminalQuestion, opt string, ctrl launcher.Controller) (confirmed bool, pcWon bool) {
+//   - allow_once: "ok" once PostToolUse / PostToolUseFailure arrives for this call;
+//     if timeout elapses while terminal is actively "working", returns "sent";
+//     otherwise returns "unsure".
+//   - deny: "ok" once the unique per-question deny code ("Denied from phone [<q.ID>]")
+//     appears on screen and no PostToolUse fires (works even when a second command immediately blocks);
+//     if PostToolUse fires, returns "pc_won"; otherwise returns "unsure".
+func (s *Server) confirmQuestionOutcome(q *terminalQuestion, opt string, ctrl launcher.Controller) string {
 	deadline := time.Now().Add(s.questions.confirmTimeout)
 
 	if opt == "allow_once" {
-		// Check if PostToolUse already arrived.
 		s.questions.mu.Lock()
 		fired := q.postToolFired
 		s.questions.mu.Unlock()
 		if fired {
-			return true, false
+			return "ok"
 		}
 		timer := time.NewTimer(s.questions.confirmTimeout)
 		defer timer.Stop()
 		select {
 		case <-q.postToolCh:
-			return true, false
+			return "ok"
 		case <-timer.C:
-			return false, false
+			// Slow command still running? Check if terminal is actively "working".
+			cCtx, cCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			cInfo, cErr := ctrl.Inspect(cCtx, q.TerminalRef)
+			cCancel()
+			if cErr == nil && strings.EqualFold(cInfo.Status, "working") {
+				return "sent"
+			}
+			return "unsure"
 		}
 	}
 
@@ -1198,60 +1268,42 @@ func (s *Server) confirmQuestionOutcome(q *terminalQuestion, opt string, ctrl la
 		s.questions.mu.Unlock()
 		if fired {
 			// Command ran despite our deny -> PC's Yes won!
-			return false, true
+			return "pc_won"
 		}
 
 		cCtx, cCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		cInfo, cErr := ctrl.Inspect(cCtx, q.TerminalRef)
-		var screen string
-		if cErr == nil && !strings.EqualFold(cInfo.Status, "blocked") {
-			screen, _ = ctrl.Read(cCtx, q.TerminalRef)
-		}
+		screen, rErr := ctrl.Read(cCtx, q.TerminalRef)
 		cCancel()
 
-		if cErr == nil && !strings.EqualFold(cInfo.Status, "blocked") {
-			// Give PostToolUse a short grace window to catch a race where PC allowed it.
+		if rErr == nil && screenProvesDenial(q, screen) {
+			// Unique per-question deny code appeared on screen; give PostToolUse a brief grace window.
 			if s.questions.denyGraceWindow > 0 {
 				select {
 				case <-q.postToolCh:
-					return false, true
+					return "pc_won"
 				case <-time.After(s.questions.denyGraceWindow):
 				}
 			}
-			// Re-read screen after grace window if needed and verify denial proof.
-			rCtx, rCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-			if freshScreen, rErr := ctrl.Read(rCtx, q.TerminalRef); rErr == nil && freshScreen != "" {
-				screen = freshScreen
-			}
-			rCancel()
 			s.questions.mu.Lock()
 			fired = q.postToolFired
 			s.questions.mu.Unlock()
 			if fired {
-				return false, true
+				return "pc_won"
 			}
-			if screenProvesDenial(q.Mode, screen) {
-				return true, false
-			}
-			return false, false
+			return "ok"
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	return false, false
+	return "unsure"
 }
 
-func screenProvesDenial(mode, rawScreen string) bool {
-	tail := strings.ToLower(lastLines(stripANSI(rawScreen), 45))
-	if mode == "hook" {
-		// Claude Code prints the hook's deny message ("Denied from phone") when the hook's deny wins.
-		return strings.Contains(tail, "denied from phone")
+func screenProvesDenial(q *terminalQuestion, rawScreen string) bool {
+	if q == nil || q.ID == "" {
+		return false
 	}
-	// Antigravity: verify explicit cancellation/denial message on screen.
-	return strings.Contains(tail, "cancelled") ||
-		strings.Contains(tail, "canceled") ||
-		strings.Contains(tail, "denied") ||
-		strings.Contains(tail, "rejected") ||
-		strings.Contains(tail, "declined")
+	tail := collapseSpacesPreserveCase(lastLines(stripANSI(rawScreen), 60))
+	// Must contain BOTH "Denied from phone" AND this exact question's unique ID.
+	return strings.Contains(tail, fmt.Sprintf("Denied from phone [%s]", q.ID))
 }
 
 func formatResolvedWhere(where string) string {
@@ -1508,7 +1560,10 @@ func parseAntigravityQuestionBox(rawScreen string) (antigravityQuestionBox, bool
 			continue
 		}
 		low := strings.ToLower(ln)
-		if low == "run command" || low == "run_command" || strings.HasPrefix(low, "permission required") || strings.HasPrefix(low, "tool:") {
+		if low == "command" || low == "run command" || low == "run_command" ||
+			strings.HasPrefix(low, "requesting permission") ||
+			strings.HasPrefix(low, "permission required") ||
+			strings.HasPrefix(low, "tool:") {
 			break
 		}
 		cmdLines = append(cmdLines, ln)

@@ -220,36 +220,61 @@ async function main() {
 
   if (event === 'PermissionRequest') {
     // Explicitly ignore input.permission_suggestions (they can include auto-accept-edits switches).
-    const payload = {
-      tool: typeof input.tool_name === 'string' ? input.tool_name : '',
-      tool_input: input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {},
-      tool_use_id: typeof input.tool_use_id === 'string' ? input.tool_use_id : '',
-    };
-    const res = await post('/v1/agents/questions/wait', payload, 3570000);
-    if (res.ok && res.data && res.data.decision === 'allow') {
-      process.stdout.write(JSON.stringify({
-        hookSpecificOutput: {
-          hookEventName: 'PermissionRequest',
-          decision: { behavior: 'allow' },
-        },
-      }) + '\n');
+    // Repeat short waits (25s each) with the same question_id for up to 59 minutes so Node fetch's
+    // 300s default headersTimeout never cuts off a waiting question.
+    const pollMs = Math.max(50, Math.min(30000, Number(process.env.CREWBELL_POLL_MS) || 25000));
+    const maxTotalMs = Math.max(pollMs, Number(process.env.CREWBELL_MAX_WAIT_MS) || 3540000);
+    const deadline = Date.now() + maxTotalMs;
+    let questionID = '';
+    while (Date.now() < deadline) {
+      const remaining = Math.max(50, deadline - Date.now());
+      const waitMs = Math.min(pollMs, remaining);
+      const payload = {
+        question_id: questionID,
+        wait_ms: waitMs,
+        tool: typeof input.tool_name === 'string' ? input.tool_name : '',
+        tool_input: input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {},
+        tool_use_id: typeof input.tool_use_id === 'string' ? input.tool_use_id : '',
+      };
+      const res = await post('/v1/agents/questions/wait', payload, waitMs + 5000);
+      if (!res.ok || !res.data) {
+        // Any hub error or disconnect leaves the PC's own prompt untouched (never allows).
+        process.stdout.write('{}\n');
+        return;
+      }
+      if (res.data.question_id && !questionID) {
+        questionID = String(res.data.question_id);
+      }
+      if (res.data.decision === 'pending') {
+        continue;
+      }
+      if (res.data.decision === 'allow') {
+        process.stdout.write(JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'PermissionRequest',
+            decision: { behavior: 'allow' },
+          },
+        }) + '\n');
+        return;
+      }
+      if (res.data.decision === 'deny') {
+        process.stdout.write(JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'PermissionRequest',
+            decision: { behavior: 'deny', message: res.data.message || 'Denied from phone' },
+          },
+        }) + '\n');
+        return;
+      }
+      // passthrough or unknown decision: never allows.
+      process.stdout.write('{}\n');
       return;
     }
-    if (res.ok && res.data && res.data.decision === 'deny') {
-      process.stdout.write(JSON.stringify({
-        hookSpecificOutput: {
-          hookEventName: 'PermissionRequest',
-          decision: { behavior: 'deny', message: res.data.message || 'Denied from phone' },
-        },
-      }) + '\n');
-      return;
-    }
-    // Any timeout, hub error, or passthrough leaves the PC's own prompt untouched (never allows).
     process.stdout.write('{}\n');
     return;
   }
 
-  if (event === 'PostToolUse') {
+  if (event === 'PostToolUse' || event === 'PostToolUseFailure') {
     const payload = {
       tool: typeof input.tool_name === 'string' ? input.tool_name : '',
       tool_input: input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {},
