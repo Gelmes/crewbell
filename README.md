@@ -41,6 +41,7 @@ To pair a phone, open the **Devices** tab in the Web UI and click **Pair a phone
 
 ## Documentation
 
+- [Moving a computer from peerlink](docs/MOVE-FROM-PEERLINK.md)
 - [System Design](docs/SYSTEM-DESIGN.md)
 - [UI & Brand Design](docs/UI-DESIGN.md)
 - [Comparable Tools Review](docs/COMPARISON.md)
