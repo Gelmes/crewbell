@@ -331,7 +331,7 @@ ALTER TABLE schedules ADD COLUMN max_late_minutes INTEGER NOT NULL DEFAULT 0;
 `
 
 // CurrentSchemaVersion is the highest SQLite schema version this build understands.
-const CurrentSchemaVersion = 15
+const CurrentSchemaVersion = 16
 
 // MinReaderConfigKey stores the oldest schema version permitted to open this database.
 // Additive migrations leave it unchanged; breaking migrations raise it in their transaction.
@@ -360,4 +360,8 @@ CREATE TABLE IF NOT EXISTS rule_history (
 	changed_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rule_history_rule ON rule_history(rule_id, changed_at DESC);
+`
+
+const schemaV16 = `
+ALTER TABLE devices ADD COLUMN push_expired_at INTEGER NOT NULL DEFAULT 0;
 `

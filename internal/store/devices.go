@@ -18,6 +18,7 @@ type Device struct {
 	Capabilities       []string `json:"capabilities"`
 	PushSubJSON        string   `json:"-"`
 	HasPushSub         bool     `json:"has_push_sub"`
+	PushExpiredAt      int64    `json:"push_expired_at,omitempty"`
 	DriveUnlockedUntil int64    `json:"drive_unlocked_until,omitempty"`
 	CreatedAt          int64    `json:"created_at"`
 	LastSeenAt         int64    `json:"last_seen_at,omitempty"`
@@ -65,7 +66,7 @@ func (s *Store) CreateDevice(ctx context.Context, d Device) (Device, error) {
 func scanDevice(r rowScanner) (Device, error) {
 	var d Device
 	var capsRaw string
-	err := r.Scan(&d.ID, &d.Name, &d.PublicKey, &d.TokenHash, &capsRaw, &d.PushSubJSON, &d.DriveUnlockedUntil, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt)
+	err := r.Scan(&d.ID, &d.Name, &d.PublicKey, &d.TokenHash, &capsRaw, &d.PushSubJSON, &d.PushExpiredAt, &d.DriveUnlockedUntil, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt)
 	if err != nil {
 		return Device{}, err
 	}
@@ -77,7 +78,7 @@ func scanDevice(r rowScanner) (Device, error) {
 	return d, nil
 }
 
-const deviceSelectCols = `id, name, public_key, token_hash, capabilities_json, push_sub_json, drive_unlocked_until, created_at, last_seen_at, revoked_at`
+const deviceSelectCols = `id, name, public_key, token_hash, capabilities_json, push_sub_json, push_expired_at, drive_unlocked_until, created_at, last_seen_at, revoked_at`
 
 func (s *Store) GetDevice(id string) (Device, error) {
 	d, err := scanDevice(s.db.QueryRow(`SELECT `+deviceSelectCols+` FROM devices WHERE id = ?`, id))
@@ -165,7 +166,29 @@ func (s *Store) UpdateDeviceDriveUnlock(ctx context.Context, id string, untilUni
 
 func (s *Store) UpdateDevicePushSub(ctx context.Context, id, pushSubJSON string) error {
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.Exec(`UPDATE devices SET push_sub_json = ?, last_seen_at = ? WHERE id = ? AND revoked_at = 0`, pushSubJSON, time.Now().Unix(), id)
+		var (
+			res sql.Result
+			err error
+		)
+		if strings.TrimSpace(pushSubJSON) != "" {
+			res, err = tx.Exec(`UPDATE devices SET push_sub_json = ?, push_expired_at = 0, last_seen_at = ? WHERE id = ? AND revoked_at = 0`, pushSubJSON, time.Now().Unix(), id)
+		} else {
+			res, err = tx.Exec(`UPDATE devices SET push_sub_json = ?, last_seen_at = ? WHERE id = ? AND revoked_at = 0`, pushSubJSON, time.Now().Unix(), id)
+		}
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+func (s *Store) MarkDevicePushExpired(ctx context.Context, id string) error {
+	now := time.Now().Unix()
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE devices SET push_sub_json = '', push_expired_at = ? WHERE id = ? AND revoked_at = 0`, now, id)
 		if err != nil {
 			return err
 		}

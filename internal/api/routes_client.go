@@ -457,6 +457,7 @@ func (s *Server) handleClientMe(w http.ResponseWriter, r *http.Request) {
 		"is_owner":             isOwner,
 		"capabilities":         dev.Capabilities,
 		"has_push_sub":         dev.HasPushSub,
+		"push_expired_at":      dev.PushExpiredAt,
 		"drive_unlocked":       isOwner || (dev.DriveUnlockedUntil > now),
 		"drive_unlocked_until": dev.DriveUnlockedUntil,
 		"hub_id":               s.hubID(),
@@ -1007,6 +1008,7 @@ func (s *Server) handleClientPushSubscribe(w http.ResponseWriter, r *http.Reques
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.resolvePushExpiredInboxCard(r.Context(), dev.ID)
 	}
 	s.log.Info("device.push_subscribe", "device", dev.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "device_id": dev.ID})

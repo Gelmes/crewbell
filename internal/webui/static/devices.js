@@ -231,12 +231,20 @@
       const capsList = Array.isArray(d.capabilities) ? d.capabilities : [];
       const canAnswerQuestions = capsList.includes('questions:answer');
       const caps = capsList.map((c) => `<span class="chip neutral">${esc(c)}</span>`).join('');
+      const pushChip = isRevoked
+        ? ''
+        : d.has_push_sub
+          ? '<span class="chip online">Alerts: On</span>'
+          : d.push_expired_at
+            ? `<span class="chip failed" title="Alert registration expired on ${esc(formatTimestamp(d.push_expired_at))}. Open the phone app to re-enable alerts.">Alerts expired</span>`
+            : '<span class="chip neutral">Alerts: Off</span>';
       return `<div class="card${isRevoked ? ' fyi' : ''}">
         <div class="card-top">
           <div class="meta">
             <strong>${esc(d.name || 'Unnamed device')}</strong>
             <span class="id-tag">${esc(d.id)}</span>
             <span class="chip ${isRevoked ? 'failed' : perm.cls}">${isRevoked ? 'Revoked' : esc(perm.label)}</span>
+            ${pushChip}
           </div>
           ${isRevoked ? '' : `<div class="meta">
             <button class="btn ${canAnswerQuestions ? 'primary' : ''}" data-qanswer="${esc(d.id)}" data-qenable="${canAnswerQuestions ? '0' : '1'}" data-devname="${esc(d.name || d.id)}">${canAnswerQuestions ? 'Phone answers: ON' : 'Allow phone answers'}</button>

@@ -65,6 +65,7 @@ type Server struct {
 	pairMu                    sync.Mutex
 	pairCodes                 map[string]pairCodeEntry
 	pushMu                    sync.Mutex
+	pushExpiredMu             sync.Mutex
 	pushSender                *webpush.Sender
 	webauthnMu                sync.Mutex
 	waChallenges              map[string]webAuthnChallengeEntry

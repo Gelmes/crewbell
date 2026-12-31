@@ -405,6 +405,10 @@ func (s *Server) dispatchInboxPush(it store.InboxItem) {
 			continue
 		}
 		devID := dev.ID
+		devName := strings.TrimSpace(dev.Name)
+		if devName == "" {
+			devName = devID
+		}
 		go func(sub webpush.Subscription) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -415,12 +419,63 @@ func (s *Server) dispatchInboxPush(it store.InboxItem) {
 			}
 			if res.Gone {
 				pruneCtx, pruneCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = s.store.UpdateDevicePushSub(pruneCtx, devID, "")
+				_ = s.store.MarkDevicePushExpired(pruneCtx, devID)
+				s.ensurePushExpiredInboxCard(pruneCtx, devID, devName)
 				pruneCancel()
 				s.log.Warn("push.pruned", "device", devID, "item", it.ID, "status", res.StatusCode)
 				return
 			}
 			s.log.Warn("push.failed", "device", devID, "item", it.ID, "status", res.StatusCode, "error", err.Error())
 		}(sub)
+	}
+}
+
+func pushExpiredRefID(devID string) string {
+	return "push_expired:" + devID
+}
+
+// ensurePushExpiredInboxCard posts at most one open Inbox card alerting the owner
+// that a paired phone's push subscription expired (410 Gone) and was pruned.
+func (s *Server) ensurePushExpiredInboxCard(ctx context.Context, devID, devName string) {
+	if s.store == nil || strings.TrimSpace(devID) == "" {
+		return
+	}
+	ref := pushExpiredRefID(devID)
+	s.pushExpiredMu.Lock()
+	defer s.pushExpiredMu.Unlock()
+	openItems, err := s.store.ListInbox("open")
+	if err == nil {
+		for _, item := range openItems {
+			if item.RefID == ref {
+				return
+			}
+		}
+	}
+	_, _ = s.store.CreateInboxItem(ctx, store.InboxItem{
+		Kind:    "fyi",
+		AgentID: devID,
+		Space:   "system",
+		RefID:   ref,
+		Title:   fmt.Sprintf("Phone alerts expired for %s (%s)", devName, devID),
+		Body:    fmt.Sprintf("Push notifications for %s stopped working because its alert registration expired. Open the phone app to re-enable alerts, or check Crewbell › Devices.", devName),
+		Options: []string{"Dismiss"},
+	})
+}
+
+// resolvePushExpiredInboxCard closes any open push-expired Inbox card for devID
+// once the phone registers a fresh push subscription.
+func (s *Server) resolvePushExpiredInboxCard(ctx context.Context, devID string) {
+	if s.store == nil || strings.TrimSpace(devID) == "" {
+		return
+	}
+	ref := pushExpiredRefID(devID)
+	openItems, err := s.store.ListInbox("open")
+	if err != nil {
+		return
+	}
+	for _, item := range openItems {
+		if item.RefID == ref {
+			_, _ = s.store.ResolveInboxItem(ctx, item.ID, "re-subscribed")
+		}
 	}
 }
