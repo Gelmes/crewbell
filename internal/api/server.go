@@ -38,6 +38,7 @@ type Server struct {
 	launcher                  launcher.Backend
 	baseURL                   string
 	homeDir                   string
+	hubIDVal                  string
 	termMu                    sync.Mutex
 	terminals                 map[string]string // agent_id -> terminal_ref
 	stoppingAgents            map[string]bool   // agent_id -> true while SleepAgent is stopping its terminal
@@ -188,7 +189,28 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 	s.routesAvatars()
 	s.routesFiles()
 	s.reconcileStaleSchedulesOnStartup()
+	s.hubIDVal = s.ensureHubID(context.Background())
 	return s
+}
+
+func (s *Server) ensureHubID(ctx context.Context) string {
+	if s.store == nil {
+		return randomHex(16)
+	}
+	if existing := strings.TrimSpace(s.store.GetConfig("hub_id", "")); len(existing) >= 16 {
+		return existing
+	}
+	id := randomHex(16) // 32 random hex chars, never derived from hostname or address
+	_ = s.store.SetConfig(ctx, "hub_id", id)
+	return id
+}
+
+func (s *Server) hubID() string {
+	if s.hubIDVal != "" {
+		return s.hubIDVal
+	}
+	s.hubIDVal = s.ensureHubID(context.Background())
+	return s.hubIDVal
 }
 
 func (s *Server) HubKey() string        { return s.auth.HubKey() }

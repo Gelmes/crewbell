@@ -419,6 +419,7 @@ func (s *Server) handleClientRegister(w http.ResponseWriter, r *http.Request) {
 		"name":         dev.Name,
 		"token":        tok,
 		"capabilities": dev.Capabilities,
+		"hub_id":       s.hubID(),
 		"hub_version":  version.Version,
 	})
 }
@@ -458,6 +459,7 @@ func (s *Server) handleClientMe(w http.ResponseWriter, r *http.Request) {
 		"has_push_sub":         dev.HasPushSub,
 		"drive_unlocked":       isOwner || (dev.DriveUnlockedUntil > now),
 		"drive_unlocked_until": dev.DriveUnlockedUntil,
+		"hub_id":               s.hubID(),
 		"hub_version":          version.Version,
 		"protocol":             version.ProtocolVersion,
 	})

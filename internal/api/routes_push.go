@@ -291,24 +291,28 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max-1]) + "…"
 }
 
-// dispatchInboxPush sends Web Push alerts (on open) or close events (on resolve/dismiss)
-// to every active device with inbox:read and a stored push subscription.
-func (s *Server) dispatchInboxPush(it store.InboxItem) {
-	if s.store == nil {
-		return
+func pushTopicForItem(hubID, itemID string) string {
+	prefix := strings.TrimSpace(hubID)
+	if len(prefix) > 12 {
+		prefix = prefix[:12]
 	}
-	key, ok := s.loadActiveVAPIDKey()
-	if !ok {
-		return
+	topic := itemID
+	if prefix != "" {
+		topic = prefix + "-" + itemID
 	}
-	var payload map[string]any
-	var opts webpush.SendOptions
-	var eventKind string
+	if len(topic) > 32 {
+		topic = topic[:32]
+	}
+	return topic
+}
 
+func (s *Server) buildInboxPushPayload(it store.InboxItem) (payload map[string]any, opts webpush.SendOptions, eventKind string, ok bool) {
+	hid := s.hubID()
+	topic := pushTopicForItem(hid, it.ID)
 	switch it.Status {
 	case "open":
 		if !isAlertableInboxKind(it.Kind) {
-			return
+			return nil, webpush.SendOptions{}, "", false
 		}
 		eventKind = it.Kind
 		agentLabel := it.AgentID
@@ -327,6 +331,7 @@ func (s *Server) dispatchInboxPush(it store.InboxItem) {
 			pushBody = strings.TrimSpace(pushBody[:idx])
 		}
 		payload = map[string]any{
+			"hub":   hid,
 			"kind":  it.Kind,
 			"id":    it.ID,
 			"title": truncateRunes(it.Title, 140),
@@ -347,18 +352,34 @@ func (s *Server) dispatchInboxPush(it store.InboxItem) {
 		if it.Kind == "permission" || it.Kind == "question" || it.Kind == "spawn" {
 			payload["prompt"] = true
 		}
-		opts = webpush.SendOptions{TTL: 86400, Urgency: "high", Topic: it.ID}
+		return payload, webpush.SendOptions{TTL: 86400, Urgency: "high", Topic: topic}, eventKind, true
 	case "resolved", "dismissed":
 		if !isAlertableInboxKind(it.Kind) {
-			return
+			return nil, webpush.SendOptions{}, "", false
 		}
-		eventKind = "close"
 		payload = map[string]any{
+			"hub":  hid,
 			"kind": "close",
 			"tag":  it.ID,
 		}
-		opts = webpush.SendOptions{TTL: 300, Urgency: "normal", Topic: it.ID}
+		return payload, webpush.SendOptions{TTL: 300, Urgency: "normal", Topic: topic}, "close", true
 	default:
+		return nil, webpush.SendOptions{}, "", false
+	}
+}
+
+// dispatchInboxPush sends Web Push alerts (on open) or close events (on resolve/dismiss)
+// to every active device with inbox:read and a stored push subscription.
+func (s *Server) dispatchInboxPush(it store.InboxItem) {
+	if s.store == nil {
+		return
+	}
+	key, ok := s.loadActiveVAPIDKey()
+	if !ok {
+		return
+	}
+	payload, opts, eventKind, ok := s.buildInboxPushPayload(it)
+	if !ok {
 		return
 	}
 
