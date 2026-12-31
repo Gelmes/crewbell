@@ -5,7 +5,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/crewbell-hook.mjs\" SessionStart",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/crewbell-hook.mjs\" SessionStartContext",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/crewbell-hook.mjs\" SessionStartMessages",
             "timeout": 10
           }
         ]

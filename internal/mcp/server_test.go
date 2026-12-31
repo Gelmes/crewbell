@@ -176,3 +176,51 @@ func TestMCPSendMessageResolvesLiveOverHeldAndRejectsAmbiguous(t *testing.T) {
 		t.Fatalf("ambiguous send should not deliver to either agent (got %d, %d)", len(due1), len(due2))
 	}
 }
+
+func TestRuleToolListScopedToAgentSpacePlusGlobal(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	agProj, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "ProjAgent", Space: "projects"})
+	agNoSpace, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "GlobalOnlyAgent", Space: ""})
+
+	rGlobalBlank, _ := st.CreateRule(ctx, store.Rule{Space: "", Text: "Global blank rule", Status: "active"})
+	rGlobalStar, _ := st.CreateRule(ctx, store.Rule{Space: "*", Text: "Global star rule", Status: "active"})
+	rProj, _ := st.CreateRule(ctx, store.Rule{Space: "projects", Text: "Projects space rule", Status: "active"})
+	rOther, _ := st.CreateRule(ctx, store.Rule{Space: "finance", Text: "Finance private rule", Status: "active"})
+	rPaused, _ := st.CreateRule(ctx, store.Rule{Space: "projects", Text: "Paused projects rule", Status: "paused"})
+
+	srv := New(st)
+
+	// 1. Agent in "projects" sees global + projects active rules ONLY (not finance, not paused).
+	outProj, _ := srv.HandleRequest(ctx, agProj.ID, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rule","arguments":{"action":"list"}}}`))
+	sProj := string(outProj)
+	for _, want := range []string{rGlobalBlank.ID, rGlobalStar.ID, rProj.ID} {
+		if !strings.Contains(sProj, want) {
+			t.Fatalf("projects agent missing rule %s: %s", want, sProj)
+		}
+	}
+	for _, forbid := range []string{rOther.ID, rPaused.ID} {
+		if strings.Contains(sProj, forbid) {
+			t.Fatalf("projects agent must not see rule %s: %s", forbid, sProj)
+		}
+	}
+
+	// 2. Agent with empty space sees global rules ONLY (not projects, not finance).
+	outGlobal, _ := srv.HandleRequest(ctx, agNoSpace.ID, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rule","arguments":{"action":"list"}}}`))
+	sGlobal := string(outGlobal)
+	for _, want := range []string{rGlobalBlank.ID, rGlobalStar.ID} {
+		if !strings.Contains(sGlobal, want) {
+			t.Fatalf("empty-space agent missing global rule %s: %s", want, sGlobal)
+		}
+	}
+	for _, forbid := range []string{rProj.ID, rOther.ID} {
+		if strings.Contains(sGlobal, forbid) {
+			t.Fatalf("empty-space agent must not see space-scoped rule %s: %s", forbid, sGlobal)
+		}
+	}
+}

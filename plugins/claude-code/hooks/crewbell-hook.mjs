@@ -69,27 +69,84 @@ function extractFramedIDs(text) {
   return [...new Set(matches)];
 }
 
+const MAX_PULL_CHARS = 9000;
+
+function formatMessages(msgs) {
+  return msgs.map((m) => `[Crewbell] ${m.from_name || m.from_agent_id} · cb:${m.id}\n${m.text}`).join('\n\n');
+}
+
 async function main() {
+  if (event === 'SessionStartContext') {
+    const pack = await get('/v1/agents/context-pack');
+    let text = '';
+    if (pack.unreachable) {
+      text = unreachableNotice(pack.error);
+    } else if (pack.ok && pack.data.context_pack) {
+      text = pack.data.context_pack;
+    }
+    if (text) {
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: 'SessionStart',
+          additionalContext: text,
+        },
+      }) + '\n');
+      return;
+    }
+    process.stdout.write('{}\n');
+    return;
+  }
+
+  if (event === 'SessionStartMessages') {
+    const pulled = await post('/v1/deliveries/pull', { max_chars: MAX_PULL_CHARS });
+    if (pulled.unreachable) {
+      // SessionStartContext already emits the hub-unreachable notice.
+      process.stdout.write('{}\n');
+      return;
+    }
+    const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
+    if (msgs.length > 0) {
+      const ids = msgs.map((m) => m.id);
+      // Ack only the messages actually returned and passed on; remaining messages stay queued for the next pull.
+      await post('/v1/deliveries/ack', { ids, stage: 'transport' });
+      const ctx = formatMessages(msgs);
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: 'SessionStart',
+          additionalContext: `Unread Crewbell messages delivered on session start:\n\n${ctx}`,
+        },
+      }) + '\n');
+      return;
+    }
+    process.stdout.write('{}\n');
+    return;
+  }
+
   if (event === 'SessionStart') {
     const sections = [];
     const pack = await get('/v1/agents/context-pack');
     if (pack.unreachable) {
       sections.push(unreachableNotice(pack.error));
     } else {
+      let packLen = 0;
       if (pack.ok && pack.data.context_pack) {
         sections.push(pack.data.context_pack);
+        packLen = pack.data.context_pack.length;
       }
-      const pulled = await post('/v1/deliveries/pull', {});
-      if (pulled.unreachable) {
-        sections.push(unreachableNotice(pulled.error));
-      } else {
-        const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
-        if (msgs.length > 0) {
-          const ids = msgs.map((m) => m.id);
-          // Ack as transport handoff at SessionStart; seen_in_turn is confirmed once the turn runs (MCP call or Stop).
-          await post('/v1/deliveries/ack', { ids, stage: 'transport' });
-          const ctx = msgs.map((m) => `[Crewbell] ${m.from_name || m.from_agent_id} · cb:${m.id}\n${m.text}`).join('\n\n');
-          sections.push(`Unread Crewbell messages delivered on session start:\n\n${ctx}`);
+      const msgBudget = MAX_PULL_CHARS - packLen - 80;
+      if (msgBudget >= 500) {
+        const pulled = await post('/v1/deliveries/pull', { max_chars: msgBudget });
+        if (pulled.unreachable) {
+          sections.push(unreachableNotice(pulled.error));
+        } else {
+          const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
+          if (msgs.length > 0) {
+            const ids = msgs.map((m) => m.id);
+            // Ack as transport handoff at SessionStart; seen_in_turn is confirmed once the turn runs (MCP call or Stop).
+            await post('/v1/deliveries/ack', { ids, stage: 'transport' });
+            const ctx = formatMessages(msgs);
+            sections.push(`Unread Crewbell messages delivered on session start:\n\n${ctx}`);
+          }
         }
       }
     }
@@ -142,7 +199,7 @@ async function main() {
       });
     }
     // Confirm any transport-acked deliveries from the turn that just ended before pulling new ones.
-    const pulled = await post('/v1/deliveries/pull', { confirm_transport: true });
+    const pulled = await post('/v1/deliveries/pull', { confirm_transport: true, max_chars: MAX_PULL_CHARS });
     if (pulled.unreachable) {
       unreachableNotice(pulled.error);
       process.stdout.write('{}\n');
@@ -151,9 +208,9 @@ async function main() {
     const msgs = pulled.ok && Array.isArray(pulled.data.messages) ? pulled.data.messages : [];
     if (msgs.length > 0) {
       const ids = msgs.map((m) => m.id);
-      // Ack only as transport-level handoff at Stop; seen_in_turn is confirmed inside the next turn (UserPromptSubmit).
+      // Ack only the messages actually returned and passed on; remaining messages stay queued for the next pull.
       await post('/v1/deliveries/ack', { ids, stage: 'transport' });
-      const reason = msgs.map((m) => `[Crewbell] ${m.from_name || m.from_agent_id} · cb:${m.id}\n${m.text}`).join('\n\n');
+      const reason = formatMessages(msgs);
       process.stdout.write(JSON.stringify({ decision: 'block', reason }) + '\n');
       return;
     }

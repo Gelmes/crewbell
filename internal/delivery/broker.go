@@ -41,9 +41,9 @@ type Message struct {
 
 // StreamEvent is pushed over an agent's persistent SSE stream.
 type StreamEvent struct {
-	Type    string `json:"type"` // message, stream_replaced, fenced, ping
+	Type    string   `json:"type"` // message, stream_replaced, fenced, ping
 	Message *Message `json:"message,omitempty"`
-	Reason  string `json:"reason,omitempty"`
+	Reason  string   `json:"reason,omitempty"`
 }
 
 type activeStream struct {
@@ -358,8 +358,26 @@ func (b *Broker) pushIfLive(agentID string, msg Message) {
 	b.mu.Unlock()
 }
 
-// PullDue returns messages due for delivery to agentID and advances retry backoff.
+// FormattedHookMessageLen returns the byte length of msg as formatted by
+// SessionStart / Stop hooks ("[Crewbell] <from> · cb:<id>\n<text>").
+func FormattedHookMessageLen(m Message) int {
+	from := m.FromName
+	if from == "" {
+		from = m.FromAgentID
+	}
+	return len("[Crewbell] ") + len(from) + len(" · cb:") + len(m.ID) + 1 + len(m.Text)
+}
+
+// PullDue returns all messages due for delivery to agentID and advances retry backoff.
 func (b *Broker) PullDue(ctx context.Context, agentID string) ([]Message, error) {
+	return b.PullDueWithBudget(ctx, agentID, 0)
+}
+
+// PullDueWithBudget returns messages due for delivery to agentID up to maxChars of
+// formatted hook output (0 means unlimited). Always returns at least one message when
+// any are due so a single oversized message cannot stall the queue. Unselected messages
+// stay in their current state without advancing retry backoff so the next pull gets them immediately.
+func (b *Broker) PullDueWithBudget(ctx context.Context, agentID string, maxChars int) ([]Message, error) {
 	now := time.Now().Unix()
 	var out []Message
 	err := b.store.WriteTx(ctx, func(tx *sql.Tx) error {
@@ -396,7 +414,21 @@ func (b *Broker) PullDue(ctx context.Context, agentID string) ([]Message, error)
 		if err := rows.Err(); err != nil {
 			return err
 		}
+		var selected []item
+		used := 0
 		for _, it := range due {
+			msgLen := FormattedHookMessageLen(it.msg)
+			sep := 0
+			if len(selected) > 0 {
+				sep = 2 // "\n\n"
+			}
+			if maxChars > 0 && len(selected) > 0 && used+sep+msgLen > maxChars {
+				break
+			}
+			used += sep + msgLen
+			selected = append(selected, it)
+		}
+		for _, it := range selected {
 			backoff := int64(BaseRetrySeconds << min(it.attempts, 6))
 			if backoff > MaxRetrySeconds {
 				backoff = MaxRetrySeconds
@@ -555,6 +587,7 @@ func (b *Broker) ConfirmTransportSeen(ctx context.Context, agentID string) error
 //   - Owner (agentID == "") or sender cancels all undelivered copies and marks the message handled.
 //   - A recipient closes only its own delivery row (leaving other recipients untouched).
 //   - Any agent that is neither sender nor recipient is refused.
+//
 // Closing an unanswered user Inbox item requires a reason and posts an audited FYI notice.
 func (b *Broker) CloseThreads(ctx context.Context, agentID string, msgIDs []string, reason string) ([]string, error) {
 	reason = strings.TrimSpace(reason)

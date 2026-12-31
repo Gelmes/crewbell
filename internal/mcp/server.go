@@ -25,9 +25,9 @@ type ToolDef struct {
 
 // Server serves Crewbell's canonical MCP tools over stdio or Streamable HTTP.
 type Server struct {
-	store        *store.Store
-	broker       *delivery.Broker
-	identity     *identity.Manager
+	store          *store.Store
+	broker         *delivery.Broker
+	identity       *identity.Manager
 	onTaskUpdate   func(context.Context, store.Task)
 	onAgentSleep   func(context.Context, string, string)
 	onClearContext func(context.Context, string, string)
@@ -109,7 +109,7 @@ func (s *Server) Tools() []ToolDef {
 		{Name: "schedule", Description: "Manage cron or one-off schedules (action: list | add | pause | resume | delete). Gated or start_if_offline schedules require owner Inbox approval.",
 			InputSchema: obj(map[string]any{
 				"action": map[string]any{"type": "string", "enum": []string{"list", "add", "pause", "resume", "delete"}},
-				"id": str, "name": str, "target": str, "cron_expr": str, "at_unix": map[string]any{"type": "integer"},
+				"id":     str, "name": str, "target": str, "cron_expr": str, "at_unix": map[string]any{"type": "integer"},
 				"prompt": str, "prompt_file": str, "gate_cmd": str, "start_if_offline": b,
 				"max_late_minutes": map[string]any{"type": "integer", "description": "Catch-up lateness limit in minutes (0 = default 60m, max 1440m / 24h)"},
 			})},
@@ -333,7 +333,29 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 			}
 			return fmt.Sprintf("Rule %s proposed and waiting for owner approval in Inbox.", r.ID), false
 		}
-		rules, err := s.store.ListRules("", true)
+		var rules []store.Rule
+		var err error
+		if agentID != "" {
+			agentSpace := ""
+			if ag, gErr := s.store.GetAgent(agentID); gErr == nil {
+				agentSpace = strings.TrimSpace(ag.Space)
+			}
+			if agentSpace != "" {
+				rules, err = s.store.ListRules(agentSpace, true)
+			} else {
+				var all []store.Rule
+				all, err = s.store.ListRules("", true)
+				if err == nil {
+					for _, r := range all {
+						if r.Space == "" || r.Space == "*" {
+							rules = append(rules, r)
+						}
+					}
+				}
+			}
+		} else {
+			rules, err = s.store.ListRules("", true)
+		}
 		if err != nil {
 			return err.Error(), true
 		}

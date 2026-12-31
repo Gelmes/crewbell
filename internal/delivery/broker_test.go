@@ -2,6 +2,9 @@ package delivery
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/crewbell/crewbell/internal/events"
@@ -239,5 +242,81 @@ func TestCloseThreadAuthorizationAndPerRecipient(t *testing.T) {
 	}
 	if due3, _ := b.PullDue(ctx, a3.ID); len(due3) != 0 {
 		t.Fatalf("expected 0 due for a3 after sender cancelled ann2, got %+v", due3)
+	}
+}
+
+func TestPullDueWithBudgetLeavesOverflowQueued(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, _ := events.Open(filepath.Join(t.TempDir(), "ev"))
+	defer log.Close()
+	ctx := context.Background()
+
+	a1, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Sender", Space: "projects"})
+	a2, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Receiver", Space: "projects"})
+	b := NewBroker(st, log)
+
+	// Queue 4 messages of ~3,000 chars each (~12,000 chars total).
+	var sentIDs []string
+	for i := 1; i <= 4; i++ {
+		text := fmt.Sprintf("MSG_%d_START %s MSG_%d_END", i, strings.Repeat("x", 3000), i)
+		m, err := b.Send(ctx, Message{
+			FromAgentID: a1.ID, FromName: "Sender", ToKind: "agent", ToRef: a2.ID,
+			Text: text, Wake: true,
+		})
+		if err != nil {
+			t.Fatalf("send %d: %v", i, err)
+		}
+		sentIDs = append(sentIDs, m.ID)
+	}
+
+	// First budgeted pull (9,000 chars) should return only the first 2 messages (~6,100 chars),
+	// leaving messages 3 and 4 untouched in 'queued' state.
+	batch1, err := b.PullDueWithBudget(ctx, a2.ID, 9000)
+	if err != nil {
+		t.Fatalf("pull batch1: %v", err)
+	}
+	if len(batch1) != 2 || batch1[0].ID != sentIDs[0] || batch1[1].ID != sentIDs[1] {
+		t.Fatalf("expected batch1=[%s,%s], got %d msgs", sentIDs[0], sentIDs[1], len(batch1))
+	}
+	if st2, _ := b.DeliveryState(a2.ID, sentIDs[2]); st2 != "queued" {
+		t.Fatalf("overflow msg %s must remain queued, got %q", sentIDs[2], st2)
+	}
+	if st3, _ := b.DeliveryState(a2.ID, sentIDs[3]); st3 != "queued" {
+		t.Fatalf("overflow msg %s must remain queued, got %q", sentIDs[3], st3)
+	}
+
+	// Ack only batch1; next pull must immediately return batch2 ([msg3, msg4]) without retry delay.
+	if err := b.Ack(ctx, a2.ID, []string{sentIDs[0], sentIDs[1]}, "transport", nil); err != nil {
+		t.Fatalf("ack batch1: %v", err)
+	}
+	batch2, err := b.PullDueWithBudget(ctx, a2.ID, 9000)
+	if err != nil {
+		t.Fatalf("pull batch2: %v", err)
+	}
+	if len(batch2) != 2 || batch2[0].ID != sentIDs[2] || batch2[1].ID != sentIDs[3] {
+		t.Fatalf("expected batch2=[%s,%s], got %d msgs", sentIDs[2], sentIDs[3], len(batch2))
+	}
+
+	// A single oversized message (> maxChars) must still be delivered so the queue never stalls.
+	huge, err := b.Send(ctx, Message{
+		FromAgentID: a1.ID, FromName: "Sender", ToKind: "agent", ToRef: a2.ID,
+		Text: strings.Repeat("H", 11000), Wake: true,
+	})
+	if err != nil {
+		t.Fatalf("send huge: %v", err)
+	}
+	if err := b.Ack(ctx, a2.ID, []string{sentIDs[2], sentIDs[3]}, "transport", nil); err != nil {
+		t.Fatalf("ack batch2: %v", err)
+	}
+	batch3, err := b.PullDueWithBudget(ctx, a2.ID, 9000)
+	if err != nil {
+		t.Fatalf("pull huge: %v", err)
+	}
+	if len(batch3) != 1 || batch3[0].ID != huge.ID {
+		t.Fatalf("expected oversized single message %s to still deliver, got %+v", huge.ID, batch3)
 	}
 }

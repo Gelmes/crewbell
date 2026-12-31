@@ -947,7 +947,7 @@ func runHook(args []string) {
 					sections = append(sections, strings.TrimSpace(pack.ContextPack))
 				}
 			}
-			raw, pullErr := call("/v1/deliveries/pull", `{}`)
+			raw, pullErr := call("/v1/deliveries/pull", `{"max_chars":9000}`)
 			if pullErr != nil {
 				sections = append(sections, unreachableMsg(pullErr))
 			} else {
@@ -998,7 +998,7 @@ func runHook(args []string) {
 			}
 		}
 		// Confirm any transport-acked deliveries from the turn that just ended before pulling new ones.
-		raw, err := call("/v1/deliveries/pull", `{"confirm_transport":true}`)
+		raw, err := call("/v1/deliveries/pull", `{"confirm_transport":true,"max_chars":9000}`)
 		if err != nil {
 			unreachableMsg(err)
 			fmt.Println("{}")
