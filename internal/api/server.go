@@ -667,6 +667,12 @@ func (s *Server) resolveInboxCommon(w http.ResponseWriter, r *http.Request, id s
 		}
 	}
 
+	// Run the card's approval/start action and closing with a detached context so a
+	// phone disconnecting mid-launch cannot abort the launch or leave a stranded agent
+	// row behind.
+	actionCtx, actionCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
+	defer actionCancel()
+
 	// Run the card's approval/start action BEFORE closing the card, so any failure
 	// leaves the card open with a clear error instead of silently closing it.
 	isApproved := strings.HasPrefix(strings.ToLower(strings.TrimSpace(body.Resolution)), "approve")
@@ -676,7 +682,7 @@ func (s *Server) resolveInboxCommon(w http.ResponseWriter, r *http.Request, id s
 			writeErr(w, http.StatusConflict, guardErr.Error())
 			return
 		}
-		if _, uErr := s.store.UpdateSchedule(r.Context(), curItem.RefID, func(sc *store.Schedule) {
+		if _, uErr := s.store.UpdateSchedule(actionCtx, curItem.RefID, func(sc *store.Schedule) {
 			sc.ApprovalStatus = "approved"
 			sc.Enabled = true
 		}); uErr != nil {
@@ -685,7 +691,7 @@ func (s *Server) resolveInboxCommon(w http.ResponseWriter, r *http.Request, id s
 		}
 	}
 	if curItem.Kind == "workflow_proposal" && isApproved && curItem.RefID != "" {
-		if _, wErr := s.workflows.ApproveWorkflow(r.Context(), curItem.RefID, "owner"); wErr != nil {
+		if _, wErr := s.workflows.ApproveWorkflow(actionCtx, curItem.RefID, "owner"); wErr != nil {
 			writeErr(w, http.StatusConflict, wErr.Error())
 			return
 		}
@@ -693,14 +699,14 @@ func (s *Server) resolveInboxCommon(w http.ResponseWriter, r *http.Request, id s
 	if curItem.Kind == "workflow_gate" {
 		candidate := curItem
 		candidate.Resolution = body.Resolution
-		if gErr := s.workflows.OnApprovalResolved(r.Context(), candidate); gErr != nil {
+		if gErr := s.workflows.OnApprovalResolved(actionCtx, candidate); gErr != nil {
 			writeErr(w, http.StatusConflict, gErr.Error())
 			return
 		}
 	}
 	isStartFresh := curItem.Kind == "resume_missing" && strings.EqualFold(rawRes, "start fresh") && curItem.AgentID != ""
 	if isStartFresh {
-		if _, startErr := s.StartAgent(r.Context(), curItem.AgentID, true, true); startErr != nil {
+		if _, startErr := s.StartAgent(actionCtx, curItem.AgentID, true, true); startErr != nil {
 			writeErr(w, http.StatusConflict, startErr.Error())
 			return
 		}
@@ -710,14 +716,14 @@ func (s *Server) resolveInboxCommon(w http.ResponseWriter, r *http.Request, id s
 		candidate := curItem
 		candidate.Resolution = body.Resolution
 		var launchErr error
-		extra, launchErr = s.maybeLaunchApprovedSpawn(r.Context(), candidate)
+		extra, launchErr = s.maybeLaunchApprovedSpawn(actionCtx, candidate)
 		if launchErr != nil {
 			writeErr(w, http.StatusConflict, launchErr.Error())
 			return
 		}
 	}
 
-	resolved, _, err := s.broker.ResolveInboxAndSend(r.Context(), id, body.Resolution, replyMsg, isStartFresh)
+	resolved, _, err := s.broker.ResolveInboxAndSend(actionCtx, id, body.Resolution, replyMsg, isStartFresh)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "inbox item not found")
 		return

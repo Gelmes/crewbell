@@ -123,6 +123,23 @@ func TestStartRefusesAgentRunningInPeerlink(t *testing.T) {
 	if len(rec.launches) != 1 {
 		t.Fatalf("expected 1 launch after agent left running.json, got %d", len(rec.launches))
 	}
+
+	// 5. A brand-new non-held Crewbell agent whose bare id ("a2") happens to appear in running.json
+	// for an unrelated peerlink agent must NOT be refused!
+	brandNew, _ := st.CreateAgent(ctx, store.Agent{
+		CanonicalName: "Brand-New-Agent", Space: "projects", CLIKind: "claude", Status: "offline",
+	})
+	if err := os.WriteFile(runningPath, []byte(`[{"id":"`+brandNew.ID+`","name":"Unrelated-Peerlink-Agent"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	req3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/agents/"+brandNew.ID+"/start", bytes.NewBufferString(`{}`))
+	req3.Header.Set("X-Crewbell-Key", srv.HubKey())
+	req3.Header.Set("Content-Type", "application/json")
+	rr3 := httptest.NewRecorder()
+	srv.ServeHTTP(rr3, req3)
+	if rr3.Code != http.StatusOK {
+		t.Fatalf("brand-new non-held agent must not collide on bare id in running.json, got %d: %s", rr3.Code, rr3.Body.String())
+	}
 }
 
 func TestSendMessageMissingToKindAndToRefReturnsClear400(t *testing.T) {

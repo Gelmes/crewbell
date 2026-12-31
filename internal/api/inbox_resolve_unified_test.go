@@ -153,3 +153,80 @@ func TestPhoneApprovalExecutesActionsAndKeepsCardOpenOnFailure(t *testing.T) {
 		t.Fatalf("expected Start fresh card resolved after StartAgent succeeded, got %q", closedFresh.Status)
 	}
 }
+
+type cancelAwareLauncher struct {
+	onLaunch func(ctx context.Context) error
+	launches int
+}
+
+func (l *cancelAwareLauncher) Name() string    { return "cancel-aware" }
+func (l *cancelAwareLauncher) Available() bool { return true }
+func (l *cancelAwareLauncher) Launch(ctx context.Context, spec launcher.Spec) (launcher.Handle, error) {
+	if l.onLaunch != nil {
+		if err := l.onLaunch(ctx); err != nil {
+			return launcher.Handle{}, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return launcher.Handle{}, err
+	}
+	l.launches++
+	return launcher.Handle{Backend: "cancel-aware", TerminalRef: "t-ca-1"}, nil
+}
+func (l *cancelAwareLauncher) Send(context.Context, string, string) error { return nil }
+func (l *cancelAwareLauncher) Stop(context.Context, string) error         { return nil }
+
+func TestPhoneSpawnSurvivesClientDisconnectMidLaunch(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, err := events.Open(filepath.Join(t.TempDir(), "ev"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+
+	srv := New(st, log)
+	ctx := context.Background()
+	devTok := "cbdev_" + randomHex(16)
+	_, _ = st.CreateDevice(ctx, store.Device{
+		Name:         "Flaky Phone",
+		TokenHash:    hashClientToken(devTok),
+		Capabilities: append([]string(nil), defaultClientCapabilities...),
+	})
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	cal := &cancelAwareLauncher{
+		onLaunch: func(lCtx context.Context) error {
+			// Simulate the phone disconnecting mid-launch!
+			cancelReq()
+			return lCtx.Err()
+		},
+	}
+	srv.SetLauncher(cal, "http://127.0.0.1:7901")
+
+	spJSON, _ := json.Marshal(spawnPayload{
+		Name: "Disconnect-Spawn", Space: "projects", Dir: t.TempDir(), CLIKind: "claude", Role: "helper",
+	})
+	card, _ := st.CreateInboxItem(ctx, store.InboxItem{
+		Kind: "spawn", Space: "projects", Title: "Spawn Disconnect-Spawn",
+		Options: []string{"Approve & Launch", "Deny"}, PayloadJSON: string(spJSON),
+	})
+
+	b, _ := json.Marshal(map[string]any{"resolution": "Approve & Launch"})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/client/inbox/"+card.ID+"/resolve", bytes.NewReader(b)).WithContext(reqCtx)
+	req.Header.Set("Authorization", "Bearer "+devTok)
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK || cal.launches != 1 {
+		t.Fatalf("spawn must survive client disconnect via WithoutCancel, got code=%d launches=%d body=%s", rr.Code, cal.launches, rr.Body.String())
+	}
+	closed, _ := st.GetInboxItem(card.ID)
+	if closed.Status != "resolved" {
+		t.Fatalf("card must be resolved once detached launch succeeded, got %q", closed.Status)
+	}
+}

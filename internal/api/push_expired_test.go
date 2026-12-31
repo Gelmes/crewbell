@@ -137,4 +137,17 @@ func TestExpiredPushSubscriptionMarksDeviceAndCreatesOneInboxCard(t *testing.T) 
 			t.Fatalf("re-subscribe must resolve open push_expired card, still found %+v", it)
 		}
 	}
+
+	// Late 410 for an older endpoint must NOT wipe the newer subscription or create an expired card!
+	pruned, err := st.MarkDevicePushExpired(ctx, dev.ID, goneSrv.URL+"/push/older-sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pruned {
+		t.Fatalf("late 410 for an older endpoint must NOT prune the newer subscription")
+	}
+	stillGood, _ := st.GetDevice(dev.ID)
+	if !stillGood.HasPushSub || stillGood.PushExpiredAt != 0 {
+		t.Fatalf("newer push subscription must remain intact after late 410, got %+v", stillGood)
+	}
 }

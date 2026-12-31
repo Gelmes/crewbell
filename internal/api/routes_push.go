@@ -419,10 +419,12 @@ func (s *Server) dispatchInboxPush(it store.InboxItem) {
 			}
 			if res.Gone {
 				pruneCtx, pruneCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = s.store.MarkDevicePushExpired(pruneCtx, devID)
-				s.ensurePushExpiredInboxCard(pruneCtx, devID, devName)
+				pruned, _ := s.store.MarkDevicePushExpired(pruneCtx, devID, sub.Endpoint)
+				if pruned {
+					s.ensurePushExpiredInboxCard(pruneCtx, devID, devName)
+				}
 				pruneCancel()
-				s.log.Warn("push.pruned", "device", devID, "item", it.ID, "status", res.StatusCode)
+				s.log.Warn("push.pruned", "device", devID, "item", it.ID, "status", res.StatusCode, "pruned", pruned)
 				return
 			}
 			s.log.Warn("push.failed", "device", devID, "item", it.ID, "status", res.StatusCode, "error", err.Error())

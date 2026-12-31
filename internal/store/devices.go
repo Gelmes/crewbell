@@ -185,18 +185,40 @@ func (s *Store) UpdateDevicePushSub(ctx context.Context, id, pushSubJSON string)
 	})
 }
 
-func (s *Store) MarkDevicePushExpired(ctx context.Context, id string) error {
+func (s *Store) MarkDevicePushExpired(ctx context.Context, id, expiredEndpoint string) (bool, error) {
 	now := time.Now().Unix()
-	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+	pruned := false
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var curSub string
+		err := tx.QueryRow(`SELECT push_sub_json FROM devices WHERE id = ? AND revoked_at = 0`, id).Scan(&curSub)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(curSub) == "" {
+			return nil
+		}
+		if strings.TrimSpace(expiredEndpoint) != "" {
+			var parsed struct {
+				Endpoint string `json:"endpoint"`
+			}
+			if json.Unmarshal([]byte(curSub), &parsed) == nil && strings.TrimSpace(parsed.Endpoint) != "" && parsed.Endpoint != expiredEndpoint {
+				// Device already registered a newer subscription; ignore late 410 for old endpoint.
+				return nil
+			}
+		}
 		res, err := tx.Exec(`UPDATE devices SET push_sub_json = '', push_expired_at = ? WHERE id = ? AND revoked_at = 0`, now, id)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrNotFound
+		if n, _ := res.RowsAffected(); n > 0 {
+			pruned = true
 		}
 		return nil
 	})
+	return pruned, err
 }
 
 func (s *Store) UpdateDevicePublicKey(ctx context.Context, id, publicKey string) error {

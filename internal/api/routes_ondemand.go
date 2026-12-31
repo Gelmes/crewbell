@@ -907,7 +907,9 @@ func isRunningInPeerlink(a store.Agent) bool {
 	if a.LastConversationID != "" && strings.Contains(raw, strings.ToLower(a.LastConversationID)) {
 		return true
 	}
-	if a.ID != "" && strings.Contains(raw, `"`+strings.ToLower(a.ID)+`"`) {
+	// Match bare agent ID only for held (imported) agents so a brand-new Crewbell
+	// agent numbered "a1" does not collide with an unrelated peerlink agent "a1".
+	if a.Status == "held" && a.ID != "" && strings.Contains(raw, `"`+strings.ToLower(a.ID)+`"`) {
 		return true
 	}
 	if a.CanonicalName != "" && strings.Contains(raw, `"`+strings.ToLower(a.CanonicalName)+`"`) {

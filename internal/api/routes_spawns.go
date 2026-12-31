@@ -234,7 +234,9 @@ func (s *Server) maybeLaunchApprovedSpawn(ctx context.Context, item store.InboxI
 		PermissionMode: agent.PermissionMode,
 	})
 	if err != nil {
-		_ = s.identity.Retire(ctx, agent.ID)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.identity.Retire(cleanupCtx, agent.ID)
+		cleanupCancel()
 		return nil, err
 	}
 	s.setTerminal(agent.ID, handle.TerminalRef)
