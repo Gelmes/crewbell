@@ -652,7 +652,8 @@ func (b *Broker) CloseThreadsWithOptions(ctx context.Context, agentID string, ms
 		for _, mid := range msgIDs {
 			var fromAgentID, toKind string
 			var inboxDone int
-			err := tx.QueryRow(`SELECT from_agent_id, to_kind, inbox_done FROM messages WHERE id = ?`, mid).Scan(&fromAgentID, &toKind, &inboxDone)
+			var msgTs, msgRowID int64
+			err := tx.QueryRow(`SELECT rowid, ts, from_agent_id, to_kind, inbox_done FROM messages WHERE id = ?`, mid).Scan(&msgRowID, &msgTs, &fromAgentID, &toKind, &inboxDone)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
@@ -681,17 +682,35 @@ func (b *Broker) CloseThreadsWithOptions(ctx context.Context, agentID string, ms
 					inboxStatus = "resolved"
 					closeRes = fmt.Sprintf("Answered elsewhere (closed by %s): %s", closerLabel, reason)
 				case "replaced":
-					if replacedBy == "" && reason == "" {
-						return fmt.Errorf("inbox-safety policy: closing user item %s as replaced requires replaced_by or reason", mid)
+					if replacedBy == "" {
+						return fmt.Errorf("inbox-safety policy: closing user item %s as replaced requires replaced_by", mid)
+					}
+					if replacedBy == mid {
+						return fmt.Errorf("inbox-safety policy: user item %s cannot be replaced by itself", mid)
+					}
+					var repRowID, repTs int64
+					var repFrom, repToKind string
+					rErr := tx.QueryRow(`SELECT rowid, ts, from_agent_id, to_kind FROM messages WHERE id = ?`, replacedBy).Scan(&repRowID, &repTs, &repFrom, &repToKind)
+					if errors.Is(rErr, sql.ErrNoRows) {
+						return fmt.Errorf("inbox-safety policy: replacement message %s does not exist", replacedBy)
+					}
+					if rErr != nil {
+						return rErr
+					}
+					if repToKind != "user" {
+						return fmt.Errorf("inbox-safety policy: replacement message %s is not a message to the user", replacedBy)
+					}
+					if repFrom != fromAgentID {
+						return fmt.Errorf("inbox-safety policy: replacement message %s must be from the same agent (%s)", replacedBy, fromAgentID)
+					}
+					if repTs < msgTs || (repTs == msgTs && repRowID <= msgRowID) {
+						return fmt.Errorf("inbox-safety policy: replacement message %s must be newer than %s", replacedBy, mid)
 					}
 					inboxStatus = "dismissed"
-					switch {
-					case replacedBy != "" && reason != "":
+					if reason != "" {
 						closeRes = fmt.Sprintf("Replaced by %s (closed by %s): %s", replacedBy, closerLabel, reason)
-					case replacedBy != "":
+					} else {
 						closeRes = fmt.Sprintf("Replaced by %s (closed by %s)", replacedBy, closerLabel)
-					default:
-						closeRes = fmt.Sprintf("Replaced (closed by %s): %s", closerLabel, reason)
 					}
 				default: // "dropped"
 					if reason == "" {

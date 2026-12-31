@@ -362,7 +362,8 @@ func TestCloseThreadOutcomesSuppressFYIForAnsweredOrReplaced(t *testing.T) {
 		t.Fatalf("expected q1 under Answered with resolved status & reason, got %+v", answered)
 	}
 
-	// 2. replaced: no FYI card, item moves to Answered (status=dismissed) with replaced_by + reason.
+	// 2. replaced: validates replaced_by strictly (missing, unknown, self, older, other agent, non-user all refused).
+	otherAg, _ := st.CreateAgent(ctx, store.Agent{CanonicalName: "Other", Space: "projects"})
 	q2, err := b.Send(ctx, Message{
 		FromAgentID: ag.ID, FromName: ag.CanonicalName, ToKind: "user", ToRef: "user",
 		Text: "Old phrasing of question", ExpectsReply: true,
@@ -370,28 +371,95 @@ func TestCloseThreadOutcomesSuppressFYIForAnsweredOrReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	otherAgMsg, err := b.Send(ctx, Message{
+		FromAgentID: otherAg.ID, FromName: otherAg.CanonicalName, ToKind: "user", ToRef: "user",
+		Text: "Another agent question", ExpectsReply: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentToAgentMsg, err := b.Send(ctx, Message{
+		FromAgentID: ag.ID, FromName: ag.CanonicalName, ToKind: "agent", ToRef: otherAg.ID,
+		Text: "Not a user message",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Missing replaced_by (even with reason) -> refused.
 	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q2.ID}, CloseThreadOptions{
-		Outcome: "replaced",
+		Outcome: "replaced", Reason: "no id provided",
 	}); err == nil {
-		t.Fatalf("expected replaced without replaced_by or reason to fail")
+		t.Fatalf("expected replaced without replaced_by to fail")
+	}
+	// Unknown id -> refused.
+	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q2.ID}, CloseThreadOptions{
+		Outcome: "replaced", ReplacedBy: "m9999", Reason: "does not exist",
+	}); err == nil {
+		t.Fatalf("expected replaced with unknown id to fail")
+	}
+	// Self id -> refused.
+	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q2.ID}, CloseThreadOptions{
+		Outcome: "replaced", ReplacedBy: q2.ID, Reason: "self replace",
+	}); err == nil {
+		t.Fatalf("expected replaced with own id to fail")
+	}
+	// Older message (q1 was sent before q2) -> refused.
+	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q2.ID}, CloseThreadOptions{
+		Outcome: "replaced", ReplacedBy: q1.ID, Reason: "older msg",
+	}); err == nil {
+		t.Fatalf("expected replaced with older message to fail")
+	}
+	// Another agent's message -> refused.
+	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q2.ID}, CloseThreadOptions{
+		Outcome: "replaced", ReplacedBy: otherAgMsg.ID, Reason: "other agent",
+	}); err == nil {
+		t.Fatalf("expected replaced with another agent's message to fail")
+	}
+	// Non-user message -> refused.
+	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q2.ID}, CloseThreadOptions{
+		Outcome: "replaced", ReplacedBy: agentToAgentMsg.ID, Reason: "not to user",
+	}); err == nil {
+		t.Fatalf("expected replaced with non-user message to fail")
+	}
+	// Verify q2 is STILL open after all those refusals!
+	openBefore, _ := st.ListInbox("open")
+	foundQ2Open := false
+	for _, it := range openBefore {
+		if it.RefID == q2.ID {
+			foundQ2Open = true
+		}
+	}
+	if !foundQ2Open {
+		t.Fatalf("q2 must remain open after invalid replaced_by attempts, got open=%+v", openBefore)
+	}
+
+	// Valid replacement: newer message to user from the SAME agent -> succeeds with no FYI card!
+	q2Replacement, err := b.Send(ctx, Message{
+		FromAgentID: ag.ID, FromName: ag.CanonicalName, ToKind: "user", ToRef: "user",
+		Text: "Updated combined question", ExpectsReply: true,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	if _, err := b.CloseThreadsWithOptions(ctx, ag.ID, []string{q2.ID}, CloseThreadOptions{
 		Outcome:    "replaced",
-		ReplacedBy: "m999",
+		ReplacedBy: q2Replacement.ID,
 		Reason:     "Combined into single question",
 	}); err != nil {
-		t.Fatalf("replaced close failed: %v", err)
+		t.Fatalf("valid replaced close failed: %v", err)
 	}
 	openItems, _ = st.ListInbox("open")
-	if len(openItems) != 0 {
-		t.Fatalf("replaced must not create any FYI card, got open=%+v", openItems)
+	for _, it := range openItems {
+		if it.Kind == "fyi" || it.RefID == q2.ID {
+			t.Fatalf("replaced must close q2 and create no FYI card, got open=%+v", openItems)
+		}
 	}
 	answered, _ = st.SearchInbox(store.InboxSearchFilter{Tab: "answered"})
 	foundQ2 := false
 	for _, h := range answered {
 		if h.Item.RefID == q2.ID {
 			foundQ2 = true
-			if h.Item.Status != "dismissed" || !strings.Contains(h.Item.Resolution, "Replaced by m999") || !strings.Contains(h.Item.Resolution, "Combined into single question") {
+			if h.Item.Status != "dismissed" || !strings.Contains(h.Item.Resolution, "Replaced by "+q2Replacement.ID) || !strings.Contains(h.Item.Resolution, "Combined into single question") {
 				t.Fatalf("unexpected q2 resolution: %+v", h.Item)
 			}
 		}
@@ -415,8 +483,14 @@ func TestCloseThreadOutcomesSuppressFYIForAnsweredOrReplaced(t *testing.T) {
 		t.Fatalf("dropped close failed: %v", err)
 	}
 	openItems, _ = st.ListInbox("open")
-	if len(openItems) != 1 || openItems[0].Kind != "fyi" || !strings.Contains(openItems[0].Title, "Dropped "+q3.ID) {
-		t.Fatalf("dropped must still post one-line FYI card, got open=%+v", openItems)
+	foundDroppedQ3 := false
+	for _, it := range openItems {
+		if it.Kind == "fyi" && strings.Contains(it.Title, "Dropped "+q3.ID) {
+			foundDroppedQ3 = true
+		}
+	}
+	if !foundDroppedQ3 {
+		t.Fatalf("dropped must still post one-line FYI card for %s, got open=%+v", q3.ID, openItems)
 	}
 
 	// 4. Unknown outcome is rejected.
