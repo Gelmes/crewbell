@@ -864,6 +864,24 @@ func (s *Server) watchResumeLaunch(agentID, agentName, space, resumeID, ref stri
 	}
 }
 
+// deliverQueuedAfterRelease wakes and delivers any unseen non-announcement messages
+// that accumulated while agentID was held on peerlink.
+func (s *Server) deliverQueuedAfterRelease(agentID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	msgs, err := s.broker.ListUnseen(ctx, agentID)
+	cancel()
+	if err != nil || len(msgs) == 0 {
+		return
+	}
+	for _, m := range msgs {
+		if strings.EqualFold(strings.TrimSpace(m.Kind), "announcement") && !m.Wake {
+			continue
+		}
+		m.Wake = true
+		s.deliverOrRecover(agentID, m)
+	}
+}
+
 func (s *Server) handleStartAgent(w http.ResponseWriter, r *http.Request) {
 	if !s.requireOwner(w, r) {
 		return
@@ -872,7 +890,8 @@ func (s *Server) handleStartAgent(w http.ResponseWriter, r *http.Request) {
 		ForceFresh bool `json:"force_fresh"`
 	}
 	_ = readJSON(r, &body)
-	res, err := s.StartAgent(r.Context(), r.PathValue("id"), body.ForceFresh, true)
+	id := r.PathValue("id")
+	res, err := s.StartAgent(r.Context(), id, body.ForceFresh, true)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "agent not found")
 		return
@@ -880,6 +899,9 @@ func (s *Server) handleStartAgent(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
+	}
+	if st, _ := res["status"].(string); st == "started" {
+		go s.deliverQueuedAfterFreshStart(id)
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -945,6 +967,7 @@ func (s *Server) handleReleaseAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, fmt.Sprintf("agent %s (%s) is still running in peerlink (~/.peerlink/running.json); stop it in peerlink first or pass force=true", cur.CanonicalName, cur.ID))
 		return
 	}
+	wasHeld := cur.Status == "held"
 	updated, err := s.store.UpdateAgentFields(r.Context(), id, func(a *store.Agent) {
 		if a.Status == "held" {
 			a.Status = "offline"
@@ -953,6 +976,9 @@ func (s *Server) handleReleaseAgent(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if wasHeld {
+		go s.deliverQueuedAfterRelease(updated.ID)
 	}
 	s.log.Info("agent.release", "agent", updated.ID, "name", updated.CanonicalName, "force", body.Force)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent": updated})
@@ -985,12 +1011,16 @@ func (s *Server) handleReleaseBatch(w http.ResponseWriter, r *http.Request) {
 			blocked = append(blocked, fmt.Sprintf("%s (%s)", cur.CanonicalName, cur.ID))
 			continue
 		}
+		wasHeld := cur.Status == "held"
 		if _, err := s.store.UpdateAgentFields(r.Context(), id, func(a *store.Agent) {
 			if a.Status == "held" {
 				a.Status = "offline"
 			}
 		}); err == nil {
 			released = append(released, id)
+			if wasHeld {
+				go s.deliverQueuedAfterRelease(id)
+			}
 		}
 	}
 	if len(blocked) > 0 && len(released) == 0 {
