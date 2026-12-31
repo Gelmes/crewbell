@@ -81,6 +81,7 @@ async function main() {
       await post('/v1/agents/telemetry', {
         session_id: input.session_id || '',
         transcript_path: input.transcript_path || '',
+        skip_idle: true,
       });
     }
     const pack = await get('/v1/agents/context-pack');
@@ -133,6 +134,7 @@ async function main() {
       await post('/v1/agents/telemetry', {
         session_id: input.session_id || '',
         transcript_path: input.transcript_path || '',
+        skip_idle: true,
       });
     }
     const sections = [];

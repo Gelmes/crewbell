@@ -85,6 +85,8 @@ type Server struct {
 	liveMu                    sync.Mutex
 	liveState                 map[string]*agentLiveEntry // agent_id -> live working/waiting/idle/sleeping state
 	liveNowFn                 func() time.Time           // optional override for tests
+	convCacheMu               sync.Mutex
+	convCache                 map[string]*claudeFileCache // file path -> incremental parsed JSONL cache
 	clientBus                 *clientEventBus
 	questions                 *questionManager
 	log                       *events.Logger
@@ -124,6 +126,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		waChallenges:         make(map[string]webAuthnChallengeEntry),
 		blockedSince:         make(map[string]*blockedAgentState),
 		liveState:            make(map[string]*agentLiveEntry),
+		convCache:            make(map[string]*claudeFileCache),
 		clientBus:            newClientEventBus(),
 		questions:            newQuestionManager(),
 		log:                  log,

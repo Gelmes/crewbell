@@ -37,15 +37,20 @@ type clientSub struct {
 	caps     map[string]bool
 }
 
-func (sub *clientSub) allows(eventType string) bool {
+func (sub *clientSub) allows(ev clientEvent) bool {
 	if sub.isOwner || sub.caps["full_owner"] {
 		return true
 	}
-	switch eventType {
+	switch ev.Event {
 	case "inbox", "message":
 		return sub.caps["inbox:read"]
 	case "update":
-		return sub.caps["agents:read"] || sub.caps["tasks:read"]
+		if m, ok := ev.Payload.(map[string]any); ok {
+			if kind, _ := m["kind"].(string); kind == "task" {
+				return sub.caps["tasks:read"]
+			}
+		}
+		return sub.caps["agents:read"]
 	default:
 		return sub.caps["inbox:read"]
 	}
@@ -77,7 +82,7 @@ func (b *clientEventBus) ReplayAfter(lastSeq int64, dev store.Device, isOwner bo
 	defer b.mu.Unlock()
 	var out []clientEvent
 	for _, ev := range b.history {
-		if ev.Seq > lastSeq && sub.allows(ev.Event) {
+		if ev.Seq > lastSeq && sub.allows(ev) {
 			out = append(out, ev)
 		}
 	}
@@ -135,7 +140,7 @@ func (b *clientEventBus) Publish(eventType, itemID string, payload any) {
 		b.history = b.history[len(b.history)-maxClientEventHistory:]
 	}
 	for ch, sub := range b.subs {
-		if !sub.allows(eventType) {
+		if !sub.allows(ev) {
 			continue
 		}
 		select {

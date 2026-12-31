@@ -39,10 +39,46 @@ type convItem struct {
 }
 
 type convCursor struct {
-	A  string `json:"a"`  // agent id
-	S  string `json:"s"`  // session id at cursor
-	ID string `json:"id"` // item id at cursor
-	Ts int64  `json:"ts"` // unix ts at cursor
+	A    string   `json:"a"`              // agent id
+	S    string   `json:"s"`              // session id at cursor
+	ID   string   `json:"id"`             // item id at cursor
+	Ts   int64    `json:"ts"`             // unix ts at cursor
+	Seen []string `json:"seen,omitempty"` // ids already returned within [Ts-10, Ts]
+}
+
+const (
+	convAfterWindowSec = 10
+	convAfterMaxSeen   = 64
+)
+
+func buildAfterCursor(agentID, sessID string, last convItem, allShown []convItem, prevSeen []string) string {
+	cutoff := last.Ts - convAfterWindowSec
+	seenMap := map[string]bool{last.ID: true}
+	var seen []string
+	seen = append(seen, last.ID)
+	for i := len(allShown) - 1; i >= 0 && len(seen) < convAfterMaxSeen; i-- {
+		it := allShown[i]
+		if it.Ts >= cutoff && !seenMap[it.ID] {
+			seenMap[it.ID] = true
+			seen = append(seen, it.ID)
+		}
+	}
+	for _, id := range prevSeen {
+		if len(seen) >= convAfterMaxSeen {
+			break
+		}
+		if id != "" && !seenMap[id] {
+			seenMap[id] = true
+			seen = append(seen, id)
+		}
+	}
+	return encodeConvCursor(convCursor{
+		A:    agentID,
+		S:    sessID,
+		ID:   last.ID,
+		Ts:   last.Ts,
+		Seen: seen,
+	})
 }
 
 func encodeConvCursor(c convCursor) string {
@@ -237,14 +273,23 @@ func (s *Server) handleClientConversation(w http.ResponseWriter, r *http.Request
 	}
 
 	if afterRaw != "" {
-		idx := findCursorIndex(items, afterCur)
+		seenSet := map[string]bool{afterCur.ID: true}
+		for _, id := range afterCur.Seen {
+			if id != "" {
+				seenSet[id] = true
+			}
+		}
+		windowStart := afterCur.Ts - convAfterWindowSec
 		var newer []convItem
-		if idx >= 0 {
-			newer = items[idx+1:]
-		} else {
-			// Cursor item not found; take everything strictly after its timestamp.
+		if afterCur.Ts > 0 {
 			for _, it := range items {
-				if it.Ts > afterCur.Ts {
+				if it.Ts >= windowStart && !seenSet[it.ID] {
+					newer = append(newer, it)
+				}
+			}
+		} else if idx := findCursorIndex(items, afterCur); idx >= 0 {
+			for _, it := range items[idx+1:] {
+				if !seenSet[it.ID] {
 					newer = append(newer, it)
 				}
 			}
@@ -253,7 +298,8 @@ func (s *Server) handleClientConversation(w http.ResponseWriter, r *http.Request
 		nextAfter := afterRaw
 		if len(page) > 0 {
 			last := page[len(page)-1]
-			nextAfter = encodeConvCursor(convCursor{A: ag.ID, S: currentSess, ID: last.ID, Ts: last.Ts})
+			// Preserve previously seen IDs near the boundary so nothing in the 10s window repeats.
+			nextAfter = buildAfterCursor(ag.ID, currentSess, last, page, afterCur.Seen)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"items": nonNil(page),
@@ -299,7 +345,7 @@ func (s *Server) handleClientConversation(w http.ResponseWriter, r *http.Request
 		first := page[0]
 		last := page[len(page)-1]
 		resp["before"] = encodeConvCursor(convCursor{A: ag.ID, S: currentSess, ID: first.ID, Ts: first.Ts})
-		resp["after"] = encodeConvCursor(convCursor{A: ag.ID, S: currentSess, ID: last.ID, Ts: last.Ts})
+		resp["after"] = buildAfterCursor(ag.ID, currentSess, last, page, nil)
 	} else {
 		resp["before"] = ""
 		resp["after"] = ""
@@ -439,7 +485,7 @@ func (s *Server) buildAgentConversation(ag store.Agent) ([]convItem, string) {
 			}
 			continue
 		}
-		parsed := parseClaudeSessionFile(path, sr.SessionID, knownMsgIDs)
+		parsed := s.parseClaudeSessionFileCached(path, sr.SessionID, knownMsgIDs)
 		if idx > 0 {
 			markTs := sr.CreatedAt
 			if len(parsed) > 0 && parsed[0].Ts > 0 {
@@ -529,9 +575,20 @@ type claudeContentBlock struct {
 }
 
 type parsedDraftItem struct {
-	item      convItem
-	isSendMsg bool
-	toolUseID string
+	item        convItem
+	isSendMsg   bool
+	toolUseID   string
+	rawUserText string // non-empty for user text blocks so knownMsgIDs dedupe runs on cached drafts
+}
+
+type claudeFileCache struct {
+	size             int64
+	modUnixNano      int64
+	offset           int64 // byte offset after last complete '\n'-terminated line
+	lineNo           int
+	lastTs           int64
+	drafts           []parsedDraftItem
+	sentToolUseMsgID map[string]string
 }
 
 var (
@@ -555,16 +612,16 @@ func stripSystemTags(s string) string {
 	return s
 }
 
-// readLineCapped reads a single line up to maxBytes. If the line is longer than maxBytes,
-// it drains until '\n' without allocating the full line in memory and returns tooLong=true.
-func readLineCapped(br *bufio.Reader, maxBytes int) (line []byte, tooLong bool, err error) {
+// readLineCappedWithLen reads a single line up to maxBytes, returning the number of raw bytes
+// consumed (including line endings) and whether the line ended with '\n' (complete).
+func readLineCappedWithLen(br *bufio.Reader, maxBytes int) (line []byte, consumed int64, complete bool, tooLong bool, err error) {
 	for {
-		frag, isPrefix, rErr := br.ReadLine()
+		frag, rErr := br.ReadSlice('\n')
+		consumed += int64(len(frag))
 		if len(frag) > 0 {
 			if !tooLong {
 				if len(line)+len(frag) > maxBytes {
 					tooLong = true
-					// Keep only the first 512 bytes for safe type sniffing.
 					if len(line) > 512 {
 						line = line[:512]
 					}
@@ -573,34 +630,80 @@ func readLineCapped(br *bufio.Reader, maxBytes int) (line []byte, tooLong bool, 
 				}
 			}
 		}
-		if rErr != nil {
-			return line, tooLong, rErr
+		if rErr == nil {
+			// Found '\n' -> complete line; strip trailing \r\n.
+			if !tooLong {
+				line = bytes.TrimRight(line, "\r\n")
+			}
+			return line, consumed, true, tooLong, nil
 		}
-		if !isPrefix {
-			return line, tooLong, nil
+		if errors.Is(rErr, bufio.ErrBufferFull) {
+			continue
 		}
+		if !tooLong {
+			line = bytes.TrimRight(line, "\r\n")
+		}
+		return line, consumed, false, tooLong, rErr
 	}
 }
 
-func parseClaudeSessionFile(path, sessionID string, knownMsgIDs map[string]bool) []convItem {
-	f, err := os.Open(path)
-	if err != nil {
+func (s *Server) parseClaudeSessionFileCached(path, sessionID string, knownMsgIDs map[string]bool) []convItem {
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
 		return nil
 	}
-	defer f.Close()
+	size := st.Size()
+	modNano := st.ModTime().UnixNano()
 
+	s.convCacheMu.Lock()
+	if s.convCache == nil {
+		s.convCache = map[string]*claudeFileCache{}
+	}
+	entry := s.convCache[path]
+	if entry != nil && entry.size == size && entry.modUnixNano == modNano {
+		// Unchanged file: zero disk reads, zero JSON parsing.
+		out := materializeClaudeDrafts(entry.drafts, entry.sentToolUseMsgID, knownMsgIDs)
+		s.convCacheMu.Unlock()
+		return out
+	}
+
+	// Clone or create cache entry to update incrementally.
+	if entry == nil || size < entry.offset {
+		entry = &claudeFileCache{
+			sentToolUseMsgID: map[string]string{},
+		}
+		s.convCache[path] = entry
+	}
+	startOffset := entry.offset
+	lineNo := entry.lineNo
+	lastTs := entry.lastTs
+
+	f, oErr := os.Open(path)
+	if oErr != nil {
+		s.convCacheMu.Unlock()
+		return nil
+	}
+	if startOffset > 0 {
+		if _, sErr := f.Seek(startOffset, io.SeekStart); sErr != nil {
+			_ = f.Close()
+			s.convCacheMu.Unlock()
+			return nil
+		}
+	}
 	br := bufio.NewReaderSize(f, 64*1024)
-	sentToolUseMsgID := map[string]string{}
-	var drafts []parsedDraftItem
-	var lastTs int64
-	lineNo := 0
+	curOffset := startOffset
 
 	for {
-		line, tooLong, rErr := readLineCapped(br, maxConvLineBytes)
+		line, consumed, complete, tooLong, rErr := readLineCappedWithLen(br, maxConvLineBytes)
 		if len(line) > 0 || tooLong {
+			if !complete {
+				// Trailing incomplete line (file mid-write): do NOT advance offset past it
+				// so the next poll re-reads it once completed.
+				break
+			}
+			curOffset += consumed
 			lineNo++
 			if tooLong {
-				// Emit placeholder only if this was a user/assistant text line (not a giant tool_result).
 				snip := string(line)
 				if !strings.Contains(snip, `"tool_result"`) {
 					role := ""
@@ -610,7 +713,7 @@ func parseClaudeSessionFile(path, sessionID string, knownMsgIDs map[string]bool)
 						role = "assistant"
 					}
 					if role != "" {
-						drafts = append(drafts, parsedDraftItem{
+						entry.drafts = append(entry.drafts, parsedDraftItem{
 							item: convItem{
 								ID:      fmt.Sprintf("c:%s:L%d:0", sessionID, lineNo),
 								Ts:      lastTs,
@@ -625,42 +728,64 @@ func parseClaudeSessionFile(path, sessionID string, knownMsgIDs map[string]bool)
 			} else {
 				trimmed := bytes.TrimSpace(line)
 				if len(trimmed) > 0 && trimmed[0] == '{' {
-					var entry claudeRawEntry
-					if json.Unmarshal(trimmed, &entry) == nil {
-						ts := parseClaudeTimestamp(entry.Timestamp)
+					var rawEntry claudeRawEntry
+					if json.Unmarshal(trimmed, &rawEntry) == nil {
+						ts := parseClaudeTimestamp(rawEntry.Timestamp)
 						if ts > 0 {
 							lastTs = ts
 						} else {
 							ts = lastTs
 						}
-						if !entry.IsMeta && !entry.IsSidechain && (entry.Type == "user" || entry.Type == "assistant") {
-							entryKey := entry.UUID
+						if !rawEntry.IsMeta && !rawEntry.IsSidechain && (rawEntry.Type == "user" || rawEntry.Type == "assistant") {
+							entryKey := rawEntry.UUID
 							if entryKey == "" {
 								entryKey = fmt.Sprintf("L%d", lineNo)
 							}
 							var env claudeMsgEnvelope
-							if json.Unmarshal(entry.Message, &env) == nil && len(env.Content) > 0 {
-								extractClaudeMessageBlocks(sessionID, entryKey, entry.Type, ts, env.Content, knownMsgIDs, sentToolUseMsgID, &drafts)
+							if json.Unmarshal(rawEntry.Message, &env) == nil && len(env.Content) > 0 {
+								extractClaudeMessageBlocks(sessionID, entryKey, rawEntry.Type, ts, env.Content, entry.sentToolUseMsgID, &entry.drafts)
 							}
 						}
 					}
 				}
 			}
+		} else if complete {
+			curOffset += consumed
 		}
 		if rErr != nil {
-			if errors.Is(rErr, io.EOF) {
-				break
-			}
 			break
 		}
 	}
+	_ = f.Close()
 
+	entry.size = size
+	entry.modUnixNano = modNano
+	entry.offset = curOffset
+	entry.lineNo = lineNo
+	entry.lastTs = lastTs
+
+	out := materializeClaudeDrafts(entry.drafts, entry.sentToolUseMsgID, knownMsgIDs)
+	s.convCacheMu.Unlock()
+	return out
+}
+
+func materializeClaudeDrafts(drafts []parsedDraftItem, sentToolUseMsgID map[string]string, knownMsgIDs map[string]bool) []convItem {
 	out := make([]convItem, 0, len(drafts))
 	for _, d := range drafts {
 		if d.isSendMsg {
 			if msgID, ok := sentToolUseMsgID[d.toolUseID]; ok && knownMsgIDs[msgID] {
 				continue // DB copy is shown instead; drop duplicate send_message tool line.
 			}
+		}
+		if d.rawUserText != "" {
+			cleaned := stripKnownCrewbellMessages(d.rawUserText, knownMsgIDs)
+			if cleaned == "" {
+				continue
+			}
+			it := d.item
+			it.Text = redactScreenSecrets(cleaned)
+			out = append(out, it)
+			continue
 		}
 		out = append(out, d.item)
 	}
@@ -685,7 +810,6 @@ func extractClaudeMessageBlocks(
 	sessionID, entryKey, entryType string,
 	ts int64,
 	rawContent json.RawMessage,
-	knownMsgIDs map[string]bool,
 	sentToolUseMsgID map[string]string,
 	drafts *[]parsedDraftItem,
 ) {
@@ -696,7 +820,7 @@ func extractClaudeMessageBlocks(
 	if trimmed[0] == '"' {
 		var s string
 		if json.Unmarshal(trimmed, &s) == nil {
-			emitClaudeText(sessionID, entryKey, 0, entryType, ts, s, knownMsgIDs, drafts)
+			emitClaudeText(sessionID, entryKey, 0, entryType, ts, s, drafts)
 		}
 		return
 	}
@@ -710,7 +834,7 @@ func extractClaudeMessageBlocks(
 	for idx, blk := range blocks {
 		switch blk.Type {
 		case "text":
-			emitClaudeText(sessionID, entryKey, idx, entryType, ts, blk.Text, knownMsgIDs, drafts)
+			emitClaudeText(sessionID, entryKey, idx, entryType, ts, blk.Text, drafts)
 		case "tool_use":
 			if entryType != "assistant" {
 				continue
@@ -762,7 +886,6 @@ func emitClaudeText(
 	entryType string,
 	ts int64,
 	rawText string,
-	knownMsgIDs map[string]bool,
 	drafts *[]parsedDraftItem,
 ) {
 	cleaned := strings.TrimSpace(stripSystemTags(rawText))
@@ -770,7 +893,28 @@ func emitClaudeText(
 		return
 	}
 	if entryType == "user" {
-		cleaned = stripKnownCrewbellMessages(cleaned, knownMsgIDs)
+		// Only defer Crewbell-message stripping when the text actually carries a Crewbell
+		// header; normal user prompts are redacted once at parse time so unchanged polls
+		// do zero regex work.
+		s := strings.ReplaceAll(cleaned, "\r\n", "\n")
+		s = strings.TrimSpace(hcTagRe.ReplaceAllString(s, ""))
+		if strings.HasPrefix(s, "Please handle Crewbell message") || strings.HasPrefix(s, "Please handle cb:m") {
+			return
+		}
+		if strings.Contains(s, "[Crewbell]") {
+			*drafts = append(*drafts, parsedDraftItem{
+				item: convItem{
+					ID:      fmt.Sprintf("c:%s:%s:%d", sessionID, entryKey, blockIdx),
+					Ts:      ts,
+					Kind:    "text",
+					Role:    entryType,
+					session: sessionID,
+				},
+				rawUserText: s,
+			})
+			return
+		}
+		cleaned = s
 		if cleaned == "" {
 			return
 		}
@@ -788,13 +932,15 @@ func emitClaudeText(
 	})
 }
 
-// stripKnownCrewbellMessages removes any [Crewbell] <name> · cb:<id> blocks whose id is
-// already in knownMsgIDs (including grouped multi-message wakes), while preserving any
-// owner-typed text around them and any unknown cb:<id> blocks.
+// stripKnownCrewbellMessages removes <hc> wrappers, internal nudge lines, and any
+// [Crewbell] <name> · cb:<id> blocks whose id is already in knownMsgIDs (including
+// grouped multi-message wakes), while preserving owner-typed text and unknown cb:<id>.
 func stripKnownCrewbellMessages(text string, knownMsgIDs map[string]bool) string {
 	s := strings.ReplaceAll(text, "\r\n", "\n")
+	s = hcTagRe.ReplaceAllString(s, "")
+	s = strings.TrimSpace(s)
 	// Drop internal hub wake nudges that carry no user text.
-	if strings.HasPrefix(strings.TrimSpace(s), "Please handle Crewbell message") {
+	if strings.HasPrefix(s, "Please handle Crewbell message") || strings.HasPrefix(s, "Please handle cb:m") {
 		return ""
 	}
 	locs := crewbellMsgStartRe.FindAllStringSubmatchIndex(s, -1)

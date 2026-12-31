@@ -175,6 +175,9 @@ func (s *Server) resolveCurrentActivity(agentID, liveState, lastPrompt string) s
 		return ""
 	}
 	if s.store != nil {
+		if ag, err := s.store.GetAgent(agentID); err == nil && ag.PrivateConversation {
+			return ""
+		}
 		if tasks, err := s.store.ListTasks(""); err == nil {
 			var best store.Task
 			for _, t := range tasks {

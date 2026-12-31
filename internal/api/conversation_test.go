@@ -349,4 +349,188 @@ func TestClientConversationDedupeSecretsOversizedIncompleteMultiSessionAndPagina
 	if rrTr.Code != http.StatusOK || strings.Contains(rrTr.Body.String(), "PRIVATE TERMINAL OUTPUT") {
 		t.Fatalf("private agent screen must be withheld on /transcript, got %d: %s", rrTr.Code, rrTr.Body.String())
 	}
+
+	// Private agent current_activity must be empty across agent list, client sessions, and SSE updates!
+	srv.setAgentLiveState(ctx, ag.ID, "working", "TOP SECRET PRIVATE PROMPT", true)
+	gotPrivAg, _ := st.GetAgent(ag.ID)
+	srv.enrichAgentLiveState(&gotPrivAg)
+	if gotPrivAg.CurrentActivity != "" {
+		t.Fatalf("private agent must have empty current_activity, got %q", gotPrivAg.CurrentActivity)
+	}
+	// A device with ONLY tasks:read must NOT receive agent live-state SSE updates!
+	tasksOnlyCh := srv.clientBus.Subscribe(store.Device{ID: "d-tasks", Capabilities: []string{"tasks:read"}}, false)
+	defer srv.clientBus.Unsubscribe(tasksOnlyCh)
+	srv.setAgentLiveState(ctx, otherAg.ID, "working", "agent secret activity", true)
+	select {
+	case ev := <-tasksOnlyCh:
+		t.Fatalf("tasks:read-only device must not receive agent live-state update, got %+v", ev)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestClientConversationSameSecondAfterNudgesAndIncrementalCache(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, err := events.Open(filepath.Join(t.TempDir(), "ev"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+
+	claudeRoot := filepath.Join(t.TempDir(), "claude-projects")
+	projDir := filepath.Join(claudeRoot, "p")
+	_ = os.MkdirAll(projDir, 0755)
+	t.Setenv("CREWBELL_CLAUDE_PROJECTS_DIR", claudeRoot)
+
+	srv := New(st, log)
+	ctx := context.Background()
+	sid := "11111111-2222-3333-4444-555555555555"
+	ag, _ := st.CreateAgent(ctx, store.Agent{
+		CanonicalName: "SameSec", Space: "lab", CLIKind: "claude", Status: "online", LastConversationID: sid,
+	})
+	file := filepath.Join(projDir, sid+".jsonl")
+	addLine := func(ts int64, uuid, typ, contentJSON string) {
+		f, _ := os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		_, _ = f.WriteString(`{"type":"` + typ + `","uuid":"` + uuid + `","timestamp":"` + time.Unix(ts, 0).UTC().Format(time.RFC3339) + `","message":{"role":"` + typ + `","content":` + contentJSON + `}}` + "\n")
+		_ = f.Close()
+	}
+	get := func(q string) (map[string]any, string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7901/v1/client/sessions/"+ag.ID+"/conversation?"+q, nil)
+		req.Header.Set("X-Crewbell-Key", srv.HubKey())
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET conversation failed: %d %s", rr.Code, rr.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rr.Body.Bytes(), &out)
+		return out, rr.Body.String()
+	}
+
+	now := time.Now().Unix()
+	// 1. Poll between send_message tool call and its result (same second) -> DB message reaches phone!
+	addLine(now-5, "u1", "user", `"hello"`)
+	addLine(now-4, "u-nudge1", "user", `"Please handle cb:m1 above."`)
+	addLine(now-3, "u-nudge2", "user", `"<hc from=\"t1a lead\">[Crewbell] Lead · cb:m1\nhello</hc>"`)
+	addLine(now, "u2", "assistant", `[{"type":"tool_use","id":"t1","name":"mcp__crewbell__send_message","input":{}}]`)
+	first, firstRaw := get("limit=50")
+	if strings.Contains(firstRaw, "Please handle") || strings.Contains(firstRaw, "<hc") {
+		t.Fatalf("nudges/<hc> must not be shown: %s", firstRaw)
+	}
+	m, err := srv.broker.Send(ctx, delivery.Message{
+		Ts: now, FromAgentID: ag.ID, FromName: "SameSec", ToKind: "user", ToRef: "user", Kind: "message", Text: "THE ANSWER",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addLine(now, "u3", "user", `[{"type":"tool_result","tool_use_id":"t1","content":"Sent (`+m.ID+`) to user."}]`)
+	addLine(now+1, "u4", "assistant", `[{"type":"text","text":"done"}]`)
+	next1, raw1 := get("after=" + first["after"].(string))
+	if !strings.Contains(raw1, "THE ANSWER") {
+		t.Fatalf("message in bookmark's same second must reach phone: %s", raw1)
+	}
+
+	// 2. Bookmark is a message; agent writes its next line in that same second -> line reaches phone!
+	t2 := now + 20
+	_, _ = srv.broker.Send(ctx, delivery.Message{
+		Ts: t2, FromAgentID: ag.ID, FromName: "SameSec", ToKind: "user", ToRef: "user", Kind: "message", Text: "MSG2",
+	})
+	p2, _ := get("after=" + next1["after"].(string))
+	addLine(t2, "u5", "assistant", `[{"type":"text","text":"THE SAME SECOND LINE"}]`)
+	_, raw3 := get("after=" + p2["after"].(string))
+	if !strings.Contains(raw3, "THE SAME SECOND LINE") {
+		t.Fatalf("line in message bookmark's same second must reach phone: %s", raw3)
+	}
+}
+
+func TestClientConversationLargeFileIdlePollAndIncrementalAppendFast(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, err := events.Open(filepath.Join(t.TempDir(), "ev"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+
+	claudeRoot := filepath.Join(t.TempDir(), "claude-projects")
+	projDir := filepath.Join(claudeRoot, "p")
+	_ = os.MkdirAll(projDir, 0755)
+	t.Setenv("CREWBELL_CLAUDE_PROJECTS_DIR", claudeRoot)
+
+	srv := New(st, log)
+	ctx := context.Background()
+	sid := "22222222-3333-4444-5555-666666666666"
+	ag, _ := st.CreateAgent(ctx, store.Agent{
+		CanonicalName: "BigChat", Space: "lab", CLIKind: "claude", Status: "online", LastConversationID: sid,
+	})
+	file := filepath.Join(projDir, sid+".jsonl")
+	f, err := os.Create(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Write ~24 MB of realistic tool_result + user/assistant lines.
+	baseTs := time.Now().Unix() - 1000
+	pad := strings.Repeat("x", 100*1024)
+	for i := 0; i < 240; i++ {
+		ts := time.Unix(baseTs+int64(i), 0).UTC().Format(time.RFC3339)
+		_, _ = f.WriteString(`{"type":"user","uuid":"tr-` + string(rune('a'+i%26)) + `","timestamp":"` + ts + `","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"` + pad + `"}]}}` + "\n")
+	}
+	tsLast := time.Unix(baseTs+300, 0).UTC().Format(time.RFC3339)
+	_, _ = f.WriteString(`{"type":"assistant","uuid":"a-last","timestamp":"` + tsLast + `","message":{"role":"assistant","content":[{"type":"text","text":"initial done"}]}}` + "\n")
+	_ = f.Close()
+
+	get := func(q string) (map[string]any, time.Duration) {
+		t.Helper()
+		start := time.Now()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7901/v1/client/sessions/"+ag.ID+"/conversation?"+q, nil)
+		req.Header.Set("X-Crewbell-Key", srv.HubKey())
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		elapsed := time.Since(start)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET failed: %d %s", rr.Code, rr.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rr.Body.Bytes(), &out)
+		return out, elapsed
+	}
+
+	// First read parses the 24 MB file and primes the cache.
+	first, firstDur := get("limit=50")
+	afterCur, _ := first["after"].(string)
+
+	// Idle poll with nothing new must cost almost nothing (< 20 ms).
+	idleResp, idleDur := get("after=" + afterCur)
+	t.Logf("24 MB chat: first=%v idle_poll=%v", firstDur.Round(time.Millisecond), idleDur.Round(time.Millisecond))
+	if idleDur > 50*time.Millisecond {
+		t.Fatalf("idle poll on unchanged 24 MB file was too slow: %v", idleDur)
+	}
+	if len(idleResp["items"].([]any)) != 0 {
+		t.Fatalf("expected 0 items on idle poll, got %+v", idleResp["items"])
+	}
+
+	// Appending 1 small line must only parse the newly appended bytes (< 50 ms) and return it!
+	af, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsNew := time.Unix(baseTs+310, 0).UTC().Format(time.RFC3339)
+	_, _ = af.WriteString(`{"type":"assistant","uuid":"a-new-1","timestamp":"` + tsNew + `","message":{"role":"assistant","content":[{"type":"text","text":"brand new reply"}]}}` + "\n")
+	_ = af.Close()
+
+	incResp, incDur := get("after=" + afterCur)
+	t.Logf("24 MB chat: incremental_1_line=%v", incDur.Round(time.Millisecond))
+	if incDur > 50*time.Millisecond {
+		t.Fatalf("incremental 1-line poll on 24 MB file was too slow: %v", incDur)
+	}
+	if len(incResp["items"].([]any)) != 1 {
+		t.Fatalf("expected 1 new item on incremental poll, got %+v", incResp["items"])
+	}
 }

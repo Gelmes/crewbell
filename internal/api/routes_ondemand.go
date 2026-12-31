@@ -1303,6 +1303,7 @@ func (s *Server) handleAgentTelemetry(w http.ResponseWriter, r *http.Request) {
 		ContextSource  string `json:"context_source"`
 		TotalTokensIn  int64  `json:"total_tokens_in"`
 		TotalTokensOut int64  `json:"total_tokens_out"`
+		SkipIdle       bool   `json:"skip_idle"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -1365,7 +1366,9 @@ func (s *Server) handleAgentTelemetry(w http.ResponseWriter, r *http.Request) {
 	if oldTelemetryConv != "" {
 		s.log.Info("agent.conversation_replaced", "agent", l.AgentID, "old_conversation_id", oldTelemetryConv, "new_conversation_id", body.SessionID, "via", "telemetry")
 	}
-	s.setAgentLiveState(r.Context(), l.AgentID, "idle", "", false)
+	if !body.SkipIdle {
+		s.setAgentLiveState(r.Context(), l.AgentID, "idle", "", false)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1438,6 +1441,7 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 		ContextTokens  int64  `json:"context_tokens"`
 		TotalTokensIn  int64  `json:"total_tokens_in"`
 		TotalTokensOut int64  `json:"total_tokens_out"`
+		SkipIdle       bool   `json:"skip_idle"`
 	}
 	byModelMap := map[string]*modelAgg{}
 	rows := make([]map[string]any, 0, len(agents))
