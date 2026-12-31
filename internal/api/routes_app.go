@@ -1,11 +1,16 @@
 package api
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"mime"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/crewbell/crewbell/internal/webui"
 )
@@ -55,15 +60,26 @@ func (s *Server) servePhoneApp(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not found")
 		return
 	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
 
 	base := strings.ToLower(path.Base(cleanURL))
 	if strings.HasSuffix(base, ".webmanifest") {
 		w.Header().Set("Content-Type", "application/manifest+json")
+	} else if ct := mime.TypeByExtension(filepath.Ext(base)); ct != "" {
+		w.Header().Set("Content-Type", ct)
 	}
 	if base == "index.html" || base == "sw.js" {
 		w.Header().Set("Cache-Control", "no-cache")
 	} else {
 		w.Header().Set("Cache-Control", "public, max-age=300")
 	}
-	http.ServeFile(w, r, target)
+	sum := sha256.Sum256(data)
+	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:16])+`"`)
+	// Pass zero modtime so http.ServeContent uses our content ETag and omits Last-Modified,
+	// ensuring phone PWA updates work even when app_dir contains files with older timestamps.
+	http.ServeContent(w, r, base, time.Time{}, bytes.NewReader(data))
 }
