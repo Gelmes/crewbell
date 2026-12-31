@@ -308,3 +308,82 @@ func TestSyncAgentLiveStatesRecoversAfterHubRestart(t *testing.T) {
 	check(ag2.ID, "waiting", true)
 	check(ag3.ID, "idle", false)
 }
+
+type swapSyncLauncher struct {
+	fakeLiveLauncher
+	during func()
+}
+
+func (f *swapSyncLauncher) Inspect(ctx context.Context, ref string) (launcher.TerminalInfo, error) {
+	info, err := f.fakeLiveLauncher.Inspect(ctx, ref)
+	if f.during != nil {
+		d := f.during
+		f.during = nil
+		d()
+	}
+	return info, err
+}
+
+func TestSyncAgentLiveStatesCompareAndClearAndFinishedAndCleanActivity(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, err := events.Open(filepath.Join(t.TempDir(), "ev"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+
+	ctx := context.Background()
+	srv := New(st, log)
+	fl := &swapSyncLauncher{fakeLiveLauncher: fakeLiveLauncher{
+		infos: map[string]launcher.TerminalInfo{},
+		errs:  map[string]error{},
+	}}
+	srv.SetLauncher(fl, "http://127.0.0.1:7901")
+
+	ag, _ := st.CreateAgent(ctx, store.Agent{
+		CanonicalName: "Swap-Worker", Space: "projects", CLIKind: "claude", Status: "online",
+	})
+	srv.setTerminal(ag.ID, "old-ref")
+
+	// 1. New terminal swapped in during Inspect must survive SyncAgentLiveStates!
+	fl.errs["old-ref"] = launcher.ErrTerminalNotFound
+	fl.during = func() { srv.setTerminal(ag.ID, "new-ref") }
+	srv.SyncAgentLiveStates(ctx)
+	got, _ := st.GetAgent(ag.ID)
+	if srv.getTerminal(ag.ID) != "new-ref" || got.Status != "online" {
+		t.Fatalf("new terminal lost during sync: ref=%q status=%q", srv.getTerminal(ag.ID), got.Status)
+	}
+
+	// 2. State "finished" (e.g. /exit) marks agent offline/sleeping!
+	fl.infos["new-ref"] = launcher.TerminalInfo{State: "finished"}
+	srv.setAgentLiveState(ctx, ag.ID, "working", "previous turn", true)
+	srv.SyncAgentLiveStates(ctx)
+	got, _ = st.GetAgent(ag.ID)
+	srv.enrichAgentLiveState(&got)
+	if got.LiveState != "sleeping" || got.Status != "offline" {
+		t.Fatalf("finished terminal must mark sleeping/offline, got live=%q status=%q", got.LiveState, got.Status)
+	}
+
+	// 3. Ending a turn (idle) clears LastPrompt so next terminal-typed turn doesn't show stale prompt.
+	_, _ = st.UpdateAgentFields(ctx, ag.ID, func(a *store.Agent) { a.Status = "online" })
+	srv.setAgentLiveState(ctx, ag.ID, "working", "old request", true)
+	srv.setAgentLiveState(ctx, ag.ID, "idle", "", false)
+	srv.setAgentLiveState(ctx, ag.ID, "working", "", false)
+	got, _ = st.GetAgent(ag.ID)
+	srv.enrichAgentLiveState(&got)
+	if got.CurrentActivity != "" {
+		t.Fatalf("previous turn prompt must be cleared on idle, got %q", got.CurrentActivity)
+	}
+
+	// 4. Nit: <hc ...> wrapper and "Please handle cb:m1 above." are cleaned/skipped.
+	if got := cleanActivityLine(`<hc from="t10b lead">[Crewbell] Lead · cb:m1` + "\n" + `Ship the build</hc>`); got != "Ship the build" {
+		t.Fatalf("expected <hc> wrapper stripped, got %q", got)
+	}
+	if got := cleanActivityLine("Please handle cb:m1 above."); got != "" {
+		t.Fatalf("expected nudge line skipped, got %q", got)
+	}
+}

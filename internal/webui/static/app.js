@@ -1143,13 +1143,27 @@ function recordLiveStateChange(agentId, nextState) {
   lastAgentLiveStates[agentId] = nextState;
 }
 
+let agentStateRefreshDeferred = false;
 function scheduleAgentStateRefresh() {
   if (agentStateRefreshTimer) return;
   agentStateRefreshTimer = setTimeout(async () => {
     agentStateRefreshTimer = null;
     try {
       const [agents, digest] = await Promise.all([api('GET', '/v1/agents'), api('GET', '/v1/digest')]);
-      renderAgents((agents && agents.agents) || []);
+      const agGrid = $('agentGrid');
+      const activeEl = document.activeElement;
+      const controlFocused = !!(agGrid && activeEl && agGrid.contains(activeEl) && /^(INPUT|SELECT|TEXTAREA|BUTTON)$/i.test(activeEl.tagName));
+      if (controlFocused) {
+        if (!agentStateRefreshDeferred) {
+          agentStateRefreshDeferred = true;
+          activeEl.addEventListener('blur', () => {
+            agentStateRefreshDeferred = false;
+            scheduleAgentStateRefresh();
+          }, { once: true });
+        }
+      } else {
+        renderAgents((agents && agents.agents) || []);
+      }
       renderDigest((digest && digest.spaces) || []);
     } catch { /* ignore transient error */ }
   }, 150);

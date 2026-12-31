@@ -48,6 +48,28 @@ func (s *Server) setTerminal(agentID, ref string) {
 	})
 }
 
+// clearEndedTerminalIfMatch atomically clears agentID's terminal_ref and marks it
+// offline/not-busy ONLY if its current terminal ref still equals expectedRef.
+func (s *Server) clearEndedTerminalIfMatch(ctx context.Context, agentID, expectedRef string) bool {
+	s.termMu.Lock()
+	if s.terminals[agentID] != expectedRef {
+		s.termMu.Unlock()
+		return false
+	}
+	delete(s.terminals, agentID)
+	s.termMu.Unlock()
+	_, _ = s.store.UpdateAgentFields(ctx, agentID, func(a *store.Agent) {
+		if a.TerminalRef == expectedRef || a.TerminalRef == "" {
+			a.TerminalRef = ""
+			if a.Status == "online" || a.Status == "stuck" {
+				a.Status = "offline"
+			}
+			a.Busy = false
+		}
+	})
+	return true
+}
+
 func (s *Server) getTerminal(agentID string) string {
 	s.termMu.Lock()
 	ref := s.terminals[agentID]

@@ -20,6 +20,7 @@ type agentLiveEntry struct {
 
 var framedHeaderLineRe = regexp.MustCompile(`^\[Crewbell\]\s+[^\n]*\bcb:m\d+\b[^\n]*\n?`)
 var taskPrefixRe = regexp.MustCompile(`^\[Task\s+t\d+\]\s*`)
+var hcTagRe = regexp.MustCompile(`</?hc(?:\s+[^>]*)?>`)
 
 func cleanActivityLine(raw string) string {
 	s := strings.TrimSpace(raw)
@@ -27,11 +28,13 @@ func cleanActivityLine(raw string) string {
 		return ""
 	}
 	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = hcTagRe.ReplaceAllString(s, "")
+	s = strings.TrimSpace(s)
 	// Strip Crewbell message framing header if present so the real request text leads.
 	s = framedHeaderLineRe.ReplaceAllString(s, "")
 	s = strings.TrimSpace(s)
 	// Skip generic internal nudge lines that carry no task context.
-	if strings.HasPrefix(s, "Please handle Crewbell message") {
+	if strings.HasPrefix(s, "Please handle Crewbell message") || strings.HasPrefix(s, "Please handle cb:m") {
 		return ""
 	}
 	// Take the first non-empty line, redact secrets, and cap length.
@@ -121,7 +124,7 @@ func (s *Server) setAgentLiveState(ctx context.Context, agentID, state, rawPromp
 		cur.Since = now
 		changed = true
 	}
-	if state == "sleeping" {
+	if state == "sleeping" || state == "idle" {
 		if cur.LastPrompt != "" {
 			cur.LastPrompt = ""
 			changed = true
@@ -274,28 +277,18 @@ func (s *Server) SyncAgentLiveStates(ctx context.Context) {
 		cancel()
 		if iErr != nil {
 			if errors.Is(iErr, launcher.ErrTerminalNotFound) {
-				// Killed/removed terminal: clear terminal_ref and mark offline/sleeping.
-				s.setTerminal(ag.ID, "")
-				_, _ = s.store.UpdateAgentFields(ctx, ag.ID, func(a *store.Agent) {
-					if a.Status == "online" || a.Status == "stuck" {
-						a.Status = "offline"
-					}
-					a.Busy = false
-				})
-				s.setAgentLiveState(ctx, ag.ID, "sleeping", "", true)
+				// Killed/removed terminal: clear only if ref still matches, then mark sleeping.
+				if s.clearEndedTerminalIfMatch(ctx, ag.ID, ref) {
+					s.setAgentLiveState(ctx, ag.ID, "sleeping", "", true)
+				}
 			}
 			continue
 		}
 		stateLow := strings.ToLower(strings.TrimSpace(info.State))
-		if stateLow == "exited" || stateLow == "killed" || stateLow == "dead" {
-			s.setTerminal(ag.ID, "")
-			_, _ = s.store.UpdateAgentFields(ctx, ag.ID, func(a *store.Agent) {
-				if a.Status == "online" || a.Status == "stuck" {
-					a.Status = "offline"
-				}
-				a.Busy = false
-			})
-			s.setAgentLiveState(ctx, ag.ID, "sleeping", "", true)
+		if stateLow != "" && stateLow != "live" {
+			if s.clearEndedTerminalIfMatch(ctx, ag.ID, ref) {
+				s.setAgentLiveState(ctx, ag.ID, "sleeping", "", true)
+			}
 			continue
 		}
 
