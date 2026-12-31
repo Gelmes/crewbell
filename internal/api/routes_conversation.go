@@ -48,35 +48,44 @@ type convCursor struct {
 
 const (
 	convAfterWindowSec = 10
-	convAfterMaxSeen   = 64
+	convAfterMaxSeen   = 200
+	convCacheTTL       = time.Hour
 )
 
-func buildAfterCursor(agentID, sessID string, last convItem, allShown []convItem, prevSeen []string) string {
-	cutoff := last.Ts - convAfterWindowSec
-	seenMap := map[string]bool{last.ID: true}
+func buildAfterCursor(agentID, sessID, anchorID string, anchorTs int64, page, allItems []convItem, exclude map[string]bool, prevSeen []string) string {
+	cutoff := anchorTs - convAfterWindowSec
+	seenMap := map[string]bool{}
 	var seen []string
-	seen = append(seen, last.ID)
-	for i := len(allShown) - 1; i >= 0 && len(seen) < convAfterMaxSeen; i-- {
-		it := allShown[i]
-		if it.Ts >= cutoff && !seenMap[it.ID] {
-			seenMap[it.ID] = true
-			seen = append(seen, it.ID)
+	add := func(id string) {
+		if id == "" || seenMap[id] || len(seen) >= convAfterMaxSeen {
+			return
+		}
+		seenMap[id] = true
+		seen = append(seen, id)
+	}
+	add(anchorID)
+	for i := len(page) - 1; i >= 0 && len(seen) < convAfterMaxSeen; i-- {
+		if page[i].Ts >= cutoff {
+			add(page[i].ID)
+		}
+	}
+	for i := len(allItems) - 1; i >= 0 && len(seen) < convAfterMaxSeen; i-- {
+		it := allItems[i]
+		if it.Ts >= cutoff && !exclude[it.ID] {
+			add(it.ID)
 		}
 	}
 	for _, id := range prevSeen {
 		if len(seen) >= convAfterMaxSeen {
 			break
 		}
-		if id != "" && !seenMap[id] {
-			seenMap[id] = true
-			seen = append(seen, id)
-		}
+		add(id)
 	}
 	return encodeConvCursor(convCursor{
 		A:    agentID,
 		S:    sessID,
-		ID:   last.ID,
-		Ts:   last.Ts,
+		ID:   anchorID,
+		Ts:   anchorTs,
 		Seen: seen,
 	})
 }
@@ -298,8 +307,19 @@ func (s *Server) handleClientConversation(w http.ResponseWriter, r *http.Request
 		nextAfter := afterRaw
 		if len(page) > 0 {
 			last := page[len(page)-1]
-			// Preserve previously seen IDs near the boundary so nothing in the 10s window repeats.
-			nextAfter = buildAfterCursor(ag.ID, currentSess, last, page, afterCur.Seen)
+			anchorTs, anchorID := last.Ts, last.ID
+			if afterCur.Ts > anchorTs {
+				anchorTs, anchorID = afterCur.Ts, afterCur.ID
+			}
+			var undelivered map[string]bool
+			if more {
+				undelivered = make(map[string]bool, len(newer)-len(page))
+				for _, it := range newer[len(page):] {
+					undelivered[it.ID] = true
+				}
+			}
+			// Preserve previously seen IDs and all delivered items in the 10s window so nothing repeats.
+			nextAfter = buildAfterCursor(ag.ID, currentSess, anchorID, anchorTs, page, items, undelivered, afterCur.Seen)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"items": nonNil(page),
@@ -345,7 +365,7 @@ func (s *Server) handleClientConversation(w http.ResponseWriter, r *http.Request
 		first := page[0]
 		last := page[len(page)-1]
 		resp["before"] = encodeConvCursor(convCursor{A: ag.ID, S: currentSess, ID: first.ID, Ts: first.Ts})
-		resp["after"] = buildAfterCursor(ag.ID, currentSess, last, page, nil)
+		resp["after"] = buildAfterCursor(ag.ID, currentSess, last.ID, last.Ts, page, items, nil, nil)
 	} else {
 		resp["before"] = ""
 		resp["after"] = ""
@@ -587,6 +607,7 @@ type claudeFileCache struct {
 	offset           int64 // byte offset after last complete '\n'-terminated line
 	lineNo           int
 	lastTs           int64
+	lastAccess       time.Time
 	drafts           []parsedDraftItem
 	sentToolUseMsgID map[string]string
 }
@@ -655,12 +676,19 @@ func (s *Server) parseClaudeSessionFileCached(path, sessionID string, knownMsgID
 	size := st.Size()
 	modNano := st.ModTime().UnixNano()
 
+	now := time.Now()
 	s.convCacheMu.Lock()
 	if s.convCache == nil {
 		s.convCache = map[string]*claudeFileCache{}
 	}
+	for k, v := range s.convCache {
+		if k != path && now.Sub(v.lastAccess) > convCacheTTL {
+			delete(s.convCache, k)
+		}
+	}
 	entry := s.convCache[path]
 	if entry != nil && entry.size == size && entry.modUnixNano == modNano {
+		entry.lastAccess = now
 		// Unchanged file: zero disk reads, zero JSON parsing.
 		out := materializeClaudeDrafts(entry.drafts, entry.sentToolUseMsgID, knownMsgIDs)
 		s.convCacheMu.Unlock()
@@ -674,6 +702,7 @@ func (s *Server) parseClaudeSessionFileCached(path, sessionID string, knownMsgID
 		}
 		s.convCache[path] = entry
 	}
+	entry.lastAccess = now
 	startOffset := entry.offset
 	lineNo := entry.lineNo
 	lastTs := entry.lastTs

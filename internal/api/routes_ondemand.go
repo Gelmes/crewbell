@@ -1441,7 +1441,6 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 		ContextTokens  int64  `json:"context_tokens"`
 		TotalTokensIn  int64  `json:"total_tokens_in"`
 		TotalTokensOut int64  `json:"total_tokens_out"`
-		SkipIdle       bool   `json:"skip_idle"`
 	}
 	byModelMap := map[string]*modelAgg{}
 	rows := make([]map[string]any, 0, len(agents))

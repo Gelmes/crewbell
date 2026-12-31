@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -532,5 +533,193 @@ func TestClientConversationLargeFileIdlePollAndIncrementalAppendFast(t *testing.
 	}
 	if len(incResp["items"].([]any)) != 1 {
 		t.Fatalf("expected 1 new item on incremental poll, got %+v", incResp["items"])
+	}
+}
+
+func newConversationTestEnv(t *testing.T, sessID string) (*Server, *store.Store, string, string, store.Agent) {
+	t.Helper()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	log, err := events.Open(filepath.Join(t.TempDir(), "ev"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.Close() })
+	projRoot := filepath.Join(t.TempDir(), "claude-projects")
+	if err := os.MkdirAll(projRoot, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CREWBELL_CLAUDE_PROJECTS_DIR", projRoot)
+	srv := New(st, log)
+	ag, err := st.CreateAgent(context.Background(), store.Agent{
+		CanonicalName:      "ConvWorker",
+		Space:              "lab",
+		CLIKind:            "claude",
+		Status:             "online",
+		LastConversationID: sessID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, st, projRoot, srv.HubKey(), ag
+}
+
+func TestConversationLateLineDoesNotMoveBookmarkBackwards(t *testing.T) {
+	srv, st, projRoot, hubKey, ag := newConversationTestEnv(t, "sess-late")
+	sessDir := filepath.Join(projRoot, "proj-late")
+	if err := os.MkdirAll(sessDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(sessDir, "sess-late.jsonl")
+	baseTs := int64(1735600000)
+
+	// Seed 20 old items spread over [baseTs-30 .. baseTs] so a sliding window would keep pulling old lines back.
+	var sb strings.Builder
+	for i := 0; i < 20; i++ {
+		ts := time.Unix(baseTs-30+int64(i*2), 0).UTC().Format(time.RFC3339)
+		fmt.Fprintf(&sb, `{"type":"assistant","uuid":"old-%02d","timestamp":"%s","message":{"role":"assistant","content":[{"type":"text","text":"old line %d"}]}}`+"\n", i, ts, i)
+	}
+	if err := os.WriteFile(file, []byte(sb.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = st
+
+	get := func(q string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7901/v1/client/sessions/"+ag.ID+"/conversation?"+q, nil)
+		req.Header.Set("X-Crewbell-Key", hubKey)
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET %s -> %d: %s", q, rr.Code, rr.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rr.Body.Bytes(), &out)
+		return out
+	}
+
+	first := get("limit=50")
+	afterCur, _ := first["after"].(string)
+	if afterCur == "" {
+		t.Fatal("expected non-empty after cursor")
+	}
+	origCur, err := decodeConvCursor(afterCur)
+	if err != nil {
+		t.Fatalf("decode orig cursor: %v", err)
+	}
+
+	// Append a late line whose timestamp is 8 seconds BEFORE the bookmark (inside the 10s window).
+	af, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateTs := time.Unix(origCur.Ts-8, 0).UTC().Format(time.RFC3339)
+	_, _ = af.WriteString(`{"type":"assistant","uuid":"late-1","timestamp":"` + lateTs + `","message":{"role":"assistant","content":[{"type":"text","text":"late arrival"}]}}` + "\n")
+	_ = af.Close()
+
+	// Poll 1: should return ONLY the late line, and bookmark Ts must NOT move backwards.
+	p1 := get("after=" + afterCur)
+	p1Items := p1["items"].([]any)
+	if len(p1Items) != 1 {
+		t.Fatalf("poll 1: expected 1 late item, got %d: %+v", len(p1Items), p1Items)
+	}
+	after1, _ := p1["after"].(string)
+	cur1, err := decodeConvCursor(after1)
+	if err != nil {
+		t.Fatalf("decode cursor 1: %v", err)
+	}
+	if cur1.Ts < origCur.Ts {
+		t.Fatalf("bookmark moved backwards: orig=%d new=%d", origCur.Ts, cur1.Ts)
+	}
+
+	// Poll 2 and Poll 3: must BOTH come back completely empty (no old lines resurrected).
+	p2 := get("after=" + after1)
+	if got := len(p2["items"].([]any)); got != 0 {
+		t.Fatalf("poll 2: expected 0 items, got %d: %+v", got, p2["items"])
+	}
+	after2, _ := p2["after"].(string)
+	p3 := get("after=" + after2)
+	if got := len(p3["items"].([]any)); got != 0 {
+		t.Fatalf("poll 3: expected 0 items, got %d: %+v", got, p3["items"])
+	}
+}
+
+func TestConversationInitialPageBusyWindowAndForwardMore(t *testing.T) {
+	srv, st, projRoot, hubKey, ag := newConversationTestEnv(t, "sess-busy")
+	sessDir := filepath.Join(projRoot, "proj-busy")
+	if err := os.MkdirAll(sessDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(sessDir, "sess-busy.jsonl")
+	baseTs := int64(1735610000)
+
+	// Write 70 items all within a single 5-second window; initial page limit=50 cuts off the oldest 20.
+	var sb strings.Builder
+	for i := 0; i < 70; i++ {
+		ts := time.Unix(baseTs+int64(i%5), 0).UTC().Format(time.RFC3339)
+		fmt.Fprintf(&sb, `{"type":"assistant","uuid":"b-%03d","timestamp":"%s","message":{"role":"assistant","content":[{"type":"text","text":"burst %d"}]}}`+"\n", i, ts, i)
+	}
+	if err := os.WriteFile(file, []byte(sb.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = st
+
+	get := func(q string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7901/v1/client/sessions/"+ag.ID+"/conversation?"+q, nil)
+		req.Header.Set("X-Crewbell-Key", hubKey)
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET %s -> %d: %s", q, rr.Code, rr.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rr.Body.Bytes(), &out)
+		return out
+	}
+
+	first := get("limit=50")
+	if got := len(first["items"].([]any)); got != 50 {
+		t.Fatalf("expected 50 items on initial page, got %d", got)
+	}
+	afterCur, _ := first["after"].(string)
+
+	// Next poll with nothing new must return 0 items (the 20 cut-off older items in the 10s window must NOT come back as new).
+	p1 := get("after=" + afterCur)
+	if got := len(p1["items"].([]any)); got != 0 {
+		t.Fatalf("expected 0 items after busy initial page, got %d", got)
+	}
+
+	// Now append 15 new items and poll with limit=10 -> must deliver 10 with more=true, then the remaining 5 with more=false.
+	af, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsNext := time.Unix(baseTs+6, 0).UTC().Format(time.RFC3339)
+	for i := 0; i < 15; i++ {
+		fmt.Fprintf(af, `{"type":"assistant","uuid":"n-%02d","timestamp":"%s","message":{"role":"assistant","content":[{"type":"text","text":"new %d"}]}}`+"\n", i, tsNext, i)
+	}
+	_ = af.Close()
+
+	p2 := get("limit=10&after=" + afterCur)
+	if got := len(p2["items"].([]any)); got != 10 {
+		t.Fatalf("expected 10 items on first forward page, got %d", got)
+	}
+	if more, _ := p2["more"].(bool); !more {
+		t.Fatalf("expected more=true on first forward page")
+	}
+	p3 := get("limit=10&after=" + p2["after"].(string))
+	if got := len(p3["items"].([]any)); got != 5 {
+		t.Fatalf("expected 5 remaining items on second forward page, got %d", got)
+	}
+	if more, _ := p3["more"].(bool); more {
+		t.Fatalf("expected more=false on second forward page")
+	}
+	p4 := get("limit=10&after=" + p3["after"].(string))
+	if got := len(p4["items"].([]any)); got != 0 {
+		t.Fatalf("expected 0 items after catching up, got %d", got)
 	}
 }
