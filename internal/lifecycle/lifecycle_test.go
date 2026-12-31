@@ -100,3 +100,119 @@ func TestRestartStopsOldAndStartsNewHub(t *testing.T) {
 		t.Fatalf("expected clean restart: res=%+v starts=%d err=%v", res, starts, err)
 	}
 }
+
+func TestRestartWaitsForSlowClosingHubToReleaseLock(t *testing.T) {
+	home := t.TempDir()
+	oldLock, err := AcquireHubLock(home, 7901)
+	if err != nil {
+		t.Fatalf("acquire initial hub lock: %v", err)
+	}
+	defer oldLock.Release()
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.NewWithKey(st, log, "slow-close-key")
+
+	var running atomic.Bool
+	var lockReleased atomic.Bool
+	running.Store(true)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !running.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		srv.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	// Simulate a slow-closing hub: HTTP stops right away, but SQLite/teardown holds hub.lock for 350ms.
+	srv.OnShutdown(func() {
+		running.Store(false)
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			_ = oldLock.Release()
+			lockReleased.Store(true)
+		}()
+	})
+
+	var newLock *HubLock
+	defer func() {
+		if newLock != nil {
+			_ = newLock.Release()
+		}
+	}()
+
+	res, err := Restart(context.Background(), Options{
+		BaseURL: ts.URL,
+		HubKey:  "slow-close-key",
+		Home:    home,
+		StartHub: func() error {
+			if !lockReleased.Load() {
+				t.Errorf("StartHub called before old hub released hub.lock")
+			}
+			lk, lErr := AcquireHubLock(home, 7901)
+			if lErr != nil {
+				return lErr
+			}
+			newLock = lk
+			running.Store(true)
+			return nil
+		},
+		WaitTimeout: 3 * time.Second,
+	})
+	if err != nil || !res.WasRunning || !res.Started {
+		t.Fatalf("expected restart to wait for slow-closing lock and succeed: res=%+v err=%v", res, err)
+	}
+}
+
+func TestRestartTimesOutIfHubNeverReleasesLock(t *testing.T) {
+	home := t.TempDir()
+	oldLock, err := AcquireHubLock(home, 7901)
+	if err != nil {
+		t.Fatalf("acquire initial hub lock: %v", err)
+	}
+	defer oldLock.Release()
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	log, _ := events.Open("")
+	srv := api.NewWithKey(st, log, "stuck-lock-key")
+
+	var running atomic.Bool
+	running.Store(true)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !running.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		srv.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	// HTTP stops immediately, but hub.lock is never released.
+	srv.OnShutdown(func() { running.Store(false) })
+
+	startCalled := false
+	_, err = Restart(context.Background(), Options{
+		BaseURL: ts.URL,
+		HubKey:  "stuck-lock-key",
+		Home:    home,
+		StartHub: func() error {
+			startCalled = true
+			return nil
+		},
+		WaitTimeout: 350 * time.Millisecond,
+	})
+	if err == nil || !strings.Contains(err.Error(), "hub.lock") {
+		t.Fatalf("expected timeout error mentioning hub.lock, got %v", err)
+	}
+	if startCalled {
+		t.Fatalf("StartHub must NOT be called when old hub never releases hub.lock")
+	}
+}

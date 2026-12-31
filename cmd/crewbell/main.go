@@ -542,6 +542,7 @@ func runStop(args []string) {
 	res, err := lifecycle.Stop(context.Background(), lifecycle.Options{
 		BaseURL: fmt.Sprintf("http://127.0.0.1:%d", *port),
 		HubKey:  hubKey,
+		Home:    *home,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crewbell stop: %v\n", err)
@@ -569,6 +570,7 @@ func runRestart(args []string) {
 	res, err := lifecycle.Restart(context.Background(), lifecycle.Options{
 		BaseURL: fmt.Sprintf("http://127.0.0.1:%d", *port),
 		HubKey:  hubKey,
+		Home:    *home,
 		StartHub: func() error {
 			return startDetached(exe, "supervise", "--port", fmt.Sprint(*port), "--home", *home)
 		},
