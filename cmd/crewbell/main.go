@@ -171,6 +171,7 @@ func runServe(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	handler.OnShutdown(stop)
+	handler.SyncPendingRuleCards(ctx)
 	go ondemand.NewScheduler(st, log, handler.SchedulerActions()).Run(ctx)
 	go func() {
 		t := time.NewTicker(60 * time.Second)

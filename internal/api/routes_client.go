@@ -532,6 +532,10 @@ func formatClientInboxItem(it store.InboxItem) map[string]any {
 	if it.DefaultAt > now {
 		defaultAfter = it.DefaultAt - now
 	}
+	opts := nonNil(it.Options)
+	if strings.EqualFold(strings.TrimSpace(it.Kind), "rule_proposal") {
+		opts = []string{}
+	}
 	out := map[string]any{
 		"id":            it.ID,
 		"kind":          it.Kind,
@@ -540,7 +544,7 @@ func formatClientInboxItem(it store.InboxItem) map[string]any {
 		"ref_id":        it.RefID,
 		"title":         it.Title,
 		"body":          it.Body,
-		"options":       nonNil(it.Options),
+		"options":       opts,
 		"default":       it.DefaultValue,
 		"default_at":    it.DefaultAt,
 		"default_after": defaultAfter,
@@ -814,7 +818,7 @@ func (s *Server) handleClientAnswerPrompt(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := r.PathValue("id")
-	if existing, err := s.store.GetInboxItem(id); err == nil && !isOwner && isOwnerOnlyInboxKind(existing.Kind) {
+	if existing, err := s.store.GetInboxItem(id); err == nil && !isOwner && (isOwnerOnlyInboxKind(existing.Kind) || strings.EqualFold(strings.TrimSpace(existing.Kind), "rule_proposal")) {
 		writeErr(w, http.StatusForbidden, "owner-only approval item cannot be resolved by a remote client")
 		return
 	}

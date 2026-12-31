@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -611,6 +612,10 @@ func (s *Server) resolveInboxCommon(w http.ResponseWriter, r *http.Request, id s
 		writeErr(w, http.StatusForbidden, "owner-only approval item cannot be resolved by a remote client")
 		return
 	}
+	if !isOwner && strings.EqualFold(strings.TrimSpace(curItem.Kind), "rule_proposal") {
+		writeErr(w, http.StatusForbidden, "proposed rules must be answered on the PC")
+		return
+	}
 	if curItem.Status != "open" {
 		itemOut := any(curItem)
 		if forClient {
@@ -706,17 +711,18 @@ func (s *Server) resolveInboxCommon(w http.ResponseWriter, r *http.Request, id s
 		}
 	}
 	if curItem.Kind == "rule_proposal" && curItem.RefID != "" {
-		newStatus := ""
+		lowRes := strings.ToLower(strings.TrimSpace(body.Resolution))
 		if isApproved {
-			newStatus = "active"
-		} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(body.Resolution)), "reject") ||
-			strings.HasPrefix(strings.ToLower(strings.TrimSpace(body.Resolution)), "deny") {
-			newStatus = "rejected"
-		}
-		if newStatus != "" {
 			if _, rErr := s.store.UpdateRule(actionCtx, curItem.RefID, func(cur *store.Rule) {
-				cur.Status = newStatus
+				cur.Status = "active"
 			}, "owner"); rErr != nil {
+				writeErr(w, http.StatusConflict, rErr.Error())
+				return
+			}
+		} else if strings.HasPrefix(lowRes, "reject") ||
+			strings.HasPrefix(lowRes, "deny") ||
+			strings.HasPrefix(lowRes, "decline") {
+			if _, rErr := s.store.RemoveRule(actionCtx, curItem.RefID, "owner"); rErr != nil && !errors.Is(rErr, store.ErrRuleRemoved) {
 				writeErr(w, http.StatusConflict, rErr.Error())
 				return
 			}
@@ -848,6 +854,9 @@ func (s *Server) SweepExpiredDefaults(ctx context.Context) int {
 	}
 	applied := 0
 	for _, it := range openItems {
+		if !strings.EqualFold(strings.TrimSpace(it.Kind), "question") {
+			continue
+		}
 		if it.CreatedAt < enabledAt {
 			continue
 		}
@@ -857,14 +866,15 @@ func (s *Server) SweepExpiredDefaults(ctx context.Context) int {
 		mu := s.inboxResolveLock(it.ID)
 		mu.Lock()
 		cur, gErr := s.store.GetInboxItem(it.ID)
-		if gErr != nil || cur.Status != "open" || cur.CreatedAt < enabledAt || cur.DefaultAt <= 0 || cur.DefaultAt > now || strings.TrimSpace(cur.DefaultValue) == "" {
+		if gErr != nil || cur.Status != "open" || !strings.EqualFold(strings.TrimSpace(cur.Kind), "question") || cur.CreatedAt < enabledAt || cur.DefaultAt <= 0 || cur.DefaultAt > now || strings.TrimSpace(cur.DefaultValue) == "" {
 			mu.Unlock()
 			continue
 		}
-		resText := "Default applied: " + strings.TrimSpace(cur.DefaultValue)
+		defaultVal := strings.TrimSpace(cur.DefaultValue)
+		resText := "Default applied: " + defaultVal
 		var replyMsg *delivery.Message
 		if t, tErr := s.resolveInboxReplyTarget(cur, nil); tErr == nil {
-			m := buildInboxReplyMessage(cur, resText, t)
+			m := buildInboxDefaultAppliedMessage(cur, defaultVal, t)
 			replyMsg = &m
 		}
 		resolved, _, rErr := s.broker.ResolveInboxAndSend(ctx, cur.ID, resText, replyMsg, false)
@@ -876,6 +886,61 @@ func (s *Server) SweepExpiredDefaults(ctx context.Context) int {
 		s.log.Info("inbox.default_applied", "item", resolved.ID, "agent", resolved.AgentID, "default", cur.DefaultValue)
 	}
 	return applied
+}
+
+// SyncPendingRuleCards ensures every pending, non-removed standing rule has an open
+// rule_proposal Inbox card (for example, rules that were already waiting before upgrade).
+// Idempotent across restarts: rules that already have an open card get no duplicate.
+func (s *Server) SyncPendingRuleCards(ctx context.Context) int {
+	if s.store == nil {
+		return 0
+	}
+	rules, err := s.store.ListRules("", false)
+	if err != nil {
+		return 0
+	}
+	openItems, err := s.store.ListInbox("open")
+	if err != nil {
+		return 0
+	}
+	hasCard := make(map[string]bool, len(openItems))
+	for _, it := range openItems {
+		if strings.EqualFold(strings.TrimSpace(it.Kind), "rule_proposal") && it.RefID != "" {
+			hasCard[it.RefID] = true
+		}
+	}
+	created := 0
+	for _, r := range rules {
+		if r.Status != "pending" || r.RemovedAt != 0 || hasCard[r.ID] {
+			continue
+		}
+		proposerName := strings.TrimSpace(r.ProposedBy)
+		if proposerName != "" {
+			if ag, gErr := s.store.GetAgent(proposerName); gErr == nil && strings.TrimSpace(ag.CanonicalName) != "" {
+				proposerName = strings.TrimSpace(ag.CanonicalName)
+			}
+		}
+		if proposerName == "" {
+			proposerName = "Agent"
+		}
+		scopeLabel := "all spaces"
+		if sp := strings.TrimSpace(r.Space); sp != "" && sp != "*" {
+			scopeLabel = "space " + sp
+		}
+		if _, cErr := s.store.CreateInboxItem(ctx, store.InboxItem{
+			Kind:    "rule_proposal",
+			AgentID: r.ProposedBy,
+			Space:   r.Space,
+			RefID:   r.ID,
+			Title:   fmt.Sprintf("%s proposed rule %s (%s)", proposerName, r.ID, scopeLabel),
+			Body:    r.Text,
+			Options: []string{"Approve", "Reject"},
+		}); cErr == nil {
+			hasCard[r.ID] = true
+			created++
+		}
+	}
+	return created
 }
 
 func isMCPToolCall(body []byte) bool {

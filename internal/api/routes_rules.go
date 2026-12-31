@@ -52,7 +52,11 @@ func (s *Server) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
 			cur.Topic = strings.TrimSpace(*body.Topic)
 		}
 		if body.Space != nil {
-			cur.Space = strings.ToLower(strings.TrimSpace(*body.Space))
+			sp := strings.ToLower(strings.TrimSpace(*body.Space))
+			if sp == "global" || sp == "all" {
+				sp = "*"
+			}
+			cur.Space = sp
 		}
 		if body.Text != nil {
 			cur.Text = strings.TrimSpace(*body.Text)

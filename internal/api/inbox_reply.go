@@ -177,6 +177,28 @@ func buildInboxReplyMessage(item store.InboxItem, resolution string, target inbo
 	}
 }
 
+func buildInboxDefaultAppliedMessage(item store.InboxItem, defaultVal string, target inboxReplyTarget) delivery.Message {
+	title := strings.TrimSpace(item.Title)
+	suffix := ""
+	if target.UsedLeadFallback {
+		suffix = ", routed to space lead"
+	}
+	text := fmt.Sprintf("No answer in time, so your default applies: %s (%s%s)", defaultVal, item.ID, suffix)
+	if title != "" {
+		text = fmt.Sprintf("No answer in time, so your default applies: %s (re: %q, %s%s)", defaultVal, title, item.ID, suffix)
+	}
+	return delivery.Message{
+		FromAgentID: "system",
+		FromName:    "Crewbell",
+		ToKind:      "agent",
+		ToRef:       target.Agent.ID,
+		Kind:        "message",
+		ReplyTo:     inboxMessageReplyTo(item.RefID),
+		Text:        text,
+		Wake:        true,
+	}
+}
+
 func inboxReplyDisplayTarget(target inboxReplyTarget) (sentTo string, sentNote string) {
 	name := strings.TrimSpace(target.Agent.CanonicalName)
 	if name == "" {

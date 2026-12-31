@@ -99,10 +99,10 @@ func TestReliabilityDefaultAfterRuleProposalCardAndScheduleOwnership(t *testing.
 		t.Fatalf("default_after < 24h must be refused, got err=%v txt=%q", isErrShort, txtShort)
 	}
 	txtOK, isErrOK := callMCPToolForTest(t, srv, launchA.Token, "send_message", map[string]any{
-		"to": "user", "text": "Archive old logs?", "expects_reply": true, "default": "Keep logs", "default_after": "2d",
+		"to": "user", "text": "Archive old logs?", "expects_reply": true, "default": "Keep logs", "default_after": "1d12h",
 	})
 	if isErrOK {
-		t.Fatalf("expected 2d default_after to succeed, got %q", txtOK)
+		t.Fatalf("expected 1d12h default_after to succeed, got %q", txtOK)
 	}
 	openItems, _ := st.ListInbox("open")
 	var newCard store.InboxItem
@@ -111,17 +111,39 @@ func TestReliabilityDefaultAfterRuleProposalCardAndScheduleOwnership(t *testing.
 			newCard = it
 		}
 	}
-	if newCard.ID == "" || newCard.DefaultValue != "Keep logs" || newCard.DefaultAt < time.Now().Unix()+47*3600 {
-		t.Fatalf("expected new open Inbox item with ~48h default_at, got %+v", openItems)
+	if newCard.ID == "" || newCard.DefaultValue != "Keep logs" || newCard.DefaultAt < time.Now().Unix()+35*3600 {
+		t.Fatalf("expected new open Inbox item with ~36h default_at, got %+v", openItems)
 	}
-	// Backdate default_at of the NEW card to the past and run SweepExpiredDefaults -> resolves ONLY the new card!
+	// Non-question cards with due defaults (spawn, workflow_gate, permission) must NEVER be swept!
+	nowTs := time.Now().Unix()
+	var nonQuestionIDs []string
+	for _, kind := range []string{"spawn", "workflow_gate", "permission"} {
+		nq, cErr := st.CreateInboxItem(ctx, store.InboxItem{
+			Kind: kind, AgentID: workerA.ID, Space: "projects", Title: "Non-question " + kind,
+			DefaultValue: "Approve", DefaultAt: nowTs + 48*3600, CreatedAt: nowTs + 1,
+		})
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		if _, uErr := st.DB().Exec(`UPDATE inbox_items SET default_at = ? WHERE id = ?`, nowTs-10, nq.ID); uErr != nil {
+			t.Fatal(uErr)
+		}
+		nonQuestionIDs = append(nonQuestionIDs, nq.ID)
+	}
+	// Backdate default_at of the NEW question card to the past and run SweepExpiredDefaults -> resolves ONLY the new question!
 	itemID := newCard.ID
-	_, err = st.DB().Exec(`UPDATE inbox_items SET default_at = ? WHERE id = ?`, time.Now().Unix()-10, itemID)
+	_, err = st.DB().Exec(`UPDATE inbox_items SET default_at = ? WHERE id = ?`, nowTs-10, itemID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n := srv.SweepExpiredDefaults(ctx); n != 1 {
-		t.Fatalf("expected SweepExpiredDefaults to apply 1 default (the new one only), got %d", n)
+		t.Fatalf("expected SweepExpiredDefaults to apply 1 default (the new question only), got %d", n)
+	}
+	for _, nqID := range nonQuestionIDs {
+		it, _ := st.GetInboxItem(nqID)
+		if it.Status != "open" {
+			t.Fatalf("non-question card %s (%s) must NEVER auto-apply on timeout, got status=%q res=%q", nqID, it.Kind, it.Status, it.Resolution)
+		}
 	}
 	stillOldAfter, _ := st.GetInboxItem(oldOverdue.ID)
 	if stillOldAfter.Status != "open" {
@@ -132,49 +154,143 @@ func TestReliabilityDefaultAfterRuleProposalCardAndScheduleOwnership(t *testing.
 		t.Fatalf("expected card resolved with default value, got %+v", gotItem)
 	}
 	dueA, _ := srv.broker.PullDue(ctx, workerA.ID)
-	if len(dueA) != 1 || !strings.Contains(dueA[0].Text, "Keep logs") {
-		t.Fatalf("expected agent to receive default answer message, got %+v", dueA)
+	if len(dueA) != 1 || !strings.Contains(dueA[0].Text, "No answer in time, so your default applies: Keep logs") || strings.Contains(dueA[0].Text, "Owner answered") {
+		t.Fatalf("expected agent to receive timeout default message (not Owner answered), got %+v", dueA)
 	}
 
-	// --- 2. rule add creates a rule_proposal Inbox card; approving from phone activates the rule ---
+	// --- 2. rule add: scope clarity, global -> '*', phone read-only (options: [] + 403), PC Approve & Reject, startup backfill ---
 	devTok := "cbdev_" + randomHex(16)
 	_, _ = st.CreateDevice(ctx, store.Device{
 		Name: "Phone", TokenHash: hashClientToken(devTok),
 		Capabilities: append([]string(nil), defaultClientCapabilities...),
 	})
+	// Pre-existing pending rule (no card yet) + removed pending rule (must NOT get a card).
+	prePending, err := st.CreateRule(ctx, store.Rule{Space: "projects", Text: "Pre-existing pending rule.", ProposedBy: workerA.ID, Status: "pending"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preRemoved, err := st.CreateRule(ctx, store.Rule{Space: "projects", Text: "Removed pending rule.", ProposedBy: workerA.ID, Status: "pending"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.RemoveRule(ctx, preRemoved.ID, "owner")
+	if n := srv.SyncPendingRuleCards(ctx); n != 1 {
+		t.Fatalf("SyncPendingRuleCards on first start expected 1 card (for %s), got %d", prePending.ID, n)
+	}
+	if n := srv.SyncPendingRuleCards(ctx); n != 0 {
+		t.Fatalf("SyncPendingRuleCards on restart must create 0 duplicate cards, got %d", n)
+	}
+
+	// Propose a space-scoped rule (defaulting to workerA's space) and a global rule ("global" -> "*").
 	ruleTxt, isRuleErr := callMCPToolForTest(t, srv, launchA.Token, "rule", map[string]any{
 		"action": "add", "text": "Always run tests before building.",
 	})
-	if isRuleErr {
-		t.Fatalf("rule add failed: %q", ruleTxt)
+	if isRuleErr || !strings.Contains(ruleTxt, "space projects") {
+		t.Fatalf("space-scoped rule add failed or missing scope in reply: err=%v txt=%q", isRuleErr, ruleTxt)
 	}
+	globalTxt, isGlobalErr := callMCPToolForTest(t, srv, launchA.Token, "rule", map[string]any{
+		"action": "add", "space": "global", "text": "Everyone must write concise handoffs.",
+	})
+	if isGlobalErr || !strings.Contains(globalTxt, "all spaces") {
+		t.Fatalf("global rule add failed or missing scope in reply: err=%v txt=%q", isGlobalErr, globalTxt)
+	}
+
 	openRules, _ := st.ListInbox("open")
-	var ruleCard store.InboxItem
+	var spaceCard, globalCard, preCard store.InboxItem
 	for _, it := range openRules {
-		if it.Kind == "rule_proposal" {
-			ruleCard = it
+		if it.Kind != "rule_proposal" {
+			continue
+		}
+		switch it.RefID {
+		case prePending.ID:
+			preCard = it
+		default:
+			if strings.Contains(it.Body, "Always run tests") {
+				spaceCard = it
+			} else if strings.Contains(it.Body, "concise handoffs") {
+				globalCard = it
+			}
 		}
 	}
-	if ruleCard.ID == "" || ruleCard.RefID == "" {
-		t.Fatalf("rule add MUST create a rule_proposal Inbox card, got open=%+v", openRules)
+	if spaceCard.ID == "" || !strings.Contains(spaceCard.Title, "space projects") {
+		t.Fatalf("space rule card missing or lacks scope in title: %+v", spaceCard)
 	}
-	reqApp := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/client/inbox/"+ruleCard.ID+"/resolve", bytes.NewBufferString(`{"resolution":"Approve"}`))
-	reqApp.Header.Set("Authorization", "Bearer "+devTok)
-	reqApp.Header.Set("Content-Type", "application/json")
-	rrApp := httptest.NewRecorder()
-	srv.ServeHTTP(rrApp, reqApp)
-	if rrApp.Code != http.StatusOK {
-		t.Fatalf("approving rule_proposal from phone failed: %d %s", rrApp.Code, rrApp.Body.String())
+	if globalCard.ID == "" || !strings.Contains(globalCard.Title, "all spaces") || globalCard.Space != "*" {
+		t.Fatalf("global rule card missing or wrong space: %+v", globalCard)
 	}
-	activeRules, _ := st.ListRules("projects", true)
-	foundRule := false
-	for _, r := range activeRules {
-		if r.ID == ruleCard.RefID && r.Status == "active" {
-			foundRule = true
+
+	// Phone sees rule_proposal with full text and options: [], and gets 403 trying to resolve it!
+	reqPhoneInbox := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7901/v1/client/inbox", nil)
+	reqPhoneInbox.Header.Set("Authorization", "Bearer "+devTok)
+	rrPhoneInbox := httptest.NewRecorder()
+	srv.ServeHTTP(rrPhoneInbox, reqPhoneInbox)
+	if rrPhoneInbox.Code != http.StatusOK {
+		t.Fatalf("phone inbox failed: %d %s", rrPhoneInbox.Code, rrPhoneInbox.Body.String())
+	}
+	var phoneInboxResp struct {
+		Items []map[string]any `json:"items"`
+	}
+	_ = json.Unmarshal(rrPhoneInbox.Body.Bytes(), &phoneInboxResp)
+	foundPhoneRule := false
+	for _, it := range phoneInboxResp.Items {
+		if it["id"] == globalCard.ID {
+			foundPhoneRule = true
+			if it["body"] != "Everyone must write concise handoffs." {
+				t.Fatalf("phone rule_proposal must include full text, got %+v", it["body"])
+			}
+			opts, _ := it["options"].([]any)
+			if len(opts) != 0 {
+				t.Fatalf("phone rule_proposal must have options: [], got %+v", opts)
+			}
 		}
 	}
-	if !foundRule {
-		t.Fatalf("approving rule_proposal card must activate rule %s, active=%+v", ruleCard.RefID, activeRules)
+	if !foundPhoneRule {
+		t.Fatalf("phone did not see rule_proposal %s in /v1/client/inbox", globalCard.ID)
+	}
+	reqPhoneRes := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/client/inbox/"+globalCard.ID+"/resolve", bytes.NewBufferString(`{"resolution":"Approve"}`))
+	reqPhoneRes.Header.Set("Authorization", "Bearer "+devTok)
+	reqPhoneRes.Header.Set("Content-Type", "application/json")
+	rrPhoneRes := httptest.NewRecorder()
+	srv.ServeHTTP(rrPhoneRes, reqPhoneRes)
+	if rrPhoneRes.Code != http.StatusForbidden {
+		t.Fatalf("phone must get 403 resolving rule_proposal, got %d %s", rrPhoneRes.Code, rrPhoneRes.Body.String())
+	}
+
+	// Owner on PC approves globalCard -> rule becomes active and reaches agents in ANY space!
+	reqPCApp := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/inbox/"+globalCard.ID+"/resolve", bytes.NewBufferString(`{"resolution":"Approve"}`))
+	reqPCApp.Header.Set("X-Crewbell-Key", srv.HubKey())
+	reqPCApp.Header.Set("Content-Type", "application/json")
+	rrPCApp := httptest.NewRecorder()
+	srv.ServeHTTP(rrPCApp, reqPCApp)
+	if rrPCApp.Code != http.StatusOK {
+		t.Fatalf("owner PC approve of rule_proposal failed: %d %s", rrPCApp.Code, rrPCApp.Body.String())
+	}
+	otherSpaceRules, _ := st.ListRules("completely-other-space", true)
+	foundGlobal := false
+	for _, r := range otherSpaceRules {
+		if r.ID == globalCard.RefID && r.Status == "active" {
+			foundGlobal = true
+		}
+	}
+	if !foundGlobal {
+		t.Fatalf("approved global rule %s must reach agents in other spaces, got active=%+v", globalCard.RefID, otherSpaceRules)
+	}
+
+	// Owner on PC rejects preCard -> rule is soft-removed (not waiting approval) and gets NO card on restart!
+	reqPCRej := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7901/v1/inbox/"+preCard.ID+"/resolve", bytes.NewBufferString(`{"resolution":"Reject"}`))
+	reqPCRej.Header.Set("X-Crewbell-Key", srv.HubKey())
+	reqPCRej.Header.Set("Content-Type", "application/json")
+	rrPCRej := httptest.NewRecorder()
+	srv.ServeHTTP(rrPCRej, reqPCRej)
+	if rrPCRej.Code != http.StatusOK {
+		t.Fatalf("owner PC reject of rule_proposal failed: %d %s", rrPCRej.Code, rrPCRej.Body.String())
+	}
+	rejRule, _ := st.GetRule(prePending.ID)
+	if rejRule.RemovedAt == 0 {
+		t.Fatalf("rejected rule %s must be removed (RemovedAt > 0), got %+v", prePending.ID, rejRule)
+	}
+	if n := srv.SyncPendingRuleCards(ctx); n != 0 {
+		t.Fatalf("rejected rule must NOT get a new card on restart, got %d", n)
 	}
 
 	// --- 3. schedule pause/resume/delete ownership check ---

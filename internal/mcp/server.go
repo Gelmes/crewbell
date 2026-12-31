@@ -330,33 +330,37 @@ func (s *Server) callTool(ctx context.Context, agentID, name string, args map[st
 
 	case "rule":
 		if strArg("action") == "add" && strArg("text") != "" {
-			space := strings.TrimSpace(strArg("space"))
+			space := strings.ToLower(strings.TrimSpace(strArg("space")))
 			proposerName := agentID
 			if ag, gErr := s.store.GetAgent(agentID); gErr == nil {
 				if ag.CanonicalName != "" {
 					proposerName = ag.CanonicalName
 				}
 				if space == "" && strings.TrimSpace(ag.Space) != "" {
-					space = strings.TrimSpace(ag.Space)
+					space = strings.ToLower(strings.TrimSpace(ag.Space))
 				}
 			}
-			if space == "" {
-				space = "global"
+			if space == "" || space == "global" || space == "all" || space == "*" {
+				space = "*"
 			}
 			r, err := s.store.CreateRule(ctx, store.Rule{Space: space, Text: strArg("text"), ProposedBy: agentID, Status: "pending"})
 			if err != nil {
 				return err.Error(), true
+			}
+			scopeLabel := "all spaces"
+			if r.Space != "" && r.Space != "*" {
+				scopeLabel = "space " + r.Space
 			}
 			it, _ := s.store.CreateInboxItem(ctx, store.InboxItem{
 				Kind:    "rule_proposal",
 				AgentID: agentID,
 				Space:   r.Space,
 				RefID:   r.ID,
-				Title:   fmt.Sprintf("%s proposed rule %s", proposerName, r.ID),
+				Title:   fmt.Sprintf("%s proposed rule %s (%s)", proposerName, r.ID, scopeLabel),
 				Body:    r.Text,
 				Options: []string{"Approve", "Reject"},
 			})
-			return fmt.Sprintf("Rule %s proposed and waiting for owner approval in Inbox (%s).", r.ID, it.ID), false
+			return fmt.Sprintf("Rule %s proposed for %s and waiting for owner approval in Inbox (%s).", r.ID, scopeLabel, it.ID), false
 		}
 		var rules []store.Rule
 		var err error
@@ -801,17 +805,26 @@ func parseDefaultAfterDuration(raw string) (time.Duration, error) {
 	if s == "" {
 		return 0, fmt.Errorf("default_after is empty")
 	}
-	if strings.HasSuffix(s, "d") && !strings.ContainsAny(s[:len(s)-1], "hms") {
-		nStr := strings.TrimSpace(s[:len(s)-1])
+	if idx := strings.IndexByte(s, 'd'); idx > 0 && !strings.ContainsAny(s[:idx], "hms") {
+		nStr := strings.TrimSpace(s[:idx])
 		var days float64
 		if _, err := fmt.Sscanf(nStr, "%f", &days); err != nil || days <= 0 {
-			return 0, fmt.Errorf("invalid default_after %q (use e.g. 24h or 2d)", raw)
+			return 0, fmt.Errorf("invalid default_after %q (use e.g. 24h, 2d, or 1d12h)", raw)
 		}
-		return time.Duration(days * float64(24*time.Hour)), nil
+		total := time.Duration(days * float64(24*time.Hour))
+		rest := strings.TrimSpace(s[idx+1:])
+		if rest != "" {
+			extra, err := time.ParseDuration(rest)
+			if err != nil || extra < 0 {
+				return 0, fmt.Errorf("invalid default_after %q (use e.g. 24h, 2d, or 1d12h)", raw)
+			}
+			total += extra
+		}
+		return total, nil
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil || d <= 0 {
-		return 0, fmt.Errorf("invalid default_after %q (use e.g. 24h or 2d)", raw)
+		return 0, fmt.Errorf("invalid default_after %q (use e.g. 24h, 2d, or 1d12h)", raw)
 	}
 	return d, nil
 }
