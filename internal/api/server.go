@@ -44,6 +44,8 @@ type Server struct {
 	stoppingAgents            map[string]bool   // agent_id -> true while SleepAgent is stopping its terminal
 	startMuMapMu              sync.Mutex
 	startLocks                map[string]*sync.Mutex // per-agent lock serializing StartAgent
+	inboxResolveMu            sync.Mutex
+	inboxResolveLocks         map[string]*sync.Mutex // per-item lock serializing inbox resolution + actions
 	freshLaunches             map[string]bool        // agent_id -> inject Start Context Pack on next SessionStart
 	turnCtxHash               map[string]string      // "agent_id:gen" -> sha256 of last injected turn context
 	turnRulesHash             map[string]string      // "agent_id:gen" -> sha256 of last injected full active rules
@@ -104,6 +106,7 @@ func NewWithKey(st *store.Store, log *events.Logger, hubKey string) *Server {
 		terminals:            make(map[string]string),
 		stoppingAgents:       make(map[string]bool),
 		startLocks:           make(map[string]*sync.Mutex),
+		inboxResolveLocks:    make(map[string]*sync.Mutex),
 		freshLaunches:        make(map[string]bool),
 		turnCtxHash:          make(map[string]string),
 		turnRulesHash:        make(map[string]string),
@@ -526,20 +529,41 @@ func (s *Server) handleListInbox(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": s.enrichInboxItems(list)})
 }
 
+func (s *Server) inboxResolveLock(itemID string) *sync.Mutex {
+	s.inboxResolveMu.Lock()
+	defer s.inboxResolveMu.Unlock()
+	mu, ok := s.inboxResolveLocks[itemID]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.inboxResolveLocks[itemID] = mu
+	}
+	return mu
+}
+
+type inboxResolveRequest struct {
+	Resolution string `json:"resolution"`
+	Note       string `json:"note"`
+	Typed      bool   `json:"typed"`
+}
+
 func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 	if !s.requireOwner(w, r) {
 		return
 	}
-	id := r.PathValue("id")
-	var body struct {
-		Resolution string `json:"resolution"`
-		Note       string `json:"note"`
-		Typed      bool   `json:"typed"`
-	}
+	var body inboxResolveRequest
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.resolveInboxCommon(w, r, r.PathValue("id"), body, true, false, "owner")
+}
+
+// resolveInboxCommon is the single shared resolution path used by both the PC owner
+// route (/v1/inbox/{id}/resolve) and the phone/client route (/v1/client/inbox/{id}/resolve).
+// It runs all approval side-effects (schedule enable, workflow approval/gate, Start fresh,
+// spawn launch) BEFORE closing the card so that if an action fails, the card stays open
+// with the failure reason instead of closing silently.
+func (s *Server) resolveInboxCommon(w http.ResponseWriter, r *http.Request, id string, body inboxResolveRequest, isOwner, forClient bool, via string) {
 	rawRes := strings.TrimSpace(body.Resolution)
 	rawNote := strings.TrimSpace(body.Note)
 	resText := rawRes
@@ -550,53 +574,82 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 			resText = resText + "\n\nNote: " + rawNote
 		}
 	}
+	if forClient && resText == "" {
+		writeErr(w, http.StatusBadRequest, "resolution is required")
+		return
+	}
 	body.Resolution = resText
-	// Pre-check blocked-terminal alert card guard BEFORE resolving: approve/deny cannot answer the terminal.
+
+	mu := s.inboxResolveLock(id)
+	mu.Lock()
+	defer mu.Unlock()
+
 	curItem, curErr := s.store.GetInboxItem(id)
-	if curErr == nil && isBlockedAlertRef(curItem.RefID) && isBlockedCardDisallowedResolution(rawRes) {
+	if errors.Is(curErr, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "inbox item not found")
+		return
+	}
+	if curErr != nil {
+		writeErr(w, http.StatusInternalServerError, curErr.Error())
+		return
+	}
+	if isBlockedAlertRef(curItem.RefID) && isBlockedCardDisallowedResolution(rawRes) {
 		writeErr(w, http.StatusConflict, "Answer this in the terminal; this card cannot approve or deny the command.")
 		return
 	}
-	// Pre-check schedule_approval guard BEFORE resolving so a blocked schedule stays open.
-	if curErr == nil && curItem.Kind == "schedule_approval" &&
-		strings.HasPrefix(strings.ToLower(strings.TrimSpace(body.Resolution)), "approve") && curItem.RefID != "" {
-		if guardErr := s.checkScheduleEnableAllowed(curItem.RefID); guardErr != nil {
-			s.log.Warn("schedule.enable_blocked", "schedule", curItem.RefID, "error", guardErr.Error())
-			writeErr(w, http.StatusConflict, guardErr.Error())
+	if !isOwner && isOwnerOnlyInboxKind(curItem.Kind) {
+		writeErr(w, http.StatusForbidden, "owner-only approval item cannot be resolved by a remote client")
+		return
+	}
+	if curItem.Status != "open" {
+		itemOut := any(curItem)
+		if forClient {
+			itemOut = formatClientInboxItem(curItem)
+		}
+		if strings.EqualFold(strings.TrimSpace(curItem.Resolution), strings.TrimSpace(body.Resolution)) {
+			writeJSON(w, http.StatusOK, map[string]any{"item": itemOut, "idempotent": true})
 			return
 		}
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":          "inbox item already resolved",
+			"already_closed": true,
+			"item":           itemOut,
+			"status":         curItem.Status,
+			"resolution":     curItem.Resolution,
+		})
+		return
 	}
+
 	mirrored := false
 	sentTo := ""
 	var mirrorFallbackMeta *peerlinkMirrorMeta
-	if curErr == nil && curItem.Status == "open" {
-		if meta, isMir := parsePeerlinkMirrorMeta(curItem.PayloadJSON); isMir {
-			if s.peerlinkMirrorEnabled() {
-				handled, fwSentTo, fwErr := s.forwardMirroredResolution(r.Context(), curItem, body.Resolution)
-				if handled {
-					mirrored = true
-					sentTo = fwSentTo
-					if fwErr != nil {
-						writeErr(w, http.StatusBadGateway, fwErr.Error())
-						return
-					}
-				}
-			} else {
-				// Mirror is off: resolve locally and deliver directly to the released Crewbell agent.
+	if meta, isMir := parsePeerlinkMirrorMeta(curItem.PayloadJSON); isMir {
+		if s.peerlinkMirrorEnabled() {
+			handled, fwSentTo, fwErr := s.forwardMirroredResolution(r.Context(), curItem, body.Resolution)
+			if handled {
 				mirrored = true
-				mCopy := meta
-				mirrorFallbackMeta = &mCopy
+				sentTo = fwSentTo
+				if fwErr != nil {
+					writeErr(w, http.StatusBadGateway, fwErr.Error())
+					return
+				}
 			}
+		} else {
+			// Mirror is off: resolve locally and deliver directly to the released Crewbell agent.
+			mirrored = true
+			mCopy := meta
+			mirrorFallbackMeta = &mCopy
 		}
 	}
+
 	// If this resolve should deliver a reply to a local Crewbell agent, verify the target BEFORE
-	// closing the card so a reply with no active agent or space lead is never silently dropped.
-	// Exception: pressing a button + note on an agentless system card (push key, passkey,
-	// workflow gate) still executes the button and keeps the note on the card if no lead exists.
+	// executing actions or closing the card so a reply with no active agent or space lead is
+	// never silently dropped. Exception: pressing a button + note on an agentless system card
+	// (push key, passkey, workflow gate) still executes the button and keeps the note on the card.
 	var replyMsg *delivery.Message
 	var replyTarget *inboxReplyTarget
 	sentNote := ""
-	if curErr == nil && curItem.Status == "open" && (!mirrored || mirrorFallbackMeta != nil) &&
+	if (!mirrored || mirrorFallbackMeta != nil) &&
 		shouldDeliverInboxReply(curItem, rawRes, rawNote, body.Typed, mirrorFallbackMeta != nil) {
 		t, tErr := s.resolveInboxReplyTarget(curItem, mirrorFallbackMeta)
 		if tErr != nil {
@@ -612,53 +665,86 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 			replyMsg = &m
 		}
 	}
-	isStartFresh := curErr == nil && curItem.Kind == "resume_missing" && strings.EqualFold(rawRes, "start fresh") && curItem.AgentID != ""
+
+	// Run the card's approval/start action BEFORE closing the card, so any failure
+	// leaves the card open with a clear error instead of silently closing it.
+	isApproved := strings.HasPrefix(strings.ToLower(strings.TrimSpace(body.Resolution)), "approve")
+	if curItem.Kind == "schedule_approval" && isApproved && curItem.RefID != "" {
+		if guardErr := s.checkScheduleEnableAllowed(curItem.RefID); guardErr != nil {
+			s.log.Warn("schedule.enable_blocked", "schedule", curItem.RefID, "error", guardErr.Error())
+			writeErr(w, http.StatusConflict, guardErr.Error())
+			return
+		}
+		if _, uErr := s.store.UpdateSchedule(r.Context(), curItem.RefID, func(sc *store.Schedule) {
+			sc.ApprovalStatus = "approved"
+			sc.Enabled = true
+		}); uErr != nil {
+			writeErr(w, http.StatusConflict, uErr.Error())
+			return
+		}
+	}
+	if curItem.Kind == "workflow_proposal" && isApproved && curItem.RefID != "" {
+		if _, wErr := s.workflows.ApproveWorkflow(r.Context(), curItem.RefID, "owner"); wErr != nil {
+			writeErr(w, http.StatusConflict, wErr.Error())
+			return
+		}
+	}
+	if curItem.Kind == "workflow_gate" {
+		candidate := curItem
+		candidate.Resolution = body.Resolution
+		if gErr := s.workflows.OnApprovalResolved(r.Context(), candidate); gErr != nil {
+			writeErr(w, http.StatusConflict, gErr.Error())
+			return
+		}
+	}
+	isStartFresh := curItem.Kind == "resume_missing" && strings.EqualFold(rawRes, "start fresh") && curItem.AgentID != ""
+	if isStartFresh {
+		if _, startErr := s.StartAgent(r.Context(), curItem.AgentID, true, true); startErr != nil {
+			writeErr(w, http.StatusConflict, startErr.Error())
+			return
+		}
+	}
+	var extra map[string]any
+	if curItem.Kind == "spawn" {
+		candidate := curItem
+		candidate.Resolution = body.Resolution
+		var launchErr error
+		extra, launchErr = s.maybeLaunchApprovedSpawn(r.Context(), candidate)
+		if launchErr != nil {
+			writeErr(w, http.StatusConflict, launchErr.Error())
+			return
+		}
+	}
+
 	resolved, _, err := s.broker.ResolveInboxAndSend(r.Context(), id, body.Resolution, replyMsg, isStartFresh)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "inbox item not found")
 		return
 	}
 	if errors.Is(err, store.ErrAlreadyResolved) {
-		if curErr == nil && strings.EqualFold(strings.TrimSpace(curItem.Resolution), strings.TrimSpace(body.Resolution)) {
-			writeJSON(w, http.StatusOK, map[string]any{"item": curItem, "idempotent": true})
-			return
+		itemOut := any(curItem)
+		if forClient {
+			itemOut = formatClientInboxItem(curItem)
 		}
-		payload := map[string]any{
+		writeJSON(w, http.StatusConflict, map[string]any{
 			"error":          "inbox item already resolved",
 			"already_closed": true,
-		}
-		if curErr == nil {
-			payload["item"] = curItem
-			payload["status"] = curItem.Status
-			payload["resolution"] = curItem.Resolution
-		}
-		writeJSON(w, http.StatusConflict, payload)
+			"item":           itemOut,
+			"status":         curItem.Status,
+			"resolution":     curItem.Resolution,
+		})
 		return
 	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.log.Info("inbox.resolve", "item", resolved.ID, "resolution", resolved.Resolution)
 	if replyTarget != nil {
 		sentTo, sentNote = inboxReplyDisplayTarget(*replyTarget)
 	}
-	if resolved.Kind == "workflow_gate" {
-		s.workflows.OnApprovalResolved(r.Context(), resolved)
-	}
-	if resolved.Kind == "workflow_proposal" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(resolved.Resolution)), "approve") {
-		_, _ = s.workflows.ApproveWorkflow(r.Context(), resolved.RefID, "owner")
-	}
-	if resolved.Kind == "schedule_approval" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(resolved.Resolution)), "approve") && resolved.RefID != "" {
-		if guardErr := s.checkScheduleEnableAllowed(resolved.RefID); guardErr != nil {
-			s.log.Warn("schedule.enable_blocked", "schedule", resolved.RefID, "error", guardErr.Error())
-			writeErr(w, http.StatusConflict, guardErr.Error())
-			return
-		}
-		_, _ = s.store.UpdateSchedule(r.Context(), resolved.RefID, func(sc *store.Schedule) {
-			sc.ApprovalStatus = "approved"
-			sc.Enabled = true
-		})
+	if isStartFresh {
+		s.resolveOpenStuckCard(resolved.AgentID, "resolved by Start fresh")
+		go s.deliverQueuedAfterFreshStart(resolved.AgentID)
 	}
 	if resolved.Kind == "push_key_approval" {
 		s.handlePushKeyApprovalResolved(r.Context(), resolved)
@@ -666,17 +752,20 @@ func (s *Server) handleResolveInbox(w http.ResponseWriter, r *http.Request) {
 	if resolved.Kind == "webauthn_approval" {
 		s.handleWebAuthnApprovalResolved(r.Context(), resolved)
 	}
-	if isStartFresh {
-		s.resolveOpenStuckCard(resolved.AgentID, "resolved by Start fresh")
-		if _, startErr := s.StartAgent(r.Context(), resolved.AgentID, true, true); startErr != nil {
-			writeErr(w, http.StatusConflict, startErr.Error())
-			return
+	s.log.Info("inbox.resolve", "item", resolved.ID, "kind", resolved.Kind, "resolution", resolved.Resolution, "via", via)
+
+	if forClient {
+		resp := map[string]any{"item": formatClientInboxItem(resolved)}
+		if extra != nil {
+			resp["spawn"] = extra
 		}
-		go s.deliverQueuedAfterFreshStart(resolved.AgentID)
-	}
-	extra, launchErr := s.maybeLaunchApprovedSpawn(r.Context(), resolved)
-	if launchErr != nil {
-		writeErr(w, http.StatusConflict, launchErr.Error())
+		if sentTo != "" {
+			resp["sent_to"] = sentTo
+		}
+		if sentNote != "" {
+			resp["sent_note"] = sentNote
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	if extra != nil {

@@ -721,28 +721,29 @@ func (m *Manager) OnTaskUpdated(ctx context.Context, taskID, status, note string
 }
 
 // OnApprovalResolved advances a workflow run when the owner clicks a button on a workflow_gate Inbox item.
-func (m *Manager) OnApprovalResolved(ctx context.Context, item store.InboxItem) {
+func (m *Manager) OnApprovalResolved(ctx context.Context, item store.InboxItem) error {
 	if item.Kind != "workflow_gate" || !strings.Contains(item.RefID, ":") {
-		return
+		return nil
 	}
 	parts := strings.SplitN(item.RefID, ":", 2)
 	runID, nodeID := parts[0], parts[1]
 	run, err := m.GetRun(runID)
 	if err != nil {
-		return
+		return err
 	}
 	wf, err := m.GetWorkflow(run.WorkflowID)
 	if err != nil {
-		return
+		return err
 	}
 	st := run.NodeStates[nodeID]
 	if st == nil || st.Status != "waiting_human" {
-		return
+		return nil
 	}
 	st.Decision = item.Resolution
 	st.Status = "done"
 	st.FinishedAt = time.Now().Unix()
-	_, _ = m.advanceRun(ctx, wf, run)
+	_, err = m.advanceRun(ctx, wf, run)
+	return err
 }
 
 // InspectNode returns the Honest Transparency View (2 explicit sections: Sent by Crewbell + Also loaded outside Crewbell).

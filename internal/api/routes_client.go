@@ -592,118 +592,12 @@ func (s *Server) handleClientResolveInbox(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	var body struct {
-		Resolution string `json:"resolution"`
-		Note       string `json:"note"`
-		Typed      bool   `json:"typed"`
-	}
+	var body inboxResolveRequest
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "resolution is required")
 		return
 	}
-	rawRes := strings.TrimSpace(body.Resolution)
-	rawNote := strings.TrimSpace(body.Note)
-	resText := rawRes
-	if rawNote != "" {
-		if resText == "" {
-			resText = rawNote
-		} else {
-			resText = resText + "\n\nNote: " + rawNote
-		}
-	}
-	if resText == "" {
-		writeErr(w, http.StatusBadRequest, "resolution is required")
-		return
-	}
-	body.Resolution = resText
-	id := r.PathValue("id")
-	existing, existErr := s.store.GetInboxItem(id)
-	if existErr == nil && isBlockedAlertRef(existing.RefID) && isBlockedCardDisallowedResolution(rawRes) {
-		writeErr(w, http.StatusConflict, "Answer this in the terminal; this card cannot approve or deny the command.")
-		return
-	}
-	if existErr == nil && !isOwner && isOwnerOnlyInboxKind(existing.Kind) {
-		writeErr(w, http.StatusForbidden, "owner-only approval item cannot be resolved by a remote client")
-		return
-	}
-	mirrored := false
-	sentTo := ""
-	var mirrorFallbackMeta *peerlinkMirrorMeta
-	if existErr == nil && existing.Status == "open" {
-		if meta, isMir := parsePeerlinkMirrorMeta(existing.PayloadJSON); isMir {
-			if s.peerlinkMirrorEnabled() {
-				if handled, fwSentTo, fwErr := s.forwardMirroredResolution(r.Context(), existing, body.Resolution); handled {
-					if fwErr != nil {
-						writeErr(w, http.StatusBadGateway, fwErr.Error())
-						return
-					}
-					sentTo = fwSentTo
-				}
-				mirrored = true
-			} else {
-				mirrored = true
-				mCopy := meta
-				mirrorFallbackMeta = &mCopy
-			}
-		}
-	}
-	var replyMsg *delivery.Message
-	var replyTarget *inboxReplyTarget
-	sentNote := ""
-	if existErr == nil && existing.Status == "open" && (!mirrored || mirrorFallbackMeta != nil) &&
-		shouldDeliverInboxReply(existing, rawRes, rawNote, body.Typed, mirrorFallbackMeta != nil) {
-		t, tErr := s.resolveInboxReplyTarget(existing, mirrorFallbackMeta)
-		if tErr != nil {
-			if isButtonWithNoteOnAgentlessCard(existing, rawRes, rawNote, mirrorFallbackMeta != nil) {
-				sentNote = "Saved note on card (no active agent or space lead to notify)"
-			} else {
-				writeErr(w, http.StatusUnprocessableEntity, tErr.Error())
-				return
-			}
-		} else {
-			replyTarget = &t
-			m := buildInboxReplyMessage(existing, body.Resolution, t)
-			replyMsg = &m
-		}
-	}
-	item, _, err := s.broker.ResolveInboxAndSend(r.Context(), id, strings.TrimSpace(body.Resolution), replyMsg, false)
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "inbox item not found")
-		return
-	}
-	if errors.Is(err, store.ErrAlreadyResolved) {
-		if existErr == nil && strings.EqualFold(strings.TrimSpace(existing.Resolution), strings.TrimSpace(body.Resolution)) {
-			writeJSON(w, http.StatusOK, map[string]any{"item": formatClientInboxItem(existing), "idempotent": true})
-			return
-		}
-		payload := map[string]any{
-			"error":          "inbox item already resolved",
-			"already_closed": true,
-		}
-		if existErr == nil {
-			payload["item"] = formatClientInboxItem(existing)
-			payload["status"] = existing.Status
-			payload["resolution"] = existing.Resolution
-		}
-		writeJSON(w, http.StatusConflict, payload)
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if replyTarget != nil {
-		sentTo, sentNote = inboxReplyDisplayTarget(*replyTarget)
-	}
-	s.log.Info("inbox.resolve", "item", item.ID, "kind", item.Kind, "resolution", item.Resolution, "via", "client")
-	resp := map[string]any{"item": formatClientInboxItem(item)}
-	if sentTo != "" {
-		resp["sent_to"] = sentTo
-	}
-	if sentNote != "" {
-		resp["sent_note"] = sentNote
-	}
-	writeJSON(w, http.StatusOK, resp)
+	s.resolveInboxCommon(w, r, r.PathValue("id"), body, isOwner, true, "client")
 }
 
 func (s *Server) handleClientAgents(w http.ResponseWriter, r *http.Request) {
